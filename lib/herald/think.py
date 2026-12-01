@@ -641,7 +641,9 @@ class Progress:
     "reasoning" for a reasoning summary (Codex only; never meant as a message to
     the user), "thinking" for a Claude thinking block that arrived with words in
     it (most carry none; one that does is usually something the model meant to
-    say), and "tool" for a call it made. "interim" is a whole reply the turn gave
+    say), "tool" for a call it made, and "thinking_tokens" for Claude's running
+    estimate of how many tokens it has spent thinking in the current request
+    (the text is the number), which carries no words but proves it is working. "interim" is a whole reply the turn gave
     before going back to wait on background work; a handler that delivers it
     returns True (see `_offer_interim`). Both of the first two come out of the stream-json output that
     is already flowing, so neither costs a token or a millisecond.
@@ -739,6 +741,18 @@ def _handle_stream_line(line: str, state: dict, on_progress,
         # A Monitor is reported like any background Bash (`local_bash`); only
         # the Monitor call's own result names its task id. See `_watching`.
         state["bg_task_ids"] = [t.get("task_id") or "" for t in tasks]
+        return
+
+    if kind_top == "system" and candidate.get("subtype") == "thinking_tokens":
+        # Claude Code emits this about once a second while the model thinks,
+        # with a running estimate for the current request. Thinking blocks
+        # arrive with no words, so this count is the only sign that a long
+        # silence is work rather than a hang: on 1 Dec 2026 one request
+        # thought for five and a half minutes (about 32,800 tokens) while the
+        # Telegram header said "nothing new", and the user stopped the turn.
+        n = candidate.get("estimated_tokens")
+        if on_progress and isinstance(n, (int, float)) and not isinstance(n, bool):
+            on_progress(Progress("thinking_tokens", str(int(n))))
         return
 
     if kind_top == "system" and candidate.get("subtype") == "init":

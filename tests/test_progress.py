@@ -465,3 +465,63 @@ class StaleNotificationResult(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SilentThinkingIsShownAsThinking(_Bridge):
+    """1 Dec 2026: a request thought for 5m 30s with no words, the header said
+    "nothing new", and the user stopped a turn that was working."""
+
+    def test_the_parser_passes_the_token_count_on(self):
+        seen: list = []
+        line = json.dumps({"type": "system", "subtype": "thinking_tokens",
+                           "estimated_tokens": 32800, "estimated_tokens_delta": 100})
+        think._handle_stream_line(line, {}, seen.append)
+        self.assertEqual([(e.kind, e.text) for e in seen], [("thinking_tokens", "32800")])
+
+    def _think(self, at: float, tokens: int):
+        with mock.patch.object(self.mod.time, "monotonic", return_value=at):
+            self.w.on_progress(think.Progress("thinking_tokens", str(tokens)))
+
+    def _head(self, at: float) -> str:
+        with mock.patch.object(self.mod.time, "monotonic", return_value=at):
+            return self.w._render()
+
+    def test_a_long_think_says_thinking_not_nothing_new(self):
+        self.w.on_progress(think.Progress("tool", "Bash: herald search"))
+        t0 = self.w._last_event
+        for s in range(0, 331, 1):
+            self._think(t0 + 5 + s, 50 + 100 * s)
+        head = self._head(t0 + 335)
+        self.assertIn("thinking for 5m 30s (~33.0k tokens)", head)
+        self.assertNotIn("nothing new", head)
+        self.assertNotIn("thinking_tokens", head)
+        self.assertNotIn("33050", head)  # a count is not narration
+
+    def test_a_short_think_adds_nothing(self):
+        t0 = self.w._last_event
+        self._think(t0 + 1, 50)
+        self._think(t0 + 10, 900)
+        self.assertNotIn("thinking for", self._head(t0 + 11))
+
+    def test_counts_that_stop_arriving_fall_back_to_nothing_new(self):
+        t0 = self.w._last_event
+        for s in range(0, 40):
+            self._think(t0 + s, 100 * s)
+        head = self._head(t0 + 120)
+        self.assertNotIn("thinking for", head)
+        self.assertIn("nothing new for 2m 0s", head)
+
+    def test_saying_something_ends_the_stretch(self):
+        t0 = self.w._last_event
+        for s in range(0, 40):
+            self._think(t0 + s, 100 * s)
+        with mock.patch.object(self.mod.time, "monotonic", return_value=t0 + 41):
+            self.w.on_progress(think.Progress("tool", "Write: index.html"))
+        self.assertNotIn("thinking for", self._head(t0 + 42))
+
+    def test_a_long_think_opens_the_block_promptly(self):
+        t0 = self.w._last_event
+        self._think(t0 + 1, 50)
+        self.assertFalse(self.w._dirty)
+        self._think(t0 + 25, 5000)
+        self.assertTrue(self.w._dirty)

@@ -85,6 +85,14 @@ PROGRESS_LIMIT = 3400
 # now keeps time on its own and says how long nothing has happened.
 PROGRESS_REFRESH_SECONDS = 30
 QUIET_NOTE_SECONDS = 60
+# A model can also think for minutes before it says or runs anything, and its
+# thinking blocks carry no words. Claude Code still reports a running token
+# count about once a second, so the header says the turn is thinking instead
+# of "nothing new" (1 Dec 2026: 5m 30s of thinking read as a hang and was
+# stopped). The note appears once a stretch has run this long, and lapses
+# back to "nothing new" if the counts stop arriving.
+THINKING_NOTE_SECONDS = 20
+THINKING_STALE_SECONDS = 15
 TOOL_BULLET = "\u2023"      # a single right-pointing bracket
 # A topic IS the conversation, for as long as the user wants it to be.
 #
@@ -433,6 +441,10 @@ def _sync_topic_name(ts: dict, key: str) -> None:
 # Telegram's UTF-16 limit.
 
 
+def _clock(seconds: int) -> str:
+    return f"{seconds}s" if seconds < 60 else f"{seconds // 60}m {seconds % 60}s"
+
+
 class Working:
     """One message per turn, edited as the turn runs, showing what it is doing.
 
@@ -487,6 +499,10 @@ class Working:
         self._sent_text = ""
         self._last_edit = 0.0
         self._last_event = self.started   # the latest narration or tool call
+        self._thinking_since: float | None = None  # this stretch of thinking
+        self._thinking_last = 0.0         # when its latest token count arrived
+        self._thinking_tokens = 0
+        self._thinking_shown = False
         self._settled = False
         self._finished_failed = False
         self._typing_in_general = chat_id < 0 and thread_id is None
@@ -529,7 +545,12 @@ class Working:
             return
         if kind == 'session':
             return  # handled by the turn's durable session callback
+        if kind == "thinking_tokens":
+            return self._note_thinking(text)
         self._last_event = time.monotonic()
+        with self._lock:
+            # Anything it says or runs ends the stretch of silent thinking.
+            self._thinking_since, self._thinking_shown = None, False
         if kind == "retract":
             # A Stop hook sent the held draft back for a rewrite. It was never
             # narration; the rewrite that follows is the answer.
@@ -568,6 +589,35 @@ class Working:
                 self._latest = text
                 self._lines.append(f"{TOOL_BULLET} {text}")
             self._dirty = True
+
+    def _note_thinking(self, text: str) -> None:
+        """A token count from a model thinking without words. Not narration:
+        it only keeps the header honest about what the silence is."""
+        try:
+            tokens = int(text)
+        except ValueError:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if self._thinking_since is None:
+                self._thinking_since = now
+            self._thinking_last, self._thinking_tokens = now, tokens
+            if (not self._thinking_shown
+                    and now - self._thinking_since >= THINKING_NOTE_SECONDS):
+                # Show it now rather than at the next 30-second refresh, and
+                # let a turn that has shown nothing yet open its block.
+                self._thinking_shown, self._dirty = True, True
+
+    def _thinking_note(self, now: float) -> str:
+        """' · thinking for 5m 30s (~32.8k tokens)', or '' when it is not."""
+        with self._lock:
+            since, last, tokens = (self._thinking_since, self._thinking_last,
+                                   self._thinking_tokens)
+        if (since is None or now - last >= THINKING_STALE_SECONDS
+                or now - since < THINKING_NOTE_SECONDS):
+            return ""
+        count = f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens)
+        return f" · thinking for {_clock(int(now - since))} (~{count} tokens)"
 
     def _flush_pending(self) -> None:
         """The held text block turned out to be narration: send it as a message."""
@@ -676,16 +726,19 @@ class Working:
         with self._lock:
             lines, steps = list(self._lines), self._steps
             anchor, anchor_units = self._anchor, self._anchor_units
-        seconds = int(self.elapsed)
-        clock = f"{seconds}s" if seconds < 60 else f"{seconds // 60}m {seconds % 60}s"
+        clock = _clock(int(self.elapsed))
         step_note = f" · {steps} step{'' if steps == 1 else 's'}" if steps else ""
         if done:
             head = f"{'stopped' if failed else 'done'} · {clock}{step_note}"
         else:
             head = f"working · {clock}{step_note}"
-            quiet = int(time.monotonic() - self._last_event)
-            if quiet >= QUIET_NOTE_SECONDS:
-                head += f" · nothing new for {quiet // 60}m {quiet % 60}s"
+            now = time.monotonic()
+            quiet = int(now - self._last_event)
+            thinking = self._thinking_note(now)
+            if thinking:
+                head += thinking
+            elif quiet >= QUIET_NOTE_SECONDS:
+                head += f" · nothing new for {_clock(quiet)}"
         prefix = anchor + "\n\n" if anchor else ""
         if done and not lines:
             return prefix + f"<i>{tgtext.escape(head)}</i>"
