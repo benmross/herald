@@ -729,3 +729,11 @@ server's host check, or a blank page, and saves a screenshot under
 `$HERALD_HOME/run/previews/`. `herald preview list` shows every preview and
 every other `tailscale serve` port, so stale ones are visible; `stop <name|port>`
 takes one down.
+
+`herald macinstall <path>.app --from <machine> [--to <machine>] [--open]` copies
+a Mac app bundle from the machine that built it to the user's Mac
+(`devices.test_mac` by default), quits the running copy, moves the old one to
+the Trash, installs, clears quarantine and reports the version. An unreachable
+target queues the install in `$HERALD_HOME/run/mac-installs.json`; the transient
+`herald-macinstall-drain` timer retries every five minutes for 24 hours, sends
+the user one message when it lands, and stops itself when the queue is empty.

@@ -76,5 +76,54 @@ class Parsing(unittest.TestCase):
         self.assertFalse(preview.BLOCKED.search("Welcome to the dashboard"))
 
 
+
+class QueuedInstalls(unittest.TestCase):
+    def setUp(self):
+        from herald import macinstall
+        self.m = macinstall
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.patches = [
+            mock.patch.object(macinstall, "QUEUE", self.tmp / "q.json"),
+            mock.patch.object(macinstall, "_ensure_timer", lambda: None),
+            mock.patch.object(macinstall, "_ssh_target", lambda n: n),
+            mock.patch.object(macinstall.subprocess, "run"),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def test_waits_while_asleep_then_installs_once_and_tells_the_user(self):
+        self.m.enqueue("/b/App.app", "mini", "macbook", False, "Try the new setup.")
+        self.m.enqueue("/b/App.app", "mini", "macbook", True, "Newer note.")
+        self.assertEqual(len(self.m._load()), 1, "a re-queued build replaces the older entry")
+        from herald import notify
+        with mock.patch.object(self.m, "reachable", return_value=False), \
+                mock.patch.object(notify, "push") as push:
+            self.assertEqual(self.m.drain(), [])
+            push.assert_not_called()
+        self.assertEqual(len(self.m._load()), 1)
+        done = {"app": "App.app", "version": "1.2 (30)"}
+        with mock.patch.object(self.m, "reachable", return_value=True), \
+                mock.patch.object(self.m, "install", return_value=done) as inst, \
+                mock.patch.object(notify, "push") as push:
+            self.m.drain()
+        inst.assert_called_once_with("/b/App.app", "mini", "macbook", True)
+        self.assertIn("App 1.2 (30) is now on your macbook. Newer note.", push.call_args[0][1])
+        self.assertEqual(self.m._load(), [])
+
+    def test_gives_up_after_a_day(self):
+        self.m.enqueue("/b/App.app", "mini", "macbook", False, "")
+        rows = self.m._load()
+        rows[0]["queued"] = (dt.datetime.now().astimezone() - dt.timedelta(hours=25)).isoformat()
+        self.m._save(rows)
+        with mock.patch.object(self.m, "reachable", return_value=False):
+            said = self.m.drain()
+        self.assertIn("gave up", said[0])
+        self.assertEqual(self.m._load(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

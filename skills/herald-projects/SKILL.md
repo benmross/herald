@@ -70,6 +70,13 @@ look at it. A dev server that binds the tailnet address itself is checked with
 `herald preview check <url>`. Only a passing link goes to the user. Stop the
 preview when its work is finished.
 
+**Put test builds on the user's Mac without being asked.** When a Mac app
+build is ready for them to try, `herald macinstall <path>.app --from <machine>`
+copies it from the build machine, quits the running copy, replaces it, clears
+quarantine and reports the version. If their Mac is asleep it queues, installs
+within five minutes of it waking (for a day), and tells them when it lands, so
+say "queued" rather than asking them to open the lid.
+
 **Batch work on a remote device into one script.** A machine reached over the
 network is a round trip away, so build, install, launch, screenshot and fetch as
 a single script that runs there and returns one artefact, such as a contact

@@ -1792,6 +1792,41 @@ def cmd_safety(args) -> int:
     return 0 if result.get("state") == "done" else 3
 
 
+def cmd_macinstall(args) -> int:
+    """Install a Mac app build on the user's Mac, or queue it until it wakes. See lib/herald/macinstall.py."""
+    from herald import macinstall  # noqa: PLC0415
+
+    if args.drain:
+        for line in macinstall.drain():
+            print(line)
+        return 0
+    if not args.app:
+        print("give the .app path (and --from the machine it was built on)", file=sys.stderr)
+        return 2
+    target = args.to or config.get("devices.test_mac")
+    if not target:
+        print("no --to and no devices.test_mac configured", file=sys.stderr)
+        return 2
+    ssh = macinstall._ssh_target(target)
+    if ssh and not macinstall.reachable(ssh):
+        if args.no_wait:
+            print(f"{target} is not reachable (asleep?); not queued because of --no-wait")
+            return 1
+        macinstall.enqueue(args.app, args.source, target, args.open, args.note or "")
+        print(f"{target} is not reachable (lid closed or asleep). Queued: it installs within "
+              f"five minutes of {target} waking, for the next 24 hours, and the user is told "
+              f"when it lands. Tell them it is queued; do not ask them to wake it unless urgent.")
+        return 0
+    try:
+        res = macinstall.install(args.app, args.source, target, args.open)
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    print(f"installed {res['app']} {res.get('version', '')} on {target} at {res.get('installed')}"
+          + (" (it was running; quit and reopened)" if res.get("was_running") == "1" else ""))
+    return 0
+
+
 def cmd_devices(args) -> int:
     """Machines a session can use: live state and who has claimed them. See lib/herald/devices.py."""
     from herald import devices  # noqa: PLC0415
@@ -2853,6 +2888,16 @@ def main() -> int:
     sa.add_argument("--actor", default="session")
     sa.add_argument("--timeout", type=int, default=600)
     sf.set_defaults(fn=cmd_safety)
+
+    mi = sub.add_parser("macinstall", help="install a .app on the user's Mac, or queue it until it wakes")
+    mi.add_argument("app", nargs="?", help="path to the .app bundle on --from (or here)")
+    mi.add_argument("--from", dest="source", help="machine it was built on (a devices.machines name)")
+    mi.add_argument("--to", help="target machine (default devices.test_mac)")
+    mi.add_argument("--open", action="store_true", help="open it after installing")
+    mi.add_argument("--note", help="appended to the message sent when a queued install lands")
+    mi.add_argument("--no-wait", action="store_true", help="fail instead of queueing")
+    mi.add_argument("--drain", action="store_true", help=argparse.SUPPRESS)
+    mi.set_defaults(fn=cmd_macinstall)
 
     dv = sub.add_parser("devices", help="machines to work on: live state, and claims on them")
     dv_sub = dv.add_subparsers(dest="op")
