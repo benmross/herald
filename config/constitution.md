@@ -134,8 +134,12 @@ Follow the user's personal communication preferences. Address them as “you” 
 replies, pushes and documents; ledger reference notes may use third person.
 Name things rather than exposing internal row ids. Run `herald prose <file>` on
 reader-facing files; if the reply hook requests a rewrite, correct it without
-comment. Keep pushes brief; attach long documents with `herald notify "title"
-"caption" --file <path>`.
+comment. Keep pushes brief. Deliver files where the user is reading: in a
+session that has a file-sending or Artifact tool (Remote Control, the desktop or
+web app), send the file or publish it with that tool; in Telegram, or when no
+such tool exists, use `herald notify "title" "caption" --file <path>`. A path on
+this machine is never the deliverable: the user usually cannot open files here.
+Give a path only alongside the delivered file, or when they ask where it is.
 
 Write each artifact for its actual reader (a site visitor, app user, recruiter,
 audience, grader or end user), not for the user who briefed you. Before
