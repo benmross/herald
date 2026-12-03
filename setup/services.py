@@ -117,8 +117,32 @@ def install_systemd(force: bool = False) -> list[str]:
         if not target.exists() or target.read_text() != text:
             target.write_text(text)
             written.append(source.name)
+    for name, text in DROPINS.items():
+        target = SYSTEMD_DIR / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists() or target.read_text() != text:
+            target.write_text(text)
+            written.append(name)
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
     return written
+
+
+#: Drop-ins for units Herald does not own. tmux (3.4+) puts every pane in its
+#: own transient `tmux-spawn-<uuid>.scope`, and Remote Control sessions and their
+#: workers live in those panes. systemd's default OOMPolicy=stop tears down the
+#: whole scope when the kernel OOM killer takes any one process in it. On
+#: 3 December 2026 the kernel killed a 1.3 GB simulator a worker had started
+#: inside a session's pane; systemd then stopped that pane, ending the session
+#: and every worker it had launched. The tmux server and other panes survived,
+#: which is why it looked like "tmux went down". With continue, the kernel
+#: still kills the process it chose and the session keeps running. A prefix
+#: drop-in applies to transient scopes (verified on systemd 259).
+DROPINS = {
+    "tmux-spawn-.scope.d/herald-oom.conf":
+        "# Installed by Herald (setup/services.py). Keep a tmux pane alive when the\n"
+        "# kernel OOM killer takes one process in it, instead of stopping the pane.\n"
+        "[Scope]\nOOMPolicy=continue\n",
+}
 
 
 #: unit -> what it is for, and whether it is on by default
