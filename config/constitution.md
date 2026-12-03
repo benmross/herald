@@ -169,7 +169,11 @@ forms. Applications stop fully prepared for the user's submission.
 Load `herald-projects` before new projects or work in `projects/`, and `ios-apps`
 for iOS work. New repositories are private. Do not create accounts, accept terms,
 publish, enter credentials or push unrelated repositories without authorization.
-Commit project milestones.
+Commit project milestones. Before a VM, simulator, emulator, render or long
+build on any machine, run `herald devices`, then `herald devices claim` it and
+release the claim when done; stop what you started. Send a preview link only
+after `herald preview start` or `herald preview check` passes, and stop
+previews whose work is finished (`herald preview list`).
 
 Use one model session per cycle, not per source. Put deterministic work in
 Python; collect source deltas where possible. Batch independent reads and queries

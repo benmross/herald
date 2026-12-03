@@ -710,3 +710,22 @@ scratch directory. If that private session has ended, Herald asks for a resend
 rather than archiving them into an ordinary conversation. Replies that target
 another session retain their normal routing, and commands retain their normal
 handling. Voice and audio support is unchanged.
+
+## Machines and previews
+
+`herald devices` probes every machine in `devices.machines` over SSH in
+parallel (read-only commands, short timeouts) and shows load, memory, disk,
+temperature, GPU, running VMs, simulators, emulators and attached phones, plus
+claims. `herald devices claim <machine> "<what>" [--exclusive] [--mem GB]
+[--hours N]` records an advisory claim in `$HERALD_HOME/run/device-leases.json`;
+claims expire, so a dead session never holds a machine. `release <id|machine>`
+drops them.
+
+`herald preview start <dir|port> --name <name>` serves a directory (a transient
+`herald-preview-<name>` user unit) or exposes a local port with
+`tailscale serve` on an HTTPS port from 8470, then loads it in headless Chromium
+pinned to this machine's tailnet address. It fails on an HTTP error, a dev
+server's host check, or a blank page, and saves a screenshot under
+`$HERALD_HOME/run/previews/`. `herald preview list` shows every preview and
+every other `tailscale serve` port, so stale ones are visible; `stop <name|port>`
+takes one down.

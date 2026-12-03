@@ -48,6 +48,28 @@ continuation had to rediscover what existed by reading the tree, and until it
 committed, every line was one stray `git checkout` from gone. `git log` is the
 cheapest handoff to your next self.
 
+**Pick the machine, then claim it.** `herald devices` shows every configured
+machine in about two seconds: reachable or not, load, memory, disk, temperature,
+GPU, running VMs, simulators, emulators and phones, and what other sessions
+have claimed. Choose from that and the machine roles in the personal rules; do
+not ask the user which device to use. Claim before heavy work:
+
+```bash
+herald devices claim legion "Unreal packaging build" --mem 10 --hours 3
+herald devices claim legion "GPU render" --exclusive   # nothing else heavy meanwhile
+herald devices release <id>                            # when done, and stop what you started
+```
+
+A refused claim names the holder: wait, share it without `--exclusive`, or ask.
+
+**Previews are checked before they are sent.** `herald preview start <dir|port>
+--name <name>` exposes it on the tailnet over HTTPS and opens it in headless
+Chromium as the user's browser would. It fails on an HTTP error, a dev server's
+host check (Vite's `allowedHosts`), or a blank page, and saves a screenshot:
+look at it. A dev server that binds the tailnet address itself is checked with
+`herald preview check <url>`. Only a passing link goes to the user. Stop the
+preview when its work is finished.
+
 **Batch work on a remote device into one script.** A machine reached over the
 network is a round trip away, so build, install, launch, screenshot and fetch as
 a single script that runs there and returns one artefact, such as a contact

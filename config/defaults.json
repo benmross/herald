@@ -280,5 +280,9 @@
       "vnc_path": "/vnc",
       "_vnc_comment": "With x11vnc and noVNC installed, login links open a live screen through websockify on 127.0.0.1:browser.ws_port, which must be reachable at url + vnc_path (e.g. `tailscale serve --https=8449 --set-path /vnc http://127.0.0.1:6093`)."
     }
+  },
+  "devices": {
+    "_comment": "Machines sessions may work on, for `herald devices`: name -> {ssh, os: linux|macos, role, local}. This machine is listed as \"here\" unless one entry sets local: true.",
+    "machines": {}
   }
 }
