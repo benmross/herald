@@ -153,6 +153,7 @@ SYSTEMD_UNITS = [
     ("herald-telegram.service", "the Telegram bridge", None),      # if configured
     ("herald-brain.service", "optional Claude Remote Control", False),
     ("herald-watchdog.timer", "restarts anything that stops working", True),
+    ("herald-sweep.timer", "daily clean-up of what finished work left running", True),
     ("herald-secrets.service", "the page a secret is pasted into", False),  # if a URL is set
     ("herald-browser.service", "the signed-in browser and its phone view", False),  # if a URL is set
     ("herald-browse-daemon.service", "the one connection to the browsers, for every agent", False),  # if Playwright is installed

@@ -1,0 +1,11 @@
+[Unit]
+Description=Herald — daily sweep for leftovers
+
+[Timer]
+OnCalendar=*-*-* 10:43
+RandomizedDelaySec=10min
+Persistent=true
+Unit=herald-sweep.service
+
+[Install]
+WantedBy=timers.target

@@ -290,5 +290,15 @@
     "window_tokens": 1000000,
     "warn": 0.8,
     "urgent": 0.92
+  },
+  "sweep": {
+    "_comment": "`herald sweep` (lib/herald/sweep.py), daily via herald-sweep.timer. Previews older than preview_days are stopped unless started with --keep; the rest are thresholds for what is reported.",
+    "preview_days": 3,
+    "transient_days": 2,
+    "workspace_hours": 24,
+    "idle_session_hours": 24,
+    "build_cache_gb": 2,
+    "disk_free_pct": 15,
+    "swap_pct": 80
   }
 }

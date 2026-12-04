@@ -158,5 +158,43 @@ class ProjectClaims(unittest.TestCase):
         self.assertIn("app/release (EXCLUSIVE", text)
 
 
+class Sweep(unittest.TestCase):
+    def test_old_previews_stop_unless_kept(self):
+        from herald import sweep
+        old = (dt.datetime.now().astimezone() - dt.timedelta(days=5)).isoformat()
+        new = dt.datetime.now().astimezone().isoformat()
+        rows = [{"name": "old", "created": old, "url": "u1"},
+                {"name": "kept", "created": old, "url": "u2", "keep": True},
+                {"name": "new", "created": new, "url": "u3"}]
+        with mock.patch.object(sweep.preview, "_load", return_value=rows), \
+                mock.patch.object(sweep.preview, "stop") as stop:
+            done = sweep.stale_previews(sweep.DEFAULTS, act=True)
+        stop.assert_called_once_with("old")
+        self.assertEqual(len(done), 1)
+        with mock.patch.object(sweep.preview, "_load", return_value=rows), \
+                mock.patch.object(sweep.preview, "stop") as stop:
+            sweep.stale_previews(sweep.DEFAULTS, act=False)
+        stop.assert_not_called()
+
+    def test_pressure_and_unclaimed_work(self):
+        from herald import sweep
+        status = [{"name": "box", "reachable": True, "leases": [], "disk_free_gb": "10",
+                   "disk_total_gb": "200", "swap_used_mb": "7000", "swap_total_mb": "8000",
+                   "vms": "winlab", "simulators_booted": "2"},
+                  {"name": "busy", "reachable": True, "leases": [{"id": "x"}], "vms": "big"}]
+        found = sweep.pressure(status, sweep.DEFAULTS) + sweep.unclaimed_heavy(status)
+        text = " | ".join(found)
+        self.assertIn("box: disk 10 GB free", text)
+        self.assertIn("swap 6/7 GB", text)
+        self.assertIn("winlab running with no claim", text)
+        self.assertNotIn("big", text, "a claimed machine's VM is someone's work")
+
+    def test_message_only_mentions_what_happened(self):
+        from herald import sweep
+        self.assertEqual(sweep.message({"cleaned": [], "report": []}), "")
+        msg = sweep.message({"cleaned": ["stopped preview a"], "report": []})
+        self.assertTrue(msg.startswith("The daily sweep cleaned up:"))
+
+
 if __name__ == "__main__":
     unittest.main()

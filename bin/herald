@@ -1792,6 +1792,20 @@ def cmd_safety(args) -> int:
     return 0 if result.get("state") == "done" else 3
 
 
+def cmd_sweep(args) -> int:
+    """Clean up what finished work left running; report what needs a decision. See lib/herald/sweep.py."""
+    from herald import notify, sweep  # noqa: PLC0415
+
+    result = sweep.run(act=not args.dry_run)
+    text = sweep.message(result)
+    print(text or "nothing left behind")
+    if not args.dry_run:
+        sweep.journal(result)
+        if args.notify and result["report"]:
+            notify.push("", text)
+    return 0
+
+
 def cmd_handoff(args) -> int:
     """Start a successor Remote Control session from a brief, and tell the user.
 
@@ -1922,7 +1936,7 @@ def cmd_preview(args) -> int:
 
     if args.op == "start":
         try:
-            row = preview.start(args.source, args.name)
+            row = preview.start(args.source, args.name, keep=args.keep)
         except (ValueError, RuntimeError, subprocess.CalledProcessError) as e:
             msg = getattr(e, "stderr", "") or str(e)
             print(f"could not start: {msg}".strip(), file=sys.stderr)
@@ -2785,7 +2799,7 @@ def cmd_search(args) -> int:
 # someone decides it is a read.
 PRIVATE_READS = {"status", "db", "fact", "find", "latency", "session", "check", "context", "search"}
 PRIVATE_READ_OPS = {"obligation": ("op", {"list"}), "deadline": ("op", {"list"}),
-                    "safety": ("op", {"status", "test"}), "root": ("op", {"status"}), "devices": ("op", {"status", None}),
+                    "safety": ("op", {"status", "test"}), "root": ("op", {"status"}), "devices": ("op", {"status", None}), "sweep": ("dry_run", {True}),
                     "secret": ("op", {"has", "status"}),
                     "config": ("action", {"get", "path"}), "ext": ("action", {"list", "available", "check"})}
 
@@ -2950,6 +2964,11 @@ def main() -> int:
     sa.add_argument("--timeout", type=int, default=600)
     sf.set_defaults(fn=cmd_safety)
 
+    sw = sub.add_parser("sweep", help="clean up what finished work left running; report the rest")
+    sw.add_argument("--dry-run", action="store_true", help="report only; clean nothing")
+    sw.add_argument("--notify", action="store_true", help="message the user when something needs a decision")
+    sw.set_defaults(fn=cmd_sweep)
+
     ho = sub.add_parser("handoff", help="start a successor Remote Control session from a brief")
     ho.add_argument("--brief", required=True, help="file with the brief for the successor")
     ho.add_argument("--name", required=True, help="short name for the new session")
@@ -2988,6 +3007,8 @@ def main() -> int:
     pvs = pv_sub.add_parser("start", help="serve a directory or expose a local port, then check it")
     pvs.add_argument("source", help="a directory, a local port, or http://127.0.0.1:PORT")
     pvs.add_argument("--name", required=True, help="short name, reused to replace it")
+    pvs.add_argument("--keep", action="store_true",
+                     help="long-lived: the daily sweep leaves it running (default: stopped after a few days)")
     pvc = pv_sub.add_parser("check", help="load any URL as the user's browser would")
     pvc.add_argument("url")
     pvc.add_argument("--json", action="store_true")

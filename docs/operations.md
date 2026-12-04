@@ -749,3 +749,17 @@ brief under `ledger/documents/handoffs/`, starts the successor as a Remote
 Control background session told not to load the old transcript, and messages
 the user. Telegram topics are told to suggest /new instead, which carries the
 last turns over.
+
+## The daily sweep
+
+`herald sweep` (daily at about 10:45 AM through `herald-sweep.timer`, which runs
+it with `--notify`) cleans up what is reversible and plainly finished: previews
+older than `sweep.preview_days` unless started with `--keep`, `tailscale serve`
+ports with nothing listening behind them, browser workers of closed workspaces,
+and Docker build cache over `sweep.build_cache_gb` plus dangling images. It
+reports, with the command to act, long-running `systemd-run` units on every
+Linux machine, VMs, simulators and emulators running with no claim, browser
+workspaces open past `sweep.workspace_hours`, Claude sessions idle past
+`sweep.idle_session_hours`, and low disk or deep swap. It messages only when
+there is something to decide, and journals what it did. `--dry-run` changes
+nothing.

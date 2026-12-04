@@ -95,7 +95,7 @@ def _unit(name: str) -> str:
     return "herald-preview-" + re.sub(r"[^A-Za-z0-9_.-]", "-", name)
 
 
-def start(source: str, name: str) -> dict:
+def start(source: str, name: str, keep: bool = False) -> dict:
     """Serve a directory, or expose a local port, on the tailnet. Does not check."""
     rows = [r for r in _load() if r["name"] != name]
     existing = next((r for r in _load() if r["name"] == name), None)
@@ -128,7 +128,7 @@ def start(source: str, name: str) -> dict:
     host, _ip = identity()
     row = {"name": name, "source": str(path.resolve()) if path.is_dir() else source,
            "target": target, "https_port": https_port, "unit": unit,
-           "url": f"https://{host}:{https_port}/",
+           "url": f"https://{host}:{https_port}/", "keep": keep,
            "created": dt.datetime.now().astimezone().isoformat(timespec="seconds")}
     rows.append(row)
     _save(rows)

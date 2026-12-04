@@ -1,0 +1,11 @@
+[Unit]
+Description=Herald — clean up what finished work left running, and report the rest
+
+[Service]
+Type=oneshot
+WorkingDirectory={{ROOT}}
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart={{ROOT}}/venv/bin/python {{ROOT}}/bin/herald sweep --notify
+TimeoutStartSec=600

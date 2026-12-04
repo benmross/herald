@@ -52,7 +52,7 @@ LOCK = config.HOME / "run" / "device-leases.lock"
 LINUX_PROBE = r"""
 echo "load=$(cut -d' ' -f1-3 /proc/loadavg)"
 echo "cpus=$(nproc)"
-awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{printf "mem_used_mb=%d\nmem_total_mb=%d\n",(t-a)/1024,t/1024}' /proc/meminfo
+awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}/SwapTotal/{st=$2}/SwapFree/{sf=$2}END{printf "mem_used_mb=%d\nmem_total_mb=%d\nswap_used_mb=%d\nswap_total_mb=%d\n",(t-a)/1024,t/1024,(st-sf)/1024,st/1024}' /proc/meminfo
 df -Pk / | awk 'NR==2{printf "disk_free_gb=%.0f\ndisk_total_gb=%.0f\n",$4/1048576,$2/1048576}'
 t=$(cat /sys/class/hwmon/hwmon*/temp*_input 2>/dev/null | sort -n | tail -1)
 [ -n "$t" ] && echo "temp_c=$((t/1000))"
