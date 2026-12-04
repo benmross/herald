@@ -1878,10 +1878,16 @@ def cmd_devices(args) -> int:
     op = args.op or "status"
     if op == "status":
         rows = devices.status(args.names or None)
+        held = devices.leases()
         if args.json:
-            print(json.dumps(rows, indent=1))
+            print(json.dumps({"machines": rows,
+                              "projects": [h for h in held if h["machine"].startswith("repo:")]},
+                             indent=1))
         else:
             print(devices.render(rows))
+            extra = devices.render_repo_claims(held)
+            if extra:
+                print("\n" + extra)
         return 0
     if op == "claim":
         try:
@@ -1891,13 +1897,15 @@ def cmd_devices(args) -> int:
             print(f"no machine called {args.machine}; see `herald devices`", file=sys.stderr)
             return 2
         if lease:
-            print(f"claimed {args.machine} (id {lease['id']}, until {lease['expires']}). "
+            until = config.clock(dt.datetime.fromisoformat(lease["expires"]).astimezone(config.tz()))
+            print(f"claimed {args.machine} (id {lease['id']}, until {until}). "
                   f"Release with `herald devices release {lease['id']}` when done.")
             return 0
         print(f"{args.machine} is already claimed:", file=sys.stderr)
         for c in conflicts:
             kind = "exclusive" if c["exclusive"] else "shared"
-            print(f"  {c['id']} ({kind}, until {c['expires']}): {c['what']} [{c['by']}]",
+            until = config.clock(dt.datetime.fromisoformat(c["expires"]).astimezone(config.tz()))
+            print(f"  {c['id']} ({kind}, until {until}): {c['what']} [{c['by']}]",
                   file=sys.stderr)
         print("Wait for it, share it without --exclusive, or ask the user.", file=sys.stderr)
         return 3
@@ -2965,7 +2973,7 @@ def main() -> int:
     dvs.add_argument("names", nargs="*")
     dvs.add_argument("--json", action="store_true")
     dvc = dv_sub.add_parser("claim", help="say you are about to run something heavy on a machine")
-    dvc.add_argument("machine")
+    dvc.add_argument("machine", help="a machine name, or repo:<project>/<what> for a release or shared branch")
     dvc.add_argument("what", help="what you are running, in a few words")
     dvc.add_argument("--hours", type=float, default=2.0, help="expires after this (default 2)")
     dvc.add_argument("--exclusive", action="store_true",

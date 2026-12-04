@@ -171,7 +171,9 @@ for iOS work. New repositories are private. Do not create accounts, accept terms
 publish, enter credentials or push unrelated repositories without authorization.
 Commit project milestones. Before a VM, simulator, emulator, render or long
 build on any machine, run `herald devices`, then `herald devices claim` it and
-release the claim when done; stop what you started. Send a preview link only
+release the claim when done; stop what you started. Before cutting a release,
+publishing, or pushing a branch another session may also push, claim
+`repo:<project>/release` (or the branch) with `--exclusive`. Send a preview link only
 after `herald preview start` or `herald preview check` passes, and stop
 previews whose work is finished (`herald preview list`).
 

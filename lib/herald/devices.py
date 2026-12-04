@@ -18,6 +18,12 @@ This machine is always included as "here" unless one entry sets `"local": true`.
 `status()` probes every machine in parallel over SSH (read-only commands, a
 short timeout, so an asleep laptop costs a few seconds, not a hang).
 
+The same claims cover work that is not a machine: `repo:<project>/<what>`
+(`repo:bubble-wrap/release`). On 3 December 2026 two sessions each built and
+published an Android 1.0.4 of the same app within minutes, each missing the
+other's changes. A session about to cut a release, publish, or push a shared
+branch claims it exclusively first, and the second session is told who holds it.
+
 Leases are advisory records, not locks the kernel enforces: a session about to
 start a VM, a simulator, an emulator, a render or a long build claims the
 machine, says what it is doing and roughly how much memory it needs, and
@@ -181,7 +187,7 @@ def leases() -> list[dict]:
 def claim(machine: str, what: str, hours: float = 2.0, exclusive: bool = False,
           mem_gb: float | None = None, by: str | None = None) -> tuple[dict | None, list[dict]]:
     """Record a claim. Returns (lease, []) or (None, conflicting leases)."""
-    if machine not in machines():
+    if machine not in machines() and not machine.startswith("repo:"):
         raise KeyError(machine)
     with _locked():
         rows = _load()
@@ -220,6 +226,18 @@ def _age(iso: str) -> str:
     left = dt.datetime.fromisoformat(iso) - _now()
     mins = int(left.total_seconds() // 60)
     return f"{mins // 60}h{mins % 60:02d}m" if mins >= 60 else f"{max(mins, 0)}m"
+
+
+def render_repo_claims(held: list[dict]) -> str:
+    rows = [h for h in held if h["machine"].startswith("repo:")]
+    if not rows:
+        return ""
+    lines = ["project claims"]
+    for lease in rows:
+        kind = "EXCLUSIVE" if lease["exclusive"] else "shared"
+        lines.append(f"  {lease['machine'][5:]} ({kind}, {_age(lease['expires'])} left, id "
+                     f"{lease['id']}): {lease['what']}  [{lease['by']}]")
+    return "\n".join(lines)
 
 
 def render(rows: list[dict]) -> str:

@@ -143,5 +143,20 @@ class TailnetNames(unittest.TestCase):
         self.assertFalse(safety.host_allowed("friends-box", names))
 
 
+class ProjectClaims(unittest.TestCase):
+    def test_repo_claims_need_no_machine_and_block_a_second_releaser(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        with mock.patch.object(devices, "LEASES", tmp / "l.json"), \
+                mock.patch.object(devices, "LOCK", tmp / "l.lock"), \
+                mock.patch.object(devices, "machines", lambda: {}):
+            first, _ = devices.claim("repo:app/release", "Android 1.0.6", exclusive=True, by="a")
+            second, conflicts = devices.claim("repo:app/release", "Android 1.0.6", by="b")
+            text = devices.render_repo_claims(devices.leases())
+        self.assertTrue(first)
+        self.assertIsNone(second)
+        self.assertEqual(conflicts[0]["by"], "a")
+        self.assertIn("app/release (EXCLUSIVE", text)
+
+
 if __name__ == "__main__":
     unittest.main()

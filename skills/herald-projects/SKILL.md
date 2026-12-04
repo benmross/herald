@@ -62,6 +62,15 @@ herald devices release <id>                            # when done, and stop wha
 
 A refused claim names the holder: wait, share it without `--exclusive`, or ask.
 
+Claims also cover a project's releases and shared branches. On 3 December 2026
+two sessions each published an Android 1.0.4 of the same app within minutes,
+each missing the other's changes. Before building a release, publishing or
+pushing a branch another session might push, claim it:
+
+```bash
+herald devices claim repo:bubble-wrap/release "Android 1.0.6" --exclusive --hours 1
+```
+
 **Previews are checked before they are sent.** `herald preview start <dir|port>
 --name <name>` exposes it on the tailnet over HTTPS and opens it in headless
 Chromium as the user's browser would. It fails on an HTTP error, a dev server's
