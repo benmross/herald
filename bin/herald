@@ -2086,7 +2086,16 @@ def cmd_browse(args) -> int:
     workspace = getattr(args, "workspace", None)
     if op in ('workspaces', 'workspace'):
         from herald import browser_workspaces as bw
-        if op == 'workspace':
+        if op == 'workspace' and getattr(args, 'close', False):
+            if not args.name:
+                print('name the workspace to close', file=sys.stderr)
+                return 2
+            try:
+                print(f"closed {bw.retire(args.name)['id']}; its browser worker is stopped")
+            except bw.Busy as e:
+                print(str(e), file=sys.stderr)
+                return 1
+        elif op == 'workspace':
             print(bw.create(args.name)['id'])
         else:
             for w in bw.all_workspaces():
@@ -3234,8 +3243,10 @@ def main() -> int:
     bw.add_argument("--timeout", type=float, help="seconds one command may take (default 180)")
     bw_sub = bw.add_subparsers(dest="op", required=True)
     bw_sub.add_parser("workspaces", help="list durable browser ownership")
-    x = bw_sub.add_parser("workspace", help="register a separate browser workspace")
+    x = bw_sub.add_parser("workspace", help="register a separate browser workspace, or --close one")
     x.add_argument("name", nargs="?")
+    x.add_argument("--close", action="store_true",
+                   help="close a finished workspace and stop its browser worker")
     bw_sub.add_parser("status", help="whether the daemon and each browser actually work")
     x = bw_sub.add_parser("heal", help="close tabs that stopped answering or were abandoned")
     x.add_argument("--restart", action="store_true", help="start a fresh browser (sign-ins kept, tabs lost)")

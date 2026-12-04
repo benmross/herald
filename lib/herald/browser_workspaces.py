@@ -361,6 +361,37 @@ def return_group(group):
         c.execute("UPDATE applications SET status='filling' WHERE id IN (SELECT app_id FROM application_review_members WHERE group_id=?) AND status='filled'",(group,))
 
 
+def retire(workspace):
+    """Close a workspace a session registered and stop its browser worker.
+
+    Workspaces made with `herald browse workspace <name>` were never closed:
+    only application review groups closed theirs. Each kept its own Chromium,
+    came back on every restart, and held one of the `max_workspaces` slots, so
+    on 3 December 2026 two finished sessions' workspaces left none free for new
+    work. Refuses the default workspace, one the user is driving or reviewing,
+    and one still bound to an unfinished application."""
+    workspace = name(workspace)
+    if workspace == 'default':
+        raise Busy('The default workspace is never closed.')
+    r = get(workspace)
+    if not r:
+        raise Busy(f'No browser workspace called {workspace}.')
+    if r['state'] in ('human', 'review'):
+        raise Busy(f'{workspace} is in {r["state"]} use; leave it to the user.')
+    with db.session() as c:
+        open_apps = c.execute(
+            "SELECT count(*) FROM application_browser b JOIN applications a ON a.id=b.app_id "
+            "WHERE b.workspace=? AND a.status NOT IN ('submitted','rejected','closed','withdrawn')",
+            (workspace,)).fetchone()[0]
+        if open_apps:
+            raise Busy(f'{workspace} holds {open_apps} unfinished application(s).')
+        c.execute("UPDATE browser_workspaces SET state='closed' WHERE id=?", (workspace,))
+    if managed_workers() and not remote.is_remote(workspace):
+        subprocess.run(['systemctl', '--user', 'stop', 'herald-browser-worker@' + workspace + '.service'],
+                       check=False, timeout=30)
+    return get(workspace)
+
+
 def stop_closed(workspace):
     if workspace == 'default' or get(workspace)['state'] != 'closed':
         raise Busy('Unfinished browser work cannot be stopped.')
