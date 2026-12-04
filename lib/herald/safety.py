@@ -741,6 +741,51 @@ def ssh_hosts(path: str = "~/.ssh/config") -> list[str]:
     return out
 
 
+def tailnet_hosts(home: str | None = None, max_age: float = 600.0) -> list[str]:
+    """Short names of tailnet machines on the user's own Tailscale account.
+
+    Tailscale addresses and *.ts.net names are already allowed, but once
+    MagicDNS is on, sessions reach machines by bare name (`bens-mac-mini`) and
+    the guard blocked copying a build to the user's own Mac by that name
+    (3 December 2026; the user approved allowing these the same day). Only
+    peers owned by this machine's own Tailscale user count: a machine someone
+    else shared into the tailnet is not the user's. Cached for ten minutes,
+    since the guard runs before every tool call."""
+    import json  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import time  # noqa: PLC0415
+    cache = os.path.join(home, "run", "safety-tailnet-hosts.json") if home else None
+    if cache:
+        try:
+            if time.time() - os.path.getmtime(cache) < max_age:
+                with open(cache) as f:
+                    return json.load(f)
+        except (OSError, ValueError):
+            pass
+    try:
+        r = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True,
+                           timeout=3)
+        st = json.loads(r.stdout or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    me = (st.get("Self") or {}).get("UserID")
+    out: list[str] = []
+    for peer in [st.get("Self") or {}, *(st.get("Peer") or {}).values()]:
+        if me is None or peer.get("UserID") != me:
+            continue
+        for name in (peer.get("HostName"), (peer.get("DNSName") or "").split(".")[0]):
+            if name and name.lower() not in out:
+                out.append(name.lower())
+    if cache:
+        try:
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            with open(cache, "w") as f:
+                json.dump(out, f)
+        except OSError:
+            pass
+    return out
+
+
 def allow_dir(home: str) -> str:
     return os.path.join(home, "run", "safety")
 
@@ -786,7 +831,8 @@ def load(root: str, home: str) -> Settings:
     exp = lambda xs: [_expand(x, root, home) for x in xs or [] if isinstance(x, str)]  # noqa: E731
     return Settings(
         rules={k: v for k, v in (raw.get("rules") or {}).items() if not k.startswith("_")},
-        allow_hosts=[h for h in raw.get("allow_hosts") or [] if isinstance(h, str)] + ssh_hosts(),
+        allow_hosts=[h for h in raw.get("allow_hosts") or [] if isinstance(h, str)]
+        + ssh_hosts() + tailnet_hosts(home),
         protected_paths=exp(raw.get("protected_paths")),
         secret_paths=exp(raw.get("secret_paths")),
         self_paths=exp(raw.get("self_paths")),

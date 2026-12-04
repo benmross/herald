@@ -125,5 +125,23 @@ class QueuedInstalls(unittest.TestCase):
         self.assertEqual(self.m._load(), [])
 
 
+class TailnetNames(unittest.TestCase):
+    def test_only_peers_on_the_users_own_account_count(self):
+        import json
+        from herald import safety
+        status = {"Self": {"UserID": 1, "HostName": "server", "DNSName": "server.t.ts.net."},
+                  "Peer": {"a": {"UserID": 1, "HostName": "Sam's Mac mini",
+                                 "DNSName": "sams-mac-mini.t.ts.net."},
+                           "b": {"UserID": 2, "HostName": "friends-box",
+                                 "DNSName": "friends-box.other.ts.net."}}}
+        fake = mock.Mock(stdout=json.dumps(status))
+        with mock.patch("subprocess.run", return_value=fake):
+            names = safety.tailnet_hosts(None)
+        self.assertIn("sams-mac-mini", names)
+        self.assertNotIn("friends-box", names)
+        self.assertTrue(safety.host_allowed("sams-mac-mini", names))
+        self.assertFalse(safety.host_allowed("friends-box", names))
+
+
 if __name__ == "__main__":
     unittest.main()
