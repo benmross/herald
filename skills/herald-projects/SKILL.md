@@ -93,6 +93,17 @@ only; plain text body up to 4 MB) and read them with `herald devlog show <app>`.
 In late November the user pasted one app's log into chat about ten times. Keep
 the upload in debug or TestFlight builds only, never in a public release.
 
+**One copy of a project per machine.** On a build machine keep exactly one
+folder per project, named after it (`~/Developer/<project>` on a Mac,
+`~/Projects/<project>` on Linux), and sync the branch you are building into
+it. Do not make `-release`, `-check`, `-ios` or `-v2` copies: by December 2026
+one Mac had six Emulsion folders and five Bubble Wrap folders, and a sync with a
+different exclusion list can wipe another copy's build outputs. Here, extra
+working folders are git worktrees of the one checkout, made only while a branch
+is in flight, and removed once it is pushed (`git worktree remove`; stash any
+uncommitted changes first). Copies of other people's repositories belong in
+`~/archive` once their work is done.
+
 **Batch work on a remote device into one script.** A machine reached over the
 network is a round trip away, so build, install, launch, screenshot and fetch as
 a single script that runs there and returns one artefact, such as a contact
