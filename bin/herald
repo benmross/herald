@@ -1792,6 +1792,29 @@ def cmd_safety(args) -> int:
     return 0 if result.get("state") == "done" else 3
 
 
+def cmd_devlog(args) -> int:
+    """Logs posted by test builds (bin/herald-devlog)."""
+    from herald import preview  # noqa: PLC0415
+
+    base = config.HOME / "run" / "devlogs"
+    if args.op == "url":
+        _host, ip = preview.identity()
+        print(f"http://{ip}:{config.get('devlog.port', 8798)}/log/{args.app or '<app>'}")
+        return 0
+    apps = [args.app] if args.app else sorted(p.name for p in base.glob("*") if p.is_dir())
+    logs = sorted((f for a in apps for f in (base / a).glob("*.txt")), key=lambda f: f.stat().st_mtime)
+    if args.op == "list":
+        for f in logs[-30:]:
+            print(f"{f.parent.name}  {f.name}  {f.stat().st_size} bytes")
+        if not logs:
+            print("no logs yet")
+        return 0
+    for f in logs[-args.last:]:
+        print(f"== {f.parent.name}/{f.name}")
+        print(f.read_text(errors="replace"))
+    return 0 if logs else 1
+
+
 def cmd_reader(args) -> int:
     """Check public-facing text against its real reader. See lib/herald/readercheck.py."""
     from herald import readercheck  # noqa: PLC0415
@@ -2982,6 +3005,16 @@ def main() -> int:
     sa.add_argument("--actor", default="session")
     sa.add_argument("--timeout", type=int, default=600)
     sf.set_defaults(fn=cmd_safety)
+
+    dl2 = sub.add_parser("devlog", help="logs posted by test builds over the tailnet")
+    dl2_sub = dl2.add_subparsers(dest="op", required=True)
+    for op, text in (("url", "the address a debug build should POST its log to"),
+                     ("list", "logs received, newest last"), ("show", "print the newest logs")):
+        x = dl2_sub.add_parser(op, help=text)
+        x.add_argument("app", nargs="?")
+        if op == "show":
+            x.add_argument("--last", type=int, default=1)
+    dl2.set_defaults(fn=cmd_devlog)
 
     rd = sub.add_parser("reader", help="check public-facing text against the reader it is for")
     rd.add_argument("source", help="a file (Markdown, HTML, text) or a URL")

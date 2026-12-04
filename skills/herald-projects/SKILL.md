@@ -86,6 +86,13 @@ quarantine and reports the version. If their Mac is asleep it queues, installs
 within five minutes of it waking (for a day), and tells them when it lands, so
 say "queued" rather than asking them to open the lid.
 
+**Test builds report back by themselves.** When the user is testing a build on
+a phone or laptop and you need its diagnostics (a reading log, timings, an error
+trail), have the debug build POST them to `herald devlog url <app>` (tailnet
+only; plain text body up to 4 MB) and read them with `herald devlog show <app>`.
+In late November the user pasted one app's log into chat about ten times. Keep
+the upload in debug or TestFlight builds only, never in a public release.
+
 **Batch work on a remote device into one script.** A machine reached over the
 network is a round trip away, so build, install, launch, screenshot and fetch as
 a single script that runs there and returns one artefact, such as a contact

@@ -763,3 +763,12 @@ workspaces open past `sweep.workspace_hours`, Claude sessions idle past
 `sweep.idle_session_hours`, and low disk or deep swap. It messages only when
 there is something to decide, and journals what it did. `--dry-run` changes
 nothing.
+
+## Logs from test builds
+
+`herald-devlog.service` listens on this machine's tailnet address
+(`devlog.port`, default 8798). A debug build POSTs plain text to `/log/<app>`
+(up to 4 MB) and it is saved under `$HERALD_HOME/run/devlogs/<app>/` with the
+time and the sender's tailnet address. `herald devlog url <app>` prints the
+address to build in; `herald devlog list` and `herald devlog show <app>
+[--last N]` read them. Nothing posted is executed or parsed.

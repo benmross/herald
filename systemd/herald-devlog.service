@@ -1,0 +1,17 @@
+[Unit]
+Description=Herald — receive logs that test builds post over the tailnet
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+WorkingDirectory={{ROOT}}
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart={{ROOT}}/venv/bin/python {{ROOT}}/bin/herald-devlog
+Restart=always
+RestartSec=20
+MemoryMax=200M
+
+[Install]
+WantedBy=default.target
