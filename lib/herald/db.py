@@ -355,7 +355,11 @@ CREATE TABLE IF NOT EXISTS actions (
     -- gwrite/red.py refuse to write a red row without one, so a red action in
     -- this table either points at an approval the user granted or does not
     -- exist.
-    approval_id INTEGER
+    approval_id INTEGER,
+    -- Which Google account a gwrite call wrote to. NULL is the main account,
+    -- which is every row written before 4 Dec 2026; a second account is
+    -- named here so the digest can say where it happened.
+    account     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_actions_unreported ON actions (reported_at, ts);
 
@@ -520,6 +524,7 @@ def _migrate(con: sqlite3.Connection) -> None:
     for col in ("startup_ms", "model_ms", "tool_ms", "round_trips"):
         _add_column_if_missing(con, "runs", col, "INTEGER")
     _add_column_if_missing(con, "actions", "approval_id", "INTEGER")
+    _add_column_if_missing(con, "actions", "account", "TEXT")
     for col in ("announced_at", "confirmed_at", "asked_at"):
         _add_column_if_missing(con, "commitments", col, "TEXT")
     for col in ("watch_url", "watch_for", "watch_hash", "watch_checked",
@@ -575,8 +580,12 @@ def put_fact(con: sqlite3.Connection, source: str, kind: str, *,
 def record_action(con: sqlite3.Connection, *, actor: str, tier: str, kind: str,
                   summary: str, target: str | None = None,
                   ref: str | None = None,
-                  approval_id: int | None = None) -> int:
+                  approval_id: int | None = None,
+                  account: str | None = None) -> int:
     """Log one write that happened outside the ledger. See the actions table.
+
+    `account` names a Google account other than the main one; None is the main
+    account.
 
     Refuses rather than records a bad row. The tier used to be a free-text label
     nobody checked, so a caller could file a red action as green and the digest
@@ -596,12 +605,17 @@ def record_action(con: sqlite3.Connection, *, actor: str, tier: str, kind: str,
             raise PermissionError(
                 f"approval {approval_id} is not granted "
                 f"({row[0] if row else 'missing'}); red action {kind!r} not recorded")
+    cols = ["ts", "actor", "tier", "kind", "target", "summary", "ref", "approval_id"]
+    vals = [now(), actor, tier, kind, target, summary, ref, approval_id]
+    if account is not None:
+        # Named only when set, so a main-account write is the same statement
+        # it always was.
+        cols.append("account")
+        vals.append(account)
     cur = con.execute(
-        """
-        INSERT INTO actions (ts, actor, tier, kind, target, summary, ref, approval_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
-        """,
-        (now(), actor, tier, kind, target, summary, ref, approval_id),
+        f"INSERT INTO actions ({', '.join(cols)}) "
+        f"VALUES ({', '.join('?' * len(cols))}) RETURNING id",
+        vals,
     )
     return _one(cur)
 

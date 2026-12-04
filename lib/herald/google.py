@@ -37,10 +37,16 @@ def available() -> bool:
     return (credentials_dir() / "token.json").exists()
 
 
-def service(api: str, version: str):
-    """An authenticated google-api-python-client resource, e.g. service("gmail", "v1")."""
+def service(api: str, version: str, account: str | None = None):
+    """An authenticated google-api-python-client resource, e.g. service("gmail", "v1").
+
+    `account` picks a second authorized account by the name the helper knows
+    it by; None is the main one, called exactly as before.
+    """
     _ensure_path()
     from google_api import get_service  # noqa: PLC0415 -- path must be set first
+    if account:
+        return get_service(api, version, account=account)
     return get_service(api, version)
 
 

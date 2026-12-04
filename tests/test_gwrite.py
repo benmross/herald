@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import copy
+import os
 import pathlib
+import sqlite3
 import sys
+import types
 import unittest
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
-from herald import calsync, gwrite  # noqa: E402
+from herald import calsync, db, google, gwrite  # noqa: E402
 
 
 def event(url):
@@ -148,6 +151,107 @@ class GmailDrafts(unittest.TestCase):
                                    subject="Summer", body="Updated", draft_id="existing")
         drafts.create.assert_not_called()
         audit.assert_not_called()
+
+
+class SecondAccount(unittest.TestCase):
+    """Drive and Docs writes reach the account asked for, and the log says which.
+
+    get_service itself is replaced by a stand-in module, so these check the
+    real path from gwrite through google.service to the credentials helper.
+    """
+
+    def setUp(self):
+        self.con = sqlite3.connect(":memory:")
+        self.addCleanup(self.con.close)
+        self.con.row_factory = sqlite3.Row
+        self.con.executescript(db.SCHEMA)
+        db._migrate(self.con)
+        self.svc = mock.MagicMock()
+        self.svc.documents.return_value.create.return_value.execute.return_value = {
+            "documentId": "doc1"}
+        self.svc.files.return_value.create.return_value.execute.return_value = {
+            "id": "file1", "name": "notes"}
+        self.svc.files.return_value.update.return_value.execute.return_value = {
+            "id": "file1", "name": "notes"}
+        self.svc.files.return_value.list.return_value.execute.return_value = {"files": []}
+        self.private_file({"name": "notes", "ownedByMe": True, "shared": False})
+        self.get_service = mock.Mock(return_value=self.svc)
+        helper = types.ModuleType("google_api")
+        helper.get_service = self.get_service
+        for patch in (mock.patch.dict(sys.modules, {"google_api": helper}),
+                      mock.patch.object(google, "_ensure_path"),
+                      mock.patch.dict(os.environ)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("GOOGLE_AGENT_ACCOUNT", None)
+
+    def private_file(self, meta):
+        self.svc.files.return_value.get.return_value.execute.return_value = meta
+
+    def accounts(self):
+        return [r["account"] for r in self.con.execute(
+            "SELECT account FROM actions ORDER BY id")]
+
+    def test_default_is_the_main_account(self):
+        gwrite.doc_create(self.con, actor="test", title="Notes")
+        gwrite.doc_batch_update(self.con, actor="test", doc_id="doc1",
+                                requests=[], summary="edited")
+        gwrite.drive_update(self.con, actor="test", file_id="file1", name="notes")
+        for call in self.get_service.call_args_list:
+            self.assertEqual(call.kwargs, {})
+        self.assertEqual(self.get_service.call_args_list[0].args, ("docs", "v1"))
+        # The main account keeps its old behaviour: no ownership lookup.
+        self.svc.files.return_value.get.assert_not_called()
+        self.assertEqual(self.accounts(), [None, None, None])
+
+    def test_school_reaches_get_service_and_the_log(self):
+        doc = gwrite.doc_create(self.con, actor="test", title="Findings",
+                                account="school")
+        gwrite.doc_batch_update(self.con, actor="test", doc_id=doc["documentId"],
+                                requests=[{"insertText": {"location": {"index": 1},
+                                                          "text": "Hi"}}],
+                                summary="first draft", account="school")
+        gwrite.drive_create(self.con, actor="test", name="notes.txt", content="x",
+                            account="school")
+        self.assertTrue(self.get_service.call_args_list)
+        for call in self.get_service.call_args_list:
+            self.assertEqual(call.kwargs, {"account": "school"})
+        self.assertIn(mock.call("docs", "v1", account="school"),
+                      self.get_service.call_args_list)
+        self.assertEqual(self.accounts(), ["school"] * 3)
+
+    def test_script_wide_account_is_what_gets_logged(self):
+        with mock.patch.dict("os.environ", {"GOOGLE_AGENT_ACCOUNT": "school"}):
+            gwrite.doc_create(self.con, actor="test", title="Findings")
+        self.get_service.assert_called_with("docs", "v1", account="school")
+        self.assertEqual(self.accounts(), ["school"])
+
+    def test_school_refuses_files_it_does_not_own_or_has_shared(self):
+        for meta in ({"name": "Team doc", "ownedByMe": False, "shared": True},
+                     {"name": "Mine, shared", "ownedByMe": True, "shared": True}):
+            with self.subTest(meta=meta):
+                self.private_file(meta)
+                with self.assertRaises(PermissionError):
+                    gwrite.doc_batch_update(self.con, actor="test", doc_id="doc9",
+                                            requests=[], summary="x",
+                                            account="school")
+                with self.assertRaises(PermissionError):
+                    gwrite.drive_update(self.con, actor="test", file_id="doc9",
+                                        content="x", account="school")
+        self.svc.documents.return_value.batchUpdate.assert_not_called()
+        self.svc.files.return_value.update.assert_not_called()
+        self.assertEqual(self.accounts(), [])
+
+    def test_school_folder_must_be_its_own(self):
+        gwrite.drive_create(self.con, actor="test", name="notes.txt", content="x",
+                            folder="Notes", account="school")
+        q = self.svc.files.return_value.list.call_args_list[0].kwargs["q"]
+        self.assertIn("'me' in owners", q)
+        self.svc.files.return_value.list.return_value.execute.return_value = {
+            "files": [{"id": "team", "shared": True}]}
+        with self.assertRaises(PermissionError):
+            gwrite.drive_create(self.con, actor="test", name="notes.txt",
+                                content="x", folder="Notes", account="school")
 
 
 if __name__ == "__main__":

@@ -297,9 +297,9 @@ def merge_for_update(existing: dict, desired: dict) -> dict:
 
 
 def _log(con, actor: str, tier: str, kind: str, target: str, summary: str,
-         ref: str | None) -> None:
+         ref: str | None, account: str | None = None) -> None:
     db.record_action(con, actor=actor, tier=tier, kind=kind, target=target,
-                     summary=summary[:200], ref=ref)
+                     summary=summary[:200], ref=ref, account=account)
     # Commit now, not when the caller's run ends. The Google write has
     # already happened; if the process is killed before the collector's
     # final commit, the audit row must not roll back with it. On 9 Sep 2026
@@ -666,6 +666,15 @@ def gmail_draft(con, *, actor: str, to: str, subject: str, body: str,
 # None of them can share. There is no permissions call anywhere in this file,
 # and drive_update accepts a name and content only, because a files().update
 # body can also flip sharing-related flags.
+#
+# The Drive and Docs writes take `account`, for a second authorized Google
+# account such as a school one (since 4 Dec 2026). None is the main
+# account, so every existing caller is unchanged, and the account is recorded
+# on the actions row. A second account holds other people's files far more
+# often than the main one does (team folders, shared docs), so there these
+# functions also refuse to touch anything that account does not own outright
+# or that is shared with anyone: they make and edit private files, and
+# putting one where others can see it stays red, outside this module.
 # --------------------------------------------------------------------------
 
 def gmail_trash(con, *, actor: str, message_id: str, subject: str = "",
@@ -678,8 +687,31 @@ def gmail_trash(con, *, actor: str, message_id: str, subject: str = "",
     return msg
 
 
-def drive_service():
-    return google.service("drive", "v3")
+def _account(account: str | None) -> str | None:
+    """The account a write will actually reach, so the log row cannot be wrong.
+
+    The credentials helper also honours GOOGLE_AGENT_ACCOUNT for a whole
+    script; a caller that set it and passed nothing still writes there.
+    None is the main account.
+    """
+    return account or os.environ.get("GOOGLE_AGENT_ACCOUNT") or None
+
+
+def _require_private(account: str | None, file_id: str) -> None:
+    """On a second account, refuse a file it does not own or that anyone else can see."""
+    if account is None:
+        return
+    meta = drive_service(account).files().get(
+        fileId=file_id, fields="name,ownedByMe,shared",
+        supportsAllDrives=True).execute()
+    if not meta.get("ownedByMe") or meta.get("shared"):
+        raise PermissionError(
+            f"refusing to write '{meta.get('name', file_id)}' on the {account} account: "
+            "gwrite writes only files that account owns and has not shared")
+
+
+def drive_service(account: str | None = None):
+    return google.service("drive", "v3", account=account)
 
 
 def _media(path: str | None, content: str | bytes | None, mime_type: str | None):
@@ -693,13 +725,23 @@ def _media(path: str | None, content: str | bytes | None, mime_type: str | None)
     return None
 
 
-def drive_folder(con, *, actor: str, name: str, create: bool = True) -> str | None:
+def drive_folder(con, *, actor: str, name: str, create: bool = True,
+                 account: str | None = None) -> str | None:
     """Id of a top-level folder by name, created (and logged) if missing."""
-    svc = drive_service()
+    account = _account(account)
+    svc = drive_service(account)
     q = ("mimeType='application/vnd.google-apps.folder' and trashed=false "
          f"and name='{name.replace(chr(39), chr(92) + chr(39))}'")
-    found = svc.files().list(q=q, fields="files(id)", pageSize=1).execute().get("files", [])
+    if account:
+        # Only a folder this account owns: a same-named team folder shared
+        # with it would put the new file in front of everyone in it.
+        q += " and 'me' in owners"
+    found = svc.files().list(q=q, fields="files(id,shared)",
+                             pageSize=1).execute().get("files", [])
     if found:
+        if account and found[0].get("shared"):
+            raise PermissionError(f"refusing to use folder '{name}' on the {account} "
+                                  "account: it is shared")
         return found[0]["id"]
     if not create:
         return None
@@ -707,14 +749,14 @@ def drive_folder(con, *, actor: str, name: str, create: bool = True) -> str | No
         body={"name": name, "mimeType": "application/vnd.google-apps.folder"},
         fields="id").execute()
     _log(con, actor, "amber", "drive.folder", name, f"created folder '{name}'",
-         f"drive:{folder['id']}")
+         f"drive:{folder['id']}", account)
     return folder["id"]
 
 
 def drive_create(con, *, actor: str, name: str, path: str | None = None,
                  content: str | bytes | None = None, mime_type: str | None = None,
                  folder: str | None = None, convert_to: str | None = None,
-                 tier: str = "amber") -> dict:
+                 tier: str = "amber", account: str | None = None) -> dict:
     """Upload a file into the user's Drive, private to them.
 
     `folder` is a top-level folder name, created if missing. Replaces a file of
@@ -724,19 +766,24 @@ def drive_create(con, *, actor: str, name: str, path: str | None = None,
     a native editable file rather than an attachment the user has to open in
     something else: `application/vnd.google-apps.presentation`, `.document` or
     `.spreadsheet`. Still amber: the file is private to them either way.
+
+    `account` names a second authorized Google account; None is the main one.
     """
-    svc = drive_service()
-    parent = drive_folder(con, actor=actor, name=folder) if folder else None
+    account = _account(account)
+    svc = drive_service(account)
+    parent = (drive_folder(con, actor=actor, name=folder, account=account)
+              if folder else None)
     media = _media(path, content, mime_type)
     if parent:
         q = (f"'{parent}' in parents and trashed=false and "
              f"name='{name.replace(chr(39), chr(92) + chr(39))}'")
         existing = svc.files().list(q=q, fields="files(id)", pageSize=1).execute().get("files", [])
         if existing:
+            _require_private(account, existing[0]["id"])
             f = svc.files().update(fileId=existing[0]["id"], media_body=media,
                                    fields="id,name,webViewLink").execute()
             _log(con, actor, tier, "drive.update", folder,
-                 f"replaced '{name}'", f"drive:{f['id']}")
+                 f"replaced '{name}'", f"drive:{f['id']}", account)
             return f
     body = {"name": name}
     if convert_to:
@@ -746,56 +793,67 @@ def drive_create(con, *, actor: str, name: str, path: str | None = None,
     f = svc.files().create(body=body, media_body=media,
                            fields="id,name,webViewLink").execute()
     _log(con, actor, tier, "drive.create", folder or "My Drive",
-         f"uploaded '{name}'", f"drive:{f['id']}")
+         f"uploaded '{name}'", f"drive:{f['id']}", account)
     return f
 
 
 def drive_update(con, *, actor: str, file_id: str, name: str | None = None,
                  path: str | None = None, content: str | bytes | None = None,
-                 mime_type: str | None = None, tier: str = "amber") -> dict:
+                 mime_type: str | None = None, tier: str = "amber",
+                 account: str | None = None) -> dict:
     """Replace a file's content and/or rename it. Nothing else, deliberately."""
+    account = _account(account)
     body = {"name": name} if name else {}
     media = _media(path, content, mime_type)
     if not body and media is None:
         raise ValueError("drive_update needs a new name or new content")
-    f = drive_service().files().update(fileId=file_id, body=body or None,
+    _require_private(account, file_id)
+    f = drive_service(account).files().update(fileId=file_id, body=body or None,
                                        media_body=media,
                                        fields="id,name,webViewLink").execute()
     what = " and ".join(x for x in (("renamed" if name else ""),
                                     ("new content" if media is not None else "")) if x)
     _log(con, actor, tier, "drive.update", f.get("name", file_id),
-         f"{what}: '{f.get('name', '')}'", f"drive:{file_id}")
+         f"{what}: '{f.get('name', '')}'", f"drive:{file_id}", account)
     return f
 
 
 def drive_trash(con, *, actor: str, file_id: str, name: str = "",
-                tier: str = "amber") -> dict:
+                tier: str = "amber", account: str | None = None) -> dict:
     """Move a file to Drive's trash. Never files().delete, which is permanent."""
-    f = drive_service().files().update(fileId=file_id, body={"trashed": True},
+    account = _account(account)
+    _require_private(account, file_id)
+    f = drive_service(account).files().update(fileId=file_id, body={"trashed": True},
                                        fields="id,name").execute()
     _log(con, actor, tier, "drive.trash", "Trash",
-         f"trashed '{name or f.get('name', file_id)}'", f"drive:{file_id}")
+         f"trashed '{name or f.get('name', file_id)}'", f"drive:{file_id}", account)
     return f
 
 
-def docs_service():
-    return google.service("docs", "v1")
+def docs_service(account: str | None = None):
+    return google.service("docs", "v1", account=account)
 
 
-def doc_create(con, *, actor: str, title: str, tier: str = "amber") -> dict:
-    doc = docs_service().documents().create(body={"title": title}).execute()
+def doc_create(con, *, actor: str, title: str, tier: str = "amber",
+               account: str | None = None) -> dict:
+    """A new, private Google Doc in the root of that account's My Drive."""
+    account = _account(account)
+    doc = docs_service(account).documents().create(body={"title": title}).execute()
     _log(con, actor, tier, "docs.create", title, f"created doc '{title}'",
-         f"gdoc:{doc['documentId']}")
+         f"gdoc:{doc['documentId']}", account)
     return doc
 
 
 def doc_batch_update(con, *, actor: str, doc_id: str, requests: list,
-                     summary: str, title: str = "", tier: str = "amber") -> dict:
+                     summary: str, title: str = "", tier: str = "amber",
+                     account: str | None = None) -> dict:
     """Apply Docs API requests. `summary` is the one line the digest will show."""
-    out = docs_service().documents().batchUpdate(
+    account = _account(account)
+    _require_private(account, doc_id)
+    out = docs_service(account).documents().batchUpdate(
         documentId=doc_id, body={"requests": requests}).execute()
     _log(con, actor, tier, "docs.update", title or doc_id, summary[:200],
-         f"gdoc:{doc_id}")
+         f"gdoc:{doc_id}", account)
     return out
 
 

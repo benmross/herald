@@ -312,7 +312,10 @@ def build(con, cycle: str) -> tuple[str, set[str]]:
                    f"them, but they are not news {they} must act on.")
         groups: dict[tuple, list] = {}
         for a in acts:
-            groups.setdefault((a["actor"], a["kind"], a["target"]), []).append(a)
+            # A write to a second Google account says so;
+            # None is the main account.
+            where = a["target"] if not a["account"] else f"{a['target']} ({a['account']})"
+            groups.setdefault((a["actor"], a["kind"], where), []).append(a)
         for (actor, kind, target), rows in groups.items():
             out.append(f"- {actor} · {kind} · {target}: {len(rows)}")
             for a in rows[:4]:
