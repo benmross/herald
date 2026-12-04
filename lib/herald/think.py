@@ -766,6 +766,17 @@ def _handle_stream_line(line: str, state: dict, on_progress,
         return
 
     if kind_top == "user":
+        if candidate.get("isReplay") and state.get("unread_steers"):
+            # The model has now read this injected message (see the read
+            # loop in _run_process, which holds a result until it has).
+            content = (candidate.get("message") or {}).get("content")
+            said = content if isinstance(content, str) else "".join(
+                b.get("text") or "" for b in content or []
+                if isinstance(b, dict) and b.get("type") == "text")
+            for i, text in enumerate(state["unread_steers"]):
+                if said.strip() == text.strip():
+                    del state["unread_steers"][i]
+                    break
         # A tool result coming back. `--replay-user-messages` also echoes the
         # prompt itself as a `user` event, which carries no tool_result and so
         # closes nothing -- checked rather than assumed, because counting it
@@ -1905,7 +1916,12 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
             # into the Claude Code TUI mid-response. (Only ever non-empty for
             # a steerable engine; steer() refuses the others up front.)
             while not steer_queue.empty():
-                _write_user_message(steer_queue.get_nowait())
+                text = steer_queue.get_nowait()
+                _write_user_message(text)
+                if engine == "claude":
+                    # Claude replays each message on stdout when the model
+                    # reads it (--replay-user-messages), which clears it here.
+                    state.setdefault("unread_steers", []).append(text)
 
             # Poll in short slices rather than blocking for the full timeout,
             # so a steer queued between reads doesn't sit until the next
@@ -1968,6 +1984,23 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
                     # Not actually final -- a fresh result is needed once the
                     # steer just queued (written at the top of the next
                     # iteration) has been absorbed.
+                    state["payload"] = None
+                    continue
+                if state.get("unread_steers"):
+                    # A steer was written but the model has not read it: it
+                    # arrived while the final text was being generated, and
+                    # the CLI takes it as the next turn, after this result.
+                    # On 4 Dec 2026 a user's clarification landed that way;
+                    # this result went out as the answer (asking the very
+                    # question the clarification settled) and the reply to
+                    # it came only after another message. Keep reading: the
+                    # next result has seen the steer. This one is offered as
+                    # an interim reply, as for background work, because the
+                    # answer that follows may refer to it (and a surface
+                    # that streams narration would send it anyway). If the
+                    # replay never comes, the deadline path delivers it.
+                    _offer_interim(state, on_progress)
+                    state["held_payload"] = state["payload"]
                     state["payload"] = None
                     continue
                 break
