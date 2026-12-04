@@ -737,3 +737,15 @@ the Trash, installs, clears quarantine and reports the version. An unreachable
 target queues the install in `$HERALD_HOME/run/mac-installs.json`; the transient
 `herald-macinstall-drain` timer retries every five minutes for 24 hours, sends
 the user one message when it lands, and stops itself when the queue is empty.
+
+## Context handoff
+
+With automatic compaction off, a Claude session that fills its context stops
+with "Prompt is too long". `tools/context_hook.py` (PostToolUse) reads the
+newest usage figure from the transcript's tail and, once at `handoff.warn` and
+once at `handoff.urgent` of `handoff.window_tokens`, tells the session to finish
+its step and run `herald handoff --brief <file> --name <name>`. That keeps the
+brief under `ledger/documents/handoffs/`, starts the successor as a Remote
+Control background session told not to load the old transcript, and messages
+the user. Telegram topics are told to suggest /new instead, which carries the
+last turns over.

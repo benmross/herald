@@ -1792,6 +1792,50 @@ def cmd_safety(args) -> int:
     return 0 if result.get("state") == "done" else 3
 
 
+def cmd_handoff(args) -> int:
+    """Start a successor Remote Control session from a brief, and tell the user.
+
+    For a session whose context is nearly full (tools/context_hook.py says when)
+    or that is finishing one phase of long work. The brief is kept under
+    ledger/documents/handoffs/ so it outlives both sessions, and the successor
+    is told not to load the old transcript: a near-full transcript is exactly
+    what it should not inherit."""
+    brief_path = pathlib.Path(args.brief).expanduser()
+    try:
+        brief = brief_path.read_text().strip()
+    except OSError as e:
+        print(f"cannot read the brief: {e}", file=sys.stderr)
+        return 2
+    if len(brief) < 200:
+        print("that brief is too short to work from; say what was asked, what is done and "
+              "verified, what is left, open questions, files and branches", file=sys.stderr)
+        return 2
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", args.name).strip("-") or "handoff"
+    when = dt.datetime.now(config.tz())
+    keep = config.LEDGER / "documents" / "handoffs" / f"{when:%Y-%m-%d-%H%M}-{name}.md"
+    keep.parent.mkdir(parents=True, exist_ok=True)
+    keep.write_text(brief + "\n")
+    header = (f"You are taking over work from another Herald session, which handed off at "
+              f"{config.clock(when)} on {when:%-d %B %Y} (usually because its context was nearly "
+              f"full). Its brief follows and is also saved at {keep}. Do not load the old "
+              f"session's transcript; the brief, the repositories and the ledger are enough. The "
+              f"user watches through Remote Control and may type to you; their messages override "
+              f"the brief. Check the current state of anything the brief describes before acting "
+              f"on it, and do not repeat completed work. Earlier approvals do not carry over.\n\n")
+    try:
+        r = think_mod.launch_background(header + brief, name=name, cwd=str(config.ROOT),
+                                        model=args.model, effort=args.effort, remote_control=True)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    first = next((ln.strip() for ln in brief.splitlines() if ln.strip()), "")[:200]
+    from herald import notify  # noqa: PLC0415
+    notify.push("", f"Session {name} has taken over from a session whose context was full. "
+                    f"It starts from this brief: {first}")
+    print(f"started {name} ({r['id']}); the user has been told. Brief kept at {keep}.")
+    return 0
+
+
 def cmd_macinstall(args) -> int:
     """Install a Mac app build on the user's Mac, or queue it until it wakes. See lib/herald/macinstall.py."""
     from herald import macinstall  # noqa: PLC0415
@@ -2897,6 +2941,13 @@ def main() -> int:
     sa.add_argument("--actor", default="session")
     sa.add_argument("--timeout", type=int, default=600)
     sf.set_defaults(fn=cmd_safety)
+
+    ho = sub.add_parser("handoff", help="start a successor Remote Control session from a brief")
+    ho.add_argument("--brief", required=True, help="file with the brief for the successor")
+    ho.add_argument("--name", required=True, help="short name for the new session")
+    ho.add_argument("--model")
+    ho.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    ho.set_defaults(fn=cmd_handoff)
 
     mi = sub.add_parser("macinstall", help="install a .app on the user's Mac, or queue it until it wakes")
     mi.add_argument("app", nargs="?", help="path to the .app bundle on --from (or here)")

@@ -284,5 +284,11 @@
   "devices": {
     "_comment": "Machines sessions may work on, for `herald devices`: name -> {ssh, os: linux|macos, role, local}. This machine is listed as \"here\" unless one entry sets local: true.",
     "machines": {}
+  },
+  "handoff": {
+    "_comment": "tools/context_hook.py: tell a Claude session to hand off (`herald handoff`) once its context passes warn, and again at urgent, of window_tokens.",
+    "window_tokens": 1000000,
+    "warn": 0.8,
+    "urgent": 0.92
   }
 }
