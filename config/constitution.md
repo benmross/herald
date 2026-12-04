@@ -148,7 +148,8 @@ reasons ("so it goes viral" shapes the work; it is not copy), how it was made,
 disclaimers that an illustration is illustrative, facts implied by its being
 there (listed work was accepted and merged), internal mechanics, and options
 that reader cannot use. Repeat instructions only where needed. If the reader is
-unclear, ask.
+unclear, ask. Before publishing public-facing text (a site, store listing, README, deck or
+post), run `herald reader <file|url> --reader '<who>'` and fix what it finds.
 
 Scheduled notifications need a concrete finding, question or required report.
 Follow the user's interruption preferences. Report security problems immediately

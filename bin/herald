@@ -1792,6 +1792,25 @@ def cmd_safety(args) -> int:
     return 0 if result.get("state") == "done" else 3
 
 
+def cmd_reader(args) -> int:
+    """Check public-facing text against its real reader. See lib/herald/readercheck.py."""
+    from herald import readercheck  # noqa: PLC0415
+
+    try:
+        findings = readercheck.check(args.source, args.reader)
+    except (RuntimeError, OSError) as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(findings, indent=1))
+    elif not findings:
+        print(f"nothing a {args.reader} would not need")
+    else:
+        for f in findings:
+            print(f"- \"{f['quote']}\"\n  why: {f['why']}\n  fix: {f['fix']}")
+    return 1 if findings else 0
+
+
 def cmd_sweep(args) -> int:
     """Clean up what finished work left running; report what needs a decision. See lib/herald/sweep.py."""
     from herald import notify, sweep  # noqa: PLC0415
@@ -2963,6 +2982,12 @@ def main() -> int:
     sa.add_argument("--actor", default="session")
     sa.add_argument("--timeout", type=int, default=600)
     sf.set_defaults(fn=cmd_safety)
+
+    rd = sub.add_parser("reader", help="check public-facing text against the reader it is for")
+    rd.add_argument("source", help="a file (Markdown, HTML, text) or a URL")
+    rd.add_argument("--reader", required=True, help='who reads it, e.g. "a student seeing this site from a TikTok link"')
+    rd.add_argument("--json", action="store_true")
+    rd.set_defaults(fn=cmd_reader)
 
     sw = sub.add_parser("sweep", help="clean up what finished work left running; report the rest")
     sw.add_argument("--dry-run", action="store_true", help="report only; clean nothing")
