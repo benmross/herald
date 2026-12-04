@@ -1969,6 +1969,10 @@ def cmd_devices(args) -> int:
         gone = devices.release(args.ident)
         print("released: " + (", ".join(f"{g['id']} {g['what']}" for g in gone) or "nothing"))
         return 0
+    if op == "watch":
+        for line in devices.watch(notify=args.notify, names=args.names or None):
+            print(line)
+        return 0
     return 2
 
 
@@ -3058,7 +3062,11 @@ def main() -> int:
     dvc.add_argument("--mem", type=float, help="roughly how many GB it needs")
     dvr = dv_sub.add_parser("release", help="drop a claim by id, or every claim on a machine")
     dvr.add_argument("ident")
-    dv.set_defaults(fn=cmd_devices, names=[], json=False)
+    dvw = dv_sub.add_parser("watch", help="look once for GPU wedges; alert the owning sessions "
+                                          "(herald-gpu-wedge.timer runs it every 2 minutes)")
+    dvw.add_argument("names", nargs="*")
+    dvw.add_argument("--notify", action="store_true", help="message the user once per incident")
+    dv.set_defaults(fn=cmd_devices, names=[], json=False, notify=False)
 
     pv = sub.add_parser("preview", help="tailnet previews, checked in a browser before sending")
     pv_sub = pv.add_subparsers(dest="op", required=True)

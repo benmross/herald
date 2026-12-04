@@ -154,6 +154,7 @@ SYSTEMD_UNITS = [
     ("herald-brain.service", "optional Claude Remote Control", False),
     ("herald-watchdog.timer", "restarts anything that stops working", True),
     ("herald-sweep.timer", "daily clean-up of what finished work left running", True),
+    ("herald-gpu-wedge.timer", "every 2 minutes, tells the owning session when a GPU driver wedges", True),
     ("herald-devlog.service", "receives logs that test builds post over the tailnet", False),
     ("herald-secrets.service", "the page a secret is pasted into", False),  # if a URL is set
     ("herald-browser.service", "the signed-in browser and its phone view", False),  # if a URL is set

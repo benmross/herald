@@ -24,6 +24,8 @@ herald debug           # read-only session dashboard; see docs/debug.md
 | `herald-collect.timer` | every 30 min; each collector runs on its own cadence |
 | `herald-cycle-dawn.timer` | 06:30, the morning briefing |
 | `herald-cycle-scout.timer` | 08:15 and 16:45, opportunities |
+| `herald-sweep.timer` | about 10:45 AM daily; cleans up what finished work left running |
+| `herald-gpu-wedge.timer` | every 2 min; finds processes stuck in a GPU driver and tells the owning session |
 
 Extensions install their own alongside these. On Linux they are systemd *user*
 units; on macOS, launchd agents with the same names under `com.herald.*`.
@@ -737,6 +739,37 @@ the Trash, installs, clears quarantine and reports the version. An unreachable
 target queues the install in `$HERALD_HOME/run/mac-installs.json`; the transient
 `herald-macinstall-drain` timer retries every five minutes for 24 hours, sends
 the user one message when it lands, and stops itself when the queue is empty.
+
+## GPU wedges
+
+A GPU driver that wedges leaves every process that opens the GPU stuck in
+uninterruptible sleep, unkillable, until the machine is reset. On 3 December
+2026 that lasted two hours on the Legion before any session noticed.
+`herald-gpu-wedge.timer` runs `herald devices watch --notify` every two
+minutes: one SSH per Linux machine in `devices.machines` (skip one with
+`"gpu_watch": false`), listing processes in state `D` whose kernel wait channel
+is `drm_*`, `nvidia*`, `nv_*`, `amdgpu*` or `i915*`. One older than
+`devices.gpu_wedge_minutes` (default 5) makes a wedge. The process in
+`drm_release`, or else the oldest, is named as the likely cause.
+
+Each stuck process is matched to an owner: a live `herald devices claim` on
+that machine whose window covers the process start (the claim's holder), else
+the first `devices.unit_owners` rule whose pattern matches its systemd unit,
+else unknown. Once per incident the user gets one message with the machine,
+how long, the cause and victims with owners, and the machine's
+`gpu_wedge_fix` command, and each owning session gets an alert in
+`$HERALD_HOME/run/alerts/`. `tools/context_hook.py` adds that alert to the
+session's context after its next tool call, once, on Claude and Codex. The
+start and end of each incident are journalled; `run/gpu-wedges.json` holds the
+open ones. Nothing is rebooted automatically. `herald devices` shows a wedge
+in its output too.
+
+A session is identified by `HERALD_SESSION_LABEL`, `HERALD_TOPIC`,
+`HERALD_TELEGRAM_TOPIC`, `CLAUDE_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`,
+`CODEX_SESSION_ID` or `CODEX_THREAD_ID`, the first one set, which is also what
+a claim records as its holder. A unit rule's `owner` is written in the same
+form, such as `herald_session_label=<label>`, so the session it names must run
+with that variable set.
 
 ## Context handoff
 

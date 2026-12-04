@@ -1,0 +1,11 @@
+[Unit]
+Description=Herald — find processes stuck in a GPU driver and tell the session that owns them
+
+[Service]
+Type=oneshot
+WorkingDirectory={{ROOT}}
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart={{ROOT}}/venv/bin/python {{ROOT}}/bin/herald devices watch --notify
+TimeoutStartSec=90

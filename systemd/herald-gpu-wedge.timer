@@ -1,0 +1,11 @@
+[Unit]
+Description=Herald — look for wedged GPU drivers every two minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=herald-gpu-wedge.service
+
+[Install]
+WantedBy=timers.target
