@@ -170,6 +170,13 @@ After three interrupted attempts, recovery pauses with a notice. The next user
 message continues the saved session, bypassing automatic context renewal once.
 `/stop`, `/new`, `/clear` and `/reset` cancel queued recovery. `/resume SESSION_ID`
 selects a recorded session from that topic without starting a model turn.
+Anything else after `/resume` is part of the name of a Claude session Herald
+started (`claude --bg`, from a handoff or a worker launch), which Claude's daemon
+stops after hours idle and claude.ai cannot restart. The bridge restarts the
+one the name fits with `claude respawn`, on the same claude.ai conversation,
+and replies with its link; a name that fits several, or none at all, gets a
+picker. `herald resume <name>` does the same from a shell. Sessions started on
+claude.ai need neither: the Remote Control server restarts them when opened.
 Private sessions are never journaled or recovered. An entering `/private`
 fences later messages in the same poll before dispatch.
 

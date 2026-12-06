@@ -155,7 +155,7 @@ MENU = (("new", "Fresh conversation that sees the last few messages"), ("stop", 
         ("private", "Private conversation, nothing saved"),
         ("help", "How to use these commands"))
 FULL_MENU = (*MENU,
-             ("resume", "Continue a saved session in this topic"),
+             ("resume", "Restart a Claude session by name, or continue a saved one"),
              ("update", "Update Herald to the latest release"),
              ("obligations", "What you owe and this week's deadlines"),
              ("usage", "Subscription usage and reset times"),
@@ -1483,7 +1483,9 @@ def handle(update: dict, state: dict) -> None:
         with db.session() as con:
             row = con.execute('SELECT * FROM telegram_sessions WHERE session_id=? AND topic=?', (wanted, key)).fetchone()
         if not row:
-            send(chat_id, 'Use /resume followed by a saved session ID from this topic. /debug shows the current ID.', thread_id)
+            # Not a saved conversation of this topic: a name of a Herald-started
+            # Claude session to bring back on claude.ai (lib/herald/rcresume.py).
+            _resume_rc_session(state, key, chat_id, thread_id, wanted)
             return
         tgturns.cancel(key)
         ts.update(session_id=row['session_id'], engine=row['engine'], model=row['model'],
@@ -2151,6 +2153,96 @@ def _replace_picker(msg: dict, text: str, keyboard: list | None = None) -> dict 
     return api("editMessageText", chat_id=(msg.get("chat") or {})["id"],
                message_id=msg["message_id"], text=text,
                reply_markup={"inline_keyboard": keyboard or []})
+
+
+RC_PICKER_LIMIT = 8
+
+
+def _resume_rc_session(state: dict, key: str, chat_id: int, thread_id: int | None, query: str) -> None:
+    """/resume <name>: restart a stopped Herald-started Claude session (one that
+    claude.ai cannot restart by itself) on its claude.ai conversation. A name that
+    fits several sessions, or no name, gets a picker. Runs off the update loop,
+    because finding and restarting a session takes several seconds."""
+    from herald import rcresume  # noqa: PLC0415
+
+    def work() -> None:
+        try:
+            rows = rcresume.sessions()
+        except RuntimeError as e:
+            send(chat_id, f"I couldn't list Claude sessions: {e}", thread_id)
+            return
+        found = rcresume.find(query, rows)
+        if len(found) == 1 and query:
+            send(chat_id, f"Restarting {found[0]['name']}…", thread_id)
+            try:
+                send(chat_id, rcresume.outcome_text(rcresume.resume(found[0])), thread_id)
+            except RuntimeError as e:
+                send(chat_id, f"Restarting {found[0]['name']} failed: {e}", thread_id)
+            return
+        if not found:
+            names = ", ".join(r["name"] for r in rcresume.latest_per_name(rows)[:5])
+            send(chat_id, f"No session Herald started is named like “{query}”. Recent ones: {names}. "
+                          "Sessions you started on claude.ai restart on their own when you open them.",
+                 thread_id)
+            return
+        choices = found[:RC_PICKER_LIMIT]
+        token = secrets.token_hex(8)
+        buttons = [[{"text": f"{r['name']} · {rcresume.when(r)}" + (" · running" if r["running"] else ""),
+                     "callback_data": f"rcresume:{token}:{i}"}] for i, r in enumerate(choices)]
+        more = len(found) - len(choices)
+        prompt = (f"Which one? “{query}” fits {len(found)} sessions." if query else
+                  "Which session should I restart? Most recent first.")
+        if more > 0:
+            prompt += f" {more} older ones aren't shown; add more of the name to narrow it."
+        response = api("sendMessage", chat_id=chat_id, text=prompt,
+                       reply_markup={"inline_keyboard": buttons},
+                       **({"message_thread_id": thread_id} if thread_id else {}))
+        if response and response.get("ok"):
+            # Not under the topic lock, which a running turn holds for its whole
+            # length. The main loop's next checkpoint persists the menu.
+            menus = state.setdefault("rc_resume_menus", {})
+            for old, menu in list(menus.items()):
+                if time.time() - menu.get("created", 0) > 86400:
+                    menus.pop(old, None)
+            menus[token] = {"key": key, "message_id": response["result"]["message_id"],
+                            "created": time.time(),
+                            "choices": [{"id": r["id"], "name": r["name"]} for r in choices]}
+
+    threading.Thread(target=work, name=f"rc-resume-{key}", daemon=True).start()
+
+
+def _handle_rc_resume_callback(update: dict, state: dict) -> None:
+    from herald import rcresume  # noqa: PLC0415
+    cq = update["callback_query"]
+    if (cq.get("from") or {}).get("id") != config.secret("telegram.user_id"):
+        api("answerCallbackQuery", callback_query_id=cq["id"], text="Not your Herald.")
+        return
+    match = re.fullmatch(r"rcresume:([0-9a-f]{16}):(\d+)", cq.get("data") or "")
+    menu = (state.get("rc_resume_menus") or {}).get(match[1]) if match else None
+    msg = cq.get("message") or {}
+    key = _topic_key({"message": msg})
+    if (not menu or menu.get("selected") or menu.get("key") != key
+            or menu.get("message_id") != msg.get("message_id")
+            or time.time() - menu.get("created", 0) > 86400 or int(match[2]) >= len(menu["choices"])):
+        api("answerCallbackQuery", callback_query_id=cq["id"], text="Send /resume again for a fresh list.")
+        return
+    menu["selected"] = True
+    choice = menu["choices"][int(match[2])]
+    api("answerCallbackQuery", callback_query_id=cq["id"], text=f"Restarting {choice['name']}")
+    _replace_picker(msg, f"Restarting {choice['name']}…")
+    chat_id, thread_id = (msg.get("chat") or {})["id"], msg.get("message_thread_id")
+
+    def work() -> None:
+        try:
+            row = next((r for r in rcresume.sessions() if r["id"] == choice["id"]), None)
+            if row is None:
+                _replace_picker(msg, f"{choice['name']} is no longer in Claude's session list.")
+                return
+            _replace_picker(msg, rcresume.outcome_text(rcresume.resume(row)))
+        except RuntimeError as e:
+            send(chat_id, f"Restarting {choice['name']} failed: {e}", thread_id)
+
+    threading.Thread(target=work, name=f"rc-resume-{key}", daemon=True).start()
 
 
 def _show_effort_picker(state: dict, key: str, msg: dict, choice: dict,
@@ -3206,6 +3298,8 @@ def _dispatch(update: dict, state: dict) -> None:
                 _handle_model_callback(update, state)
             elif (update["callback_query"].get("data") or "").startswith("effort:"):
                 _handle_effort_callback(update, state)
+            elif (update["callback_query"].get("data") or "").startswith("rcresume:"):
+                _handle_rc_resume_callback(update, state)
             elif (update["callback_query"].get("data") or "").startswith("study:"):
                 _handle_study_callback(update, state)
             elif (update["callback_query"].get("data") or "").startswith(

@@ -412,8 +412,8 @@ def idle_sessions(cfg: dict) -> list[str]:
             continue
         label = session_label({**r, **rec})
         out.append(f"Claude session {label} ({r.get('kind')}, in {r.get('cwd')}) has been idle "
-                   f"{hours / 24:.0f} days, holding {_rss_mb(pid)} MB. It cannot be reopened "
-                   f"from claude.ai once stopped. Stop: `kill {pid}`")
+                   f"{hours / 24:.0f} days, holding {_rss_mb(pid)} MB. claude.ai cannot restart "
+                   f"it, but `/resume {r.get('name')}` can. Stop: `kill {pid}`")
     return out
 
 

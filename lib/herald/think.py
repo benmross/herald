@@ -2397,6 +2397,25 @@ def background_sessions(include_done: bool = True) -> list[dict]:
         raise RuntimeError(f"claude agents --json failed: {(r.stdout + r.stderr).strip()[-300:]}") from exc
 
 
+def respawn_background(short_id: str) -> str:
+    """Bring a stopped background session (`claude --bg`) back, in place.
+
+    `claude respawn <id>` resumes the same transcript under Claude's daemon with
+    the flags it was started with, so a session started with Remote Control
+    rejoins its existing claude.ai conversation rather than forking a new one
+    (verified 6 December 2026 on umdloop-site). Nothing is sent to it; it waits
+    for the user's next message. Returns the CLI output; raises RuntimeError."""
+    if not re.fullmatch(r"[0-9a-f]{8}", short_id or ""):
+        raise RuntimeError(f"not a background session id: {short_id!r}")
+    claude = config.engine_settings("claude").get("cmd") or "claude"
+    r = subprocess.run([claude, "respawn", short_id], env=config.agent_env(), capture_output=True,
+                       text=True, timeout=120, stdin=subprocess.DEVNULL)
+    out = (r.stdout + r.stderr).strip()
+    if r.returncode != 0 or f"restarted {short_id}" not in out:
+        raise RuntimeError(f"claude respawn {short_id} failed: {out[-300:]}")
+    return out
+
+
 def think(prompt: str, *, label: str,
           model: str | None = None, cwd: Path | str | None = None,
           timeout: int | None = None, idle_timeout: int | None = None,

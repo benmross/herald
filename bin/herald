@@ -1848,6 +1848,30 @@ def cmd_sweep(args) -> int:
     return 0
 
 
+def cmd_resume(args) -> int:
+    """Restart a stopped Herald-started Claude session by name, on its claude.ai
+    conversation. See lib/herald/rcresume.py; Telegram's /resume uses the same."""
+    from herald import rcresume  # noqa: PLC0415
+
+    query = " ".join(args.name)
+    found = rcresume.find(query)
+    if len(found) != 1 or not query:
+        if not found:
+            print(f"no Herald-started session is named like {query!r}")
+            return 1
+        print("which one?" if query else "Herald-started sessions, most recent first:")
+        for r in found[:12]:
+            state = "running" if r["running"] else r.get("state") or "stopped"
+            print(f"  {r['name']}  ({r['id']}, {state}, last active {rcresume.when(r)})")
+        return 2 if query else 0
+    try:
+        print(rcresume.outcome_text(rcresume.resume(found[0])))
+    except RuntimeError as e:
+        print(e)
+        return 1
+    return 0
+
+
 def cmd_handoff(args) -> int:
     """Start a successor Remote Control session from a brief, and tell the user.
 
@@ -3032,6 +3056,10 @@ def main() -> int:
     sw.add_argument("--workers", action="store_true",
                     help="only stop idle Remote Control workers (hourly; claude.ai restarts one on demand)")
     sw.set_defaults(fn=cmd_sweep)
+
+    rs = sub.add_parser("resume", help="restart a stopped Herald-started Claude session by name")
+    rs.add_argument("name", nargs="*", help="any part of its name, or its id; none lists them")
+    rs.set_defaults(fn=cmd_resume)
 
     ho = sub.add_parser("handoff", help="start a successor Remote Control session from a brief")
     ho.add_argument("--brief", required=True, help="file with the brief for the successor")
