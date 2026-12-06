@@ -447,7 +447,7 @@ def run_workers(act: bool = True) -> dict:
         cleaned = idle_workers(settings(), act)
     except Exception as e:  # noqa: BLE001
         cleaned = [f"(stopping idle workers failed: {type(e).__name__}: {e})"]
-    return {"cleaned": cleaned, "report": [], "acted": act}
+    return {"cleaned": cleaned, "report": [], "acted": act, "workers_only": True}
 
 
 def message(result: dict) -> str:
@@ -457,7 +457,9 @@ def message(result: dict) -> str:
         lines += [f"- {r}" for r in result["report"]]
         lines.append("Tell me which to stop, or that something should stay.")
     if result["cleaned"]:
-        lines.append(("It also cleaned up:" if result["report"] else "The daily sweep cleaned up:"))
+        lines.append("It also cleaned up:" if result["report"] else
+                     "The hourly worker check cleaned up:" if result.get("workers_only") else
+                     "The daily sweep cleaned up:")
         lines += [f"- {c}" for c in result["cleaned"]]
     return "\n".join(lines)
 
@@ -467,7 +469,8 @@ def journal(result: dict) -> None:
         return
     now = _now()
     path = config.LEDGER / "journal" / f"{now:%Y-%m-%d}.md"
-    entry = [f"\n## {config.clock(now)}. Daily sweep\n"]
+    title = "Idle Remote Control workers stopped" if result.get("workers_only") else "Daily sweep"
+    entry = [f"\n## {config.clock(now)}. {title}\n"]
     entry += [f"- Cleaned (amber, reversible): {c}" for c in result["cleaned"]]
     entry += [f"- Reported for the user's decision: {r}" for r in result["report"]]
     with open(path, "a") as f:
