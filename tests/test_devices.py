@@ -189,6 +189,61 @@ class Sweep(unittest.TestCase):
         self.assertIn("winlab running with no claim", text)
         self.assertNotIn("big", text, "a claimed machine's VM is someone's work")
 
+    def test_idle_workers_stop_only_server_children_with_nothing_running(self):
+        from herald import sweep
+        now_ms = dt.datetime.now().timestamp() * 1000
+        hours_ago = lambda h: now_ms - h * 3600 * 1000  # noqa: E731
+        recs = [
+            {"pid": 11, "status": "idle", "statusUpdatedAt": hours_ago(10), "name": "Old chat"},
+            {"pid": 12, "status": "idle", "statusUpdatedAt": hours_ago(1), "name": "Recent"},
+            {"pid": 13, "status": "busy", "statusUpdatedAt": hours_ago(10), "name": "Working"},
+            {"pid": 14, "status": "idle", "statusUpdatedAt": hours_ago(10), "name": "Terminal"},
+            {"pid": 15, "status": "idle", "statusUpdatedAt": hours_ago(10), "name": "Has a job"},
+        ]
+        with mock.patch.object(sweep, "_records", return_value=recs), \
+                mock.patch.object(sweep, "_served_by_rc_server", side_effect=lambda p: p != 14), \
+                mock.patch.object(sweep, "_has_children", side_effect=lambda p: p == 15), \
+                mock.patch.object(sweep, "_rss_mb", return_value=200), \
+                mock.patch.object(sweep.os, "kill") as kill:
+            done = sweep.idle_workers(sweep.DEFAULTS, act=True)
+        kill.assert_called_once_with(11, sweep.signal.SIGTERM)
+        self.assertEqual(len(done), 1)
+        self.assertIn("Old chat", done[0])
+        with mock.patch.object(sweep, "_records", return_value=recs), \
+                mock.patch.object(sweep, "_served_by_rc_server", return_value=True), \
+                mock.patch.object(sweep, "_has_children", return_value=False), \
+                mock.patch.object(sweep, "_rss_mb", return_value=0), \
+                mock.patch.object(sweep.os, "kill") as kill:
+            sweep.idle_workers(sweep.DEFAULTS, act=False)
+        kill.assert_not_called()
+
+    def test_server_detection_reads_the_parent_command(self):
+        from herald import sweep
+        stat = ["S", "100"] + ["0"] * 18
+
+        def check(argv):
+            with mock.patch.object(sweep, "_stat", return_value=stat), \
+                    mock.patch.object(sweep, "_argv", return_value=argv):
+                return sweep._served_by_rc_server(5)
+        self.assertTrue(check(["claude", "remote-control", "--name", "h", "--spawn", "same-dir", ""]))
+        self.assertTrue(check(["claude", "remote-control", "--spawn=worktree", ""]))
+        self.assertFalse(check(["claude", "remote-control", "--spawn", "session", ""]))
+        self.assertFalse(check(["tmux", "new-session", "claude", "--remote-control", "x", ""]))
+
+    def test_auto_named_session_is_labelled_by_its_first_prompt(self):
+        from herald import sweep
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = pathlib.Path(tmp) / "projects" / "-x"
+            proj.mkdir(parents=True)
+            (proj / "abc.jsonl").write_text(
+                '{"type":"session-owner"}\n'
+                '{"parentUuid":null,"type":"user","message":{"role":"user","content":"How do I play with my brother?"}}\n')
+            with mock.patch.object(sweep, "CLAUDE_DIR", pathlib.Path(tmp)):
+                self.assertEqual(sweep.session_label({"name": "herald-9a", "sessionId": "abc"}),
+                                 "“How do I play with my brother?”")
+                self.assertEqual(sweep.session_label({"name": "Development workflow"}),
+                                 "Development workflow")
+
     def test_message_only_mentions_what_happened(self):
         from herald import sweep
         self.assertEqual(sweep.message({"cleaned": [], "report": []}), "")

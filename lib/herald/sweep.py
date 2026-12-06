@@ -15,26 +15,52 @@ the action is reversible and the thing is plainly finished:
 - `tailscale serve` ports whose local target has nothing listening
 - browser workers still running for workspaces already closed
 - Docker build cache over `sweep.build_cache_gb`, and dangling images
+- Remote Control workers idle more than `sweep.idle_worker_hours` (see below)
 
 Everything that needs judgment is reported instead, with the command to deal
 with it: long-running transient units on any Linux machine, VMs, simulators and
 emulators running with no live claim, browser workspaces open more than
-`sweep.workspace_hours`, Claude sessions idle more than `sweep.idle_session_hours`,
-and machines low on disk or deep in swap. The daily timer sends one message
-only when there is something to report, and journals what it cleaned.
+`sweep.workspace_hours`, other Claude sessions idle more than
+`sweep.idle_session_hours`, and machines low on disk or deep in swap. The daily
+timer sends one message only when there is something to report, and journals
+what it cleaned.
+
+Remote Control workers. A session started from claude.ai or the app in a folder
+that `claude remote-control` serves is a conversation stored by Anthropic plus
+one local worker process the server starts for it. The worker only runs tools;
+when it is gone, opening the conversation or sending it a message makes the
+server start a new one, which loads the conversation and carries on. Workers
+never exit on their own, so on 6 December 2026 thirteen of them had sat idle for
+up to three days holding 2.4 GB and half the server's 32 slots, and the sweep
+asked the user to pick which to kill. Stopping one costs nothing the user can
+see beyond a few seconds on the next message (verified that day: two dead
+workers came back as soon as their conversations were opened, and a SIGTERMed
+one stayed idle, not archived), so `idle_workers()` stops them itself, hourly
+through `herald sweep --workers`. It only touches a worker whose parent is a
+multi-session `claude remote-control` server, whose own record says idle since
+the threshold, and which has no child processes (a background command still
+running). Sessions Herald starts itself (`claude --bg`, or a terminal session
+in tmux) have no server to revive them, so those stay in the report.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import re
+import signal
 import socket
 import subprocess
+from pathlib import Path
 
 from . import config, devices, preview
 
 DEFAULTS = {"preview_days": 3, "transient_days": 2, "workspace_hours": 24,
-            "idle_session_hours": 24, "build_cache_gb": 2, "disk_free_pct": 15, "swap_pct": 80}
+            "idle_session_hours": 24, "idle_worker_hours": 4, "build_cache_gb": 2,
+            "disk_free_pct": 15, "swap_pct": 80}
+
+CLAUDE_DIR = Path.home() / ".claude"
 
 # Transient units that belong to Herald's own machinery or to a live session.
 OWN_UNITS = ("herald-preview-", "herald-macinstall-drain", "tmux-spawn-", "herald-cycle@",
@@ -128,6 +154,125 @@ def docker_caches(cfg: dict, act: bool) -> list[str]:
                       if ln.startswith("Total reclaimed space") and not ln.endswith(" 0B")), None)
         if freed:
             done.append(f"removed dangling Docker images ({freed})")
+    return done
+
+
+# ---------------------------------------------------------------- Claude workers
+
+def _stat(pid: int) -> list[str] | None:
+    """/proc/<pid>/stat fields after the command name: [0] state, [1] ppid, [19] start time."""
+    try:
+        s = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return s[s.rindex(")") + 2:].split()
+
+
+def _argv(pid: int) -> list[str]:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
+    except OSError:
+        return []
+
+
+def _has_children(pid: int) -> bool:
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit() and (st := _stat(int(d.name))) and st[1] == str(pid):
+            return True
+    return False
+
+
+def _rss_mb(pid: int) -> int:
+    try:
+        return int(Path(f"/proc/{pid}/status").read_text().split("VmRSS:")[1].split()[0]) // 1024
+    except (OSError, IndexError, ValueError):
+        return 0
+
+
+def _records() -> list[dict]:
+    """Claude Code's own record of each live session process, ~/.claude/sessions/<pid>.json,
+    keeping only those whose pid still names the process that wrote the record."""
+    out = []
+    for f in (CLAUDE_DIR / "sessions").glob("*.json"):
+        try:
+            r = json.loads(f.read_text())
+            pid = int(r["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        st = _stat(pid)
+        if st is None or (r.get("procStart") and st[19] != str(r["procStart"])):
+            continue
+        out.append(r)
+    return out
+
+
+def _served_by_rc_server(pid: int) -> bool:
+    """True when the parent is a multi-session `claude remote-control` server, which
+    starts a new worker for the conversation when it is next opened."""
+    st = _stat(pid)
+    if st is None:
+        return False
+    argv = _argv(int(st[1]))
+    if "remote-control" not in argv:
+        return False
+    mode = next((a.split("=", 1)[1] for a in argv if a.startswith("--spawn=")), None)
+    if mode is None and "--spawn" in argv[:-1]:
+        mode = argv[argv.index("--spawn") + 1]
+    return mode != "session"
+
+
+_AUTO_NAME = re.compile(r".+-[0-9a-f]{2}")
+
+
+def session_label(r: dict) -> str:
+    """What the user would recognise: the session's own name unless it is an
+    auto-generated `<prefix>-<hex>`, else the first thing they asked in it."""
+    name = (r.get("name") or "").strip()
+    if name and not _AUTO_NAME.fullmatch(name):
+        return name
+    sid = r.get("sessionId") or ""
+    for path in (CLAUDE_DIR / "projects").glob(f"*/{sid}.jsonl") if sid else ():
+        try:
+            with open(path) as f:
+                for line in f:
+                    if '"type":"user"' not in line:
+                        continue
+                    row = json.loads(line)
+                    if row.get("type") != "user" or row.get("isSidechain"):
+                        continue
+                    content = (row.get("message") or {}).get("content")
+                    if isinstance(content, str) and content.strip() and not content.startswith("<"):
+                        text = " ".join(content.split())
+                        return f"“{text[:60]}…”" if len(text) > 60 else f"“{text}”"
+        except (OSError, ValueError, AttributeError):
+            pass
+        break
+    return name or "unnamed session"
+
+
+def _idle_hours(r: dict) -> float | None:
+    if r.get("status") != "idle" or not r.get("statusUpdatedAt"):
+        return None
+    return (dt.datetime.now().timestamp() - r["statusUpdatedAt"] / 1000) / 3600
+
+
+def idle_workers(cfg: dict, act: bool) -> list[str]:
+    done = []
+    for r in _records():
+        pid = int(r["pid"])
+        hours = _idle_hours(r)
+        if hours is None or hours < cfg["idle_worker_hours"] or pid == os.getpid():
+            continue
+        if not _served_by_rc_server(pid) or _has_children(pid):
+            continue
+        rss = _rss_mb(pid)
+        if act:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+        done.append(f"stopped the idle worker of {session_label(r)} (idle {hours:.0f}h, "
+                    f"{rss} MB); opening it on claude.ai starts a new one")
     return done
 
 
@@ -250,19 +395,25 @@ def idle_sessions(cfg: dict) -> list[str]:
         rows = think.background_sessions(include_done=False)
     except RuntimeError:
         return out
+    records = {int(r["pid"]): r for r in _records()}
     for r in rows:
-        if r.get("status") != "idle" or not r.get("pid") or not r.get("startedAt"):
+        if r.get("status") != "idle" or not r.get("pid"):
             continue
-        hours = (dt.datetime.now().timestamp() - r["startedAt"] / 1000) / 3600
-        if hours < cfg["idle_session_hours"]:
+        pid = int(r["pid"])
+        if _served_by_rc_server(pid):
+            continue  # idle_workers() stops these hourly; nothing to decide
+        rec = records.get(pid, {})
+        # Idle since the last turn ended, not since the process started: a
+        # session started days ago may have been used an hour ago.
+        hours = _idle_hours(rec)
+        if hours is None and r.get("startedAt"):
+            hours = (dt.datetime.now().timestamp() - r["startedAt"] / 1000) / 3600
+        if hours is None or hours < cfg["idle_session_hours"]:
             continue
-        try:
-            rss = int(open(f"/proc/{r['pid']}/status").read().split("VmRSS:")[1].split()[0]) // 1024
-        except (OSError, IndexError, ValueError):
-            rss = 0
-        out.append(f"Claude session '{r.get('name')}' ({r.get('kind')}, in {r.get('cwd')}) "
-                   f"started {hours / 24:.0f} days ago and is idle, holding {rss} MB. "
-                   f"Stop: `kill {r['pid']}`")
+        label = session_label({**r, **rec})
+        out.append(f"Claude session {label} ({r.get('kind')}, in {r.get('cwd')}) has been idle "
+                   f"{hours / 24:.0f} days, holding {_rss_mb(pid)} MB. It cannot be reopened "
+                   f"from claude.ai once stopped. Stop: `kill {pid}`")
     return out
 
 
@@ -272,7 +423,8 @@ def run(act: bool = True) -> dict:
     cfg = settings()
     cleaned: list[str] = []
     for fn in (lambda: stale_previews(cfg, act), lambda: dead_serve_ports(act),
-               lambda: closed_workspace_workers(act), lambda: docker_caches(cfg, act)):
+               lambda: closed_workspace_workers(act), lambda: docker_caches(cfg, act),
+               lambda: idle_workers(cfg, act)):
         try:
             cleaned += fn()
         except Exception as e:  # noqa: BLE001 -- one failing check must not hide the rest
@@ -287,6 +439,15 @@ def run(act: bool = True) -> dict:
         except Exception as e:  # noqa: BLE001
             report.append(f"(a check failed: {type(e).__name__}: {e})")
     return {"cleaned": cleaned, "report": report, "acted": act}
+
+
+def run_workers(act: bool = True) -> dict:
+    """The hourly part: only the Remote Control workers, which need no decision."""
+    try:
+        cleaned = idle_workers(settings(), act)
+    except Exception as e:  # noqa: BLE001
+        cleaned = [f"(stopping idle workers failed: {type(e).__name__}: {e})"]
+    return {"cleaned": cleaned, "report": [], "acted": act}
 
 
 def message(result: dict) -> str:

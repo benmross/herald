@@ -296,11 +296,12 @@
     "urgent": 0.92
   },
   "sweep": {
-    "_comment": "`herald sweep` (lib/herald/sweep.py), daily via herald-sweep.timer. Previews older than preview_days are stopped unless started with --keep; the rest are thresholds for what is reported.",
+    "_comment": "`herald sweep` (lib/herald/sweep.py), daily via herald-sweep.timer. Previews older than preview_days are stopped unless started with --keep. Remote Control workers idle more than idle_worker_hours are stopped hourly by herald-sweep-workers.timer; claude.ai starts a new one when the conversation is opened. The rest are thresholds for what is reported.",
     "preview_days": 3,
     "transient_days": 2,
     "workspace_hours": 24,
     "idle_session_hours": 24,
+    "idle_worker_hours": 4,
     "build_cache_gb": 2,
     "disk_free_pct": 15,
     "swap_pct": 80

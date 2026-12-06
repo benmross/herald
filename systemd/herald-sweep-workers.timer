@@ -1,0 +1,11 @@
+[Unit]
+Description=Herald — hourly check for idle Remote Control workers
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=1h
+AccuracySec=5min
+Unit=herald-sweep-workers.service
+
+[Install]
+WantedBy=timers.target

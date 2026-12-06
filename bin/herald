@@ -1838,7 +1838,7 @@ def cmd_sweep(args) -> int:
     """Clean up what finished work left running; report what needs a decision. See lib/herald/sweep.py."""
     from herald import notify, sweep  # noqa: PLC0415
 
-    result = sweep.run(act=not args.dry_run)
+    result = (sweep.run_workers if args.workers else sweep.run)(act=not args.dry_run)
     text = sweep.message(result)
     print(text or "nothing left behind")
     if not args.dry_run:
@@ -3029,6 +3029,8 @@ def main() -> int:
     sw = sub.add_parser("sweep", help="clean up what finished work left running; report the rest")
     sw.add_argument("--dry-run", action="store_true", help="report only; clean nothing")
     sw.add_argument("--notify", action="store_true", help="message the user when something needs a decision")
+    sw.add_argument("--workers", action="store_true",
+                    help="only stop idle Remote Control workers (hourly; claude.ai restarts one on demand)")
     sw.set_defaults(fn=cmd_sweep)
 
     ho = sub.add_parser("handoff", help="start a successor Remote Control session from a brief")

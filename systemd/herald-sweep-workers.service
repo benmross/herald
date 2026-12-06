@@ -1,0 +1,11 @@
+[Unit]
+Description=Herald — stop Remote Control workers that have sat idle, freeing memory
+
+[Service]
+Type=oneshot
+WorkingDirectory={{ROOT}}
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart={{ROOT}}/venv/bin/python {{ROOT}}/bin/herald sweep --workers
+TimeoutStartSec=120

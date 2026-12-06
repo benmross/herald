@@ -25,6 +25,7 @@ herald debug           # read-only session dashboard; see docs/debug.md
 | `herald-cycle-dawn.timer` | 06:30, the morning briefing |
 | `herald-cycle-scout.timer` | 08:15 and 16:45, opportunities |
 | `herald-sweep.timer` | about 10:45 AM daily; cleans up what finished work left running |
+| `herald-sweep-workers.timer` | hourly; stops Remote Control workers idle past `sweep.idle_worker_hours` |
 | `herald-gpu-wedge.timer` | every 2 min; finds processes stuck in a GPU driver and tells the owning session |
 
 Extensions install their own alongside these. On Linux they are systemd *user*
@@ -796,6 +797,16 @@ workspaces open past `sweep.workspace_hours`, Claude sessions idle past
 `sweep.idle_session_hours`, and low disk or deep swap. It messages only when
 there is something to decide, and journals what it did. `--dry-run` changes
 nothing.
+
+`herald-sweep-workers.timer` runs `herald sweep --workers` hourly. It stops
+the worker process of any claude.ai session served by `claude remote-control`
+that has been idle past `sweep.idle_worker_hours` (default 4) and has no child
+process still running. The conversation is untouched: opening it, or sending
+it a message, makes the server start a new worker that loads it, in a few
+seconds. Those workers otherwise never exit, and each holds 150 to 270 MB and
+one of the server's 32 slots. Sessions Herald starts itself (`claude --bg`, or
+a terminal session in tmux) have no server to restart them, so the daily sweep
+still reports them instead.
 
 ## Logs from test builds
 
