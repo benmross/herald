@@ -931,8 +931,16 @@ def cmd_release(args) -> int:
                                 "minor" if args.minor else "patch")
     print(f"  {_c(tag, BOLD)} would ship {len(commits)} commit(s) "
           f"since {upstream.current_release() or 'the beginning'}:")
-    for line in commits:
-        print(f"    {line}")
+    fixes, features = args.fix or [], args.feature or []
+    groups = upstream.grouped(commits, fixes=fixes, features=features)
+    by_subject = {line.partition(" ")[2]: line for line in commits}
+    for kind, title in (("feature", "Features"), ("fix", "Bug fixes")):
+        if groups[kind]:
+            print(f"   {title}:")
+            for subject in groups[kind]:
+                print(f"    {by_subject.get(subject, subject)}")
+    if args.preview:
+        print(_c("  Move a misplaced commit with --fix <hash> or --feature <hash>.", DIM))
 
     if args.preview:
         print(_c("\n  `herald release` to cut it.", DIM))
@@ -954,7 +962,7 @@ def cmd_release(args) -> int:
         return 1
 
     upstream.set_version(tag)
-    upstream.write_changelog(tag, commits)
+    upstream.write_changelog(tag, commits, fixes=fixes, features=features)
     subprocess.run(["git", "add", "CHANGELOG.md", "lib/herald/__init__.py"],
                    cwd=str(config.ROOT), check=False)
     commit = subprocess.run(["git", "commit", "-q", "-m", f"Release {tag}"],
@@ -3625,6 +3633,10 @@ def main() -> int:
     rl.add_argument("--preview", action="store_true", help="say what it would ship")
     rl.add_argument("--publish-missing", action="store_true",
                     help="create GitHub releases, with changelogs, for tags that have none")
+    rl.add_argument("--fix", action="append", metavar="HASH",
+                    help="list this commit under Bug fixes (repeatable)")
+    rl.add_argument("--feature", action="append", metavar="HASH",
+                    help="list this commit under Features (repeatable)")
     rl.add_argument("--minor", action="store_true")
     rl.add_argument("--major", action="store_true")
     rl.set_defaults(fn=cmd_release)

@@ -125,7 +125,11 @@ the program) or if anything is uncommitted, since a tag has to contain the work
 it claims to.
 
 The changelog is built from commit subjects, which is why they are written to
-explain a decision rather than to name a diff.
+explain a decision rather than to name a diff. Each release lists Features
+first, then Bug fixes. The split is guessed from each subject (and a
+`Fixes #N` line in the message); `--preview` shows it, and `--fix <hash>` or
+`--feature <hash>` (repeatable, on both the preview and the cut) moves a
+commit the guess placed wrongly.
 
 ### Changing something an install already has
 

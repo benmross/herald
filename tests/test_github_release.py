@@ -37,5 +37,35 @@ class GitHubRelease(unittest.TestCase):
             self.assertEqual(upstream.publish_github_release("v1.0.0"), (False, "HTTP 403"))
 
 
+class Grouping(unittest.TestCase):
+    def test_features_come_before_fixes_and_overrides_win(self):
+        commits = ["aaa111 Stop the bridge crashing on empty text",
+                   "bbb222 Let extensions add buttons",
+                   "ccc333 Keep one copy per machine"]
+        with mock.patch.object(upstream, "_git",
+                               return_value=subprocess.CompletedProcess([], 0, "", "")):
+            body = upstream.changelog_body(upstream.grouped(commits, features=["ccc"]))
+        self.assertLess(body.index("### Features"), body.index("### Bug fixes"))
+        features, fixes = body.split("### Bug fixes")
+        self.assertIn("Let extensions add buttons", features)
+        self.assertIn("Keep one copy per machine", features)
+        self.assertIn("Stop the bridge crashing", fixes)
+
+    def test_a_fixes_line_in_the_body_marks_a_fix(self):
+        msg = subprocess.CompletedProcess([], 0, "Details.\n\nFixes #12.\n", "")
+        with mock.patch.object(upstream, "_git", return_value=msg):
+            self.assertEqual(upstream.classify("abc", "Let sends find the right chat"), "fix")
+
+    def test_the_section_reader_keeps_both_groups(self):
+        text = "# Changelog\n\nx\n\n## v1.0.0: 1 Jan\n\n### Features\n\n- A\n\n### Bug fixes\n\n- B\n\n## v0.9.0: x\n\n- C\n"
+        with mock.patch.object(upstream, "CHANGELOG") as path:
+            path.exists.return_value = True
+            path.read_text.return_value = text
+            section = upstream.changelog_section("v1.0.0")
+        self.assertIn("- A", section)
+        self.assertIn("- B", section)
+        self.assertNotIn("- C", section)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -462,17 +462,62 @@ def next_version(bump: str = "patch") -> str:
     return f"v{major}.{minor}.{patch}"
 
 
-def write_changelog(tag: str, commits: list[str]) -> None:
-    """Prepend a section for this release.
+#: A subject that reads as repairing something. Commit subjects here explain a
+#: decision ("Keep X when Y", "Stop X failing"), so these verbs and phrases
+#: are what a fix looks like. The cutting session checks the grouping with
+#: `herald release --preview` and moves a commit with --fix / --feature.
+_FIX_SUBJECT = re.compile(
+    r"^(fix|stop|keep|restore|repair|prevent|recover|preserve|correct|avoid|"
+    r"don't|do not|handle|guard|hold)\b|\binstead of\b|\b(fail\w*|crash\w*|"
+    r"broken|bug|wrong|regression)\b", re.I)
+_FIX_BODY = re.compile(r"^\s*(fixes|fixed|closes) #\d+", re.I | re.M)
+
+
+def classify(sha: str, subject: str) -> str:
+    """'fix' or 'feature' for one commit, from its subject and message."""
+    if _FIX_SUBJECT.search(subject):
+        return "fix"
+    body = _git("log", "-1", "--format=%b", sha).stdout if sha else ""
+    return "fix" if _FIX_BODY.search(body) else "feature"
+
+
+def grouped(commits: list[str], *, fixes=(), features=()) -> dict[str, list[str]]:
+    """Split `git log --oneline` lines into features and fixes, newest first.
+
+    `fixes` and `features` are commit hash prefixes that override the guess.
+    """
+    out = {"feature": [], "fix": []}
+    for line in commits:
+        sha, _, subject = line.partition(" ")
+        if any(sha.startswith(h) or h.startswith(sha) for h in fixes):
+            kind = "fix"
+        elif any(sha.startswith(h) or h.startswith(sha) for h in features):
+            kind = "feature"
+        else:
+            kind = classify(sha, subject)
+        out[kind].append(subject)
+    return out
+
+
+def changelog_body(groups: dict[str, list[str]]) -> str:
+    parts = []
+    for kind, title in (("feature", "Features"), ("fix", "Bug fixes")):
+        if groups.get(kind):
+            parts.append(f"### {title}\n\n" + "\n".join(f"- {s}" for s in groups[kind]))
+    return "\n\n".join(parts) + "\n"
+
+
+def write_changelog(tag: str, commits: list[str], *, fixes=(), features=()) -> None:
+    """Prepend a section for this release: features first, then bug fixes.
 
     The commit subjects are the entry. This project's commit messages are
     written to explain a decision rather than to name a diff, so they are
     already the changelog -- and a hand-written summary that drifts from them
-    is worse than none.
+    is worse than none. Grouped since v0.6.0, at the maintainer's request.
     """
     import datetime as dt  # noqa: PLC0415
     header = f"## {tag}: {dt.date.today():%-d %B %Y}\n\n"
-    body = "\n".join(f"- {line.split(' ', 1)[-1]}" for line in commits) + "\n"
+    body = changelog_body(grouped(commits, fixes=fixes, features=features))
     intro = ("# Changelog\n\nWhat each release changed, from the commit "
              "messages. `herald update` shows the entry for whatever it is "
              "about to install.\n\n")
