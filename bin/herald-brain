@@ -86,8 +86,13 @@ start() {
   # Claude Code reasonably concludes it is being scripted and switches to
   # --print mode -- which then fails for want of a prompt. tmux pipe-pane logs
   # the same output without taking the terminal away.
+  # The starting mode for every session this server creates, from the same
+  # rule think.py uses for the "brain" surface. Without it claude.ai sessions
+  # start in Manual, and the website's menu cannot select bypass.
+  local mode
+  mode=$("$HERALD_ROOT/venv/bin/python" -c 'import sys; sys.path.insert(0, sys.argv[1]+"/lib"); from herald import think; print(think.claude_permission_mode("brain"))' "$HERALD_ROOT") || mode=auto
   tmux new-session -d -s "$SESSION" -x 200 -y 50 -c "$HERALD_ROOT" \
-    "exec claude remote-control --name '$NAME' --spawn same-dir"
+    "exec claude remote-control --name '$NAME' --spawn same-dir --permission-mode '$mode'"
   tmux pipe-pane -o -t "$SESSION" "cat >> '$LOG'" 2>/dev/null || true
   sleep 12
   if alive; then echo "started (tmux: $SESSION)"; else echo "failed to start" >&2; return 1; fi

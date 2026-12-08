@@ -470,6 +470,25 @@ def codex_effort(level: str | None) -> str | None:
     return _CODEX_EFFORTS.get(level) if level else None
 
 
+def claude_permission_mode(surface: str) -> str:
+    """The --permission-mode a Claude session on `surface` starts in.
+
+    `safety.engine_mode` decides per surface: "herald" makes Herald's guard the
+    only check (bypassPermissions); "auto" keeps Claude's classifier on top of
+    it. An explicit engines.claude.permission_mode overrides both. Shared with
+    bin/herald-brain, whose Remote Control server otherwise starts every
+    claude.ai session in Claude's Manual mode: the web app's mode menu offers
+    no bypass, so on 8 Dec 2026 sessions opened from the website asked before
+    edits and commands while the guard was meant to be the only check.
+    """
+    explicit = config.get("engines.claude.permission_mode")
+    if explicit:
+        return explicit
+    from . import safety  # noqa: PLC0415
+    mode = safety.engine_mode(surface, str(config.ROOT), str(config.HOME))
+    return "bypassPermissions" if mode == "herald" else "auto"
+
+
 def claude_effort(level: str | None) -> str | None:
     # "minimal" is Codex-only; Claude's floor is "low".
     if level in ("ultra", "none"):
@@ -2527,10 +2546,7 @@ def think(prompt: str, *, label: str,
     if not permission_mode:
         permission_mode = config.get(f"{block}.permission_mode")
     if not permission_mode:
-        from . import safety  # noqa: PLC0415
-        surface = (label or "think").split(":", 1)[0]
-        mode = safety.engine_mode(surface, str(config.ROOT), str(config.HOME))
-        permission_mode = "bypassPermissions" if mode == "herald" else "auto"
+        permission_mode = claude_permission_mode((label or "think").split(":", 1)[0])
 
     # The person's half, $HERALD_HOME, is always a working directory. The
     # repository reaches it through the `ledger` symlink, but Claude Code
