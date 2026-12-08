@@ -2,6 +2,61 @@
 
 What each release changed, from the commit messages. `herald update` shows the entry for whatever it is about to install.
 
+## v0.6.0: 8 December 2026
+
+- Restart through the supervisor when it runs without the container flag
+- Approved calendar deletes, extension buttons, idle rotation and collector cadence
+- Keep file sends in the right chat, and honor a reminder at an event's start
+- Trim Telegram turns too, and let /app move a topic into the Claude app
+- Stop the thinking-header tests failing on fresh CI runners
+- Document the Herald session profile and the brain's starting permission mode
+- Give the Claude sessions Herald starts Herald's own prompt, tools and skills
+- Start claude.ai sessions in Herald's permission mode, not Manual
+- Restart a stopped Herald-started Claude session by name from Telegram
+- Label the hourly worker check as itself in the journal, not as the daily sweep
+- Stop idle Remote Control workers hourly instead of asking which to kill
+- Let gwrite's Drive and Docs writes reach a second Google account, logged
+- Hold a Claude turn's result until the model has read every steer
+- Quote the replied-to message in a Telegram turn's prompt
+- Tell the owning session and the user when a GPU driver wedges
+- Keep one copy of each project per machine, after finding six Emulsion and five Bubble Wrap folders on one Mac
+- Let test builds post their logs to Herald instead of the user pasting them
+- Check public-facing text against its real reader before publishing
+- Sweep daily for what finished work left running
+- Let sessions claim a project's release so two cannot publish at once
+- Tell a session when its context is nearly full, and give it a way to hand off
+- Give session-made browser workspaces a way to close
+- Let the copy guard recognise the user's own tailnet machines by short name
+- Keep a tmux pane alive when the kernel kills one process in it for memory
+- Install test builds on the user's Mac in one step, queueing while it sleeps
+- Show sessions every machine's state, let them claim one, and check previews before sending
+- Deliver files where the user reads, not as a path on the server
+- Say a turn is thinking when it is, instead of "nothing new"
+- Give a question's answer only to the session that asked it
+- Restart the Remote Control host when Claude Code updates under it
+- Record what is sent to and received from Telegram, and stop two tests depending on where they run
+- Send a Claude thinking block that carries words, instead of dropping it
+- Draw WebGL on the GPU in the clean browser when the machine has one
+- Rebuild herald browse around one daemon, owned tabs and a janitor
+- Background sessions: put the variadic --add-dir before single-valued options
+- Let long agent work run as sessions the user can watch and steer
+- Send new Claude conversations to the account with the most absolute room
+- Preserve cached Claude conversations when account moves are disabled
+- Let a tapped approval cover a repeated action until a stated time
+- Align individual Claude accounts with a chosen quota anchor schedule
+- Confirm Claude account moves and budget cold resumes before continuing
+- Keep attachment content visible when Telegram omits Markdown blocks
+- Keep Claude quota usable without repeatedly rebuilding conversation caches
+- Recover interrupted Telegram work without losing native sessions or repeating completed answers
+- Write for the artifact's reader, and catch the commonest slip in herald prose
+- Show /new and /clear as separate scenes in the Telegram tour
+- Let /new keep the last few turns; /clear and /reset still forget
+- Add a setup preview that walks every page and changes nothing
+- End setup with an animated tour of Telegram topics and commands
+- Teach the Telegram commands once, in a pinned guide and /help
+- Show real numbers in /context and the value behind a default level
+- Say what a topic runs on and what each settings change keeps
+
 ## v0.5.1: 16 November 2026
 
 - Do not greet a nameless user as "the user" on setup's last page
