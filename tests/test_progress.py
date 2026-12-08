@@ -478,6 +478,20 @@ class SilentThinkingIsShownAsThinking(_Bridge):
         think._handle_stream_line(line, {}, seen.append)
         self.assertEqual([(e.kind, e.text) for e in seen], [("thinking_tokens", "32800")])
 
+    def _pin(self) -> float:
+        """A start time whose sums with whole seconds are exact.
+
+        The tests used the real monotonic clock as t0. On a freshly booted
+        GitHub runner it reads about 50 to 200 seconds, so t0 + 120 often
+        crosses a power of two, rounds, and (t0 + 120) - t0 comes out as
+        119.99999999999997. The header truncates to whole seconds and showed
+        "1m 59s": about one run in six per test, which failed CI on 4, 6 and
+        8 December 2026. Here the clock reads millions of seconds and it
+        almost never happens, so it never showed locally.
+        """
+        self.w._last_event = 1000.0
+        return self.w._last_event
+
     def _think(self, at: float, tokens: int):
         with mock.patch.object(self.mod.time, "monotonic", return_value=at):
             self.w.on_progress(think.Progress("thinking_tokens", str(tokens)))
@@ -488,7 +502,7 @@ class SilentThinkingIsShownAsThinking(_Bridge):
 
     def test_a_long_think_says_thinking_not_nothing_new(self):
         self.w.on_progress(think.Progress("tool", "Bash: herald search"))
-        t0 = self.w._last_event
+        t0 = self._pin()
         for s in range(0, 331, 1):
             self._think(t0 + 5 + s, 50 + 100 * s)
         head = self._head(t0 + 335)
@@ -498,13 +512,13 @@ class SilentThinkingIsShownAsThinking(_Bridge):
         self.assertNotIn("33050", head)  # a count is not narration
 
     def test_a_short_think_adds_nothing(self):
-        t0 = self.w._last_event
+        t0 = self._pin()
         self._think(t0 + 1, 50)
         self._think(t0 + 10, 900)
         self.assertNotIn("thinking for", self._head(t0 + 11))
 
     def test_counts_that_stop_arriving_fall_back_to_nothing_new(self):
-        t0 = self.w._last_event
+        t0 = self._pin()
         for s in range(0, 40):
             self._think(t0 + s, 100 * s)
         head = self._head(t0 + 120)
@@ -512,7 +526,7 @@ class SilentThinkingIsShownAsThinking(_Bridge):
         self.assertIn("nothing new for 2m 0s", head)
 
     def test_saying_something_ends_the_stretch(self):
-        t0 = self.w._last_event
+        t0 = self._pin()
         for s in range(0, 40):
             self._think(t0 + s, 100 * s)
         with mock.patch.object(self.mod.time, "monotonic", return_value=t0 + 41):
@@ -520,7 +534,7 @@ class SilentThinkingIsShownAsThinking(_Bridge):
         self.assertNotIn("thinking for", self._head(t0 + 42))
 
     def test_a_long_think_opens_the_block_promptly(self):
-        t0 = self.w._last_event
+        t0 = self._pin()
         self._think(t0 + 1, 50)
         self.assertFalse(self.w._dirty)
         self._think(t0 + 25, 5000)
