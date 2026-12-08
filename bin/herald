@@ -624,7 +624,7 @@ def cmd_notify(args) -> int:
         caption = args.title if not args.body else f"{args.title}\n{args.body}"
         ok = notify.telegram_document(path, caption=caption, verbatim=args.verbatim)
         if not ok:
-            print("document send failed", file=sys.stderr)
+            print("document send failed; `herald telegram log` has Telegram's reason", file=sys.stderr)
         return 0 if ok else 1
     ok = notify.push(args.title, args.body, priority=args.priority, tags=args.tags,
                      click=args.click)

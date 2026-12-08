@@ -254,5 +254,19 @@ class SecondAccount(unittest.TestCase):
                                 content="x", folder="Notes", account="school")
 
 
+class Reminders(unittest.TestCase):
+    def body(self, minutes):
+        return gwrite.build_event(summary="Quiz", start="2026-12-01T10:00:00",
+                                  end="2026-12-01T11:00:00", all_day=False,
+                                  sync_key="k", reminder_minutes=minutes)
+
+    def test_zero_minutes_is_a_reminder_at_the_start(self):
+        self.assertEqual(self.body(0)["reminders"]["overrides"],
+                         [{"method": "popup", "minutes": 0}])
+
+    def test_none_means_no_reminder(self):
+        self.assertEqual(self.body(None)["reminders"]["overrides"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -180,12 +180,10 @@ def _live_topic_thread() -> object | None:
     mid-turn used to fall through to Updates. Returns `_GENERAL` for the
     General topic (thread "main"), distinct from None: see `_resolve`.
     """
+    chat_id = _telegram_chat_id()
     own = os.environ.get("HERALD_TELEGRAM_TOPIC", "")
     if own:
-        _, _, thread = own.partition(":")
-        if thread == "main":
-            return _GENERAL
-        return int(thread) if thread.isdigit() else None
+        return _topic_in_chat(own, chat_id)
     try:
         from . import activity  # noqa: PLC0415
         live = [t["key"] for t in activity.active() if t.get("service") == "telegram"]
@@ -193,7 +191,24 @@ def _live_topic_thread() -> object | None:
         return None
     if len(live) != 1:
         return None
-    _, _, thread = live[0].partition(":")
+    return _topic_in_chat(live[0], chat_id)
+
+
+def _topic_in_chat(key: str, chat_id: int | None) -> object | None:
+    """The thread in an activity key ("<chat>:<thread>"), only if that chat is
+    the one Herald sends to.
+
+    Senders post to `telegram.chat_id`. A thread id belongs to one chat, so a
+    turn running in another chat (a second forum group, or chat_id pointing at
+    a basic group with no topics) must not lend its thread: Telegram rejects
+    the send ("message thread not found") and nothing arrives. None falls back
+    to the Updates topic, which is at least in the right chat.
+    """
+    chat, sep, thread = key.partition(":")
+    if not sep:
+        return None
+    if chat_id is not None and chat and chat != str(chat_id):
+        return None
     if thread == "main":
         return _GENERAL
     return int(thread) if thread.isdigit() else None
@@ -235,6 +250,15 @@ def _telegram_upload(method: str, field: str, filename: str, blob: bytes,
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
             response = json.load(r)
+    except urllib.error.HTTPError as error:
+        # Telegram answers a refused upload with a 4xx whose body says why
+        # ("message thread not found", "file too big"). Discarding it left the
+        # log saying only "no response", so a failed `herald notify --file`
+        # could not be diagnosed.
+        try:
+            response = json.loads(error.read().decode("utf-8", "replace"))
+        except (OSError, ValueError):
+            response = {"ok": False, "error_code": error.code, "description": str(error.reason)}
     except (urllib.error.URLError, OSError, json.JSONDecodeError):
         response = None
     tglog.sent(method, params, response if isinstance(response, dict) else None, filename=filename)

@@ -27,5 +27,29 @@ class Route(unittest.TestCase):
         self.assertFalse(hasattr(notify, "ntfy"))
 
 
+class LiveTopicChat(unittest.TestCase):
+    """A thread id belongs to one chat; never lend it to sends in another."""
+
+    def thread(self, own, chat_id=-100111):
+        with mock.patch.dict("os.environ", {"HERALD_TELEGRAM_TOPIC": own}), \
+             mock.patch.object(notify, "_telegram_chat_id", return_value=chat_id):
+            return notify._live_topic_thread()
+
+    def test_a_turn_in_the_send_chat_keeps_its_thread(self):
+        self.assertEqual(self.thread("-100111:2"), 2)
+        self.assertIs(self.thread("-100111:main"), notify._GENERAL)
+
+    def test_a_turn_in_another_chat_falls_back(self):
+        self.assertIsNone(self.thread("-100222:2"))
+        self.assertIsNone(self.thread("-100222:main"))
+
+    def test_the_activity_guess_checks_the_chat_too(self):
+        live = [{"service": "telegram", "key": "-100222:7"}]
+        with mock.patch.dict("os.environ", {"HERALD_TELEGRAM_TOPIC": ""}), \
+             mock.patch.object(notify, "_telegram_chat_id", return_value=-100111), \
+             mock.patch("herald.activity.active", return_value=live):
+            self.assertIsNone(notify._live_topic_thread())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -262,7 +262,7 @@ def build_event(*, summary: str, start: str, end: str | None, all_day: bool,
         body["colorId"] = color_id
     if url := _source_url(source_url):
         body["source"] = {"title": (source_title or "Source")[:60], "url": url}
-    if reminder_minutes:
+    if reminder_minutes is not None and reminder_minutes >= 0:
         body["reminders"] = {"useDefault": False,
                              "overrides": [{"method": "popup", "minutes": reminder_minutes}]}
     else:
