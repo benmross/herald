@@ -2283,6 +2283,60 @@ def _record(**fields) -> None:
 _BACKGROUNDED = re.compile(r"backgrounded\s*\S\s*([0-9a-f]{6,})")
 
 
+# Built-in tools a Herald-profile session gets. Everything else Herald does is
+# a `herald` command run through Bash. Dropped on 8 Dec 2026, after reading the
+# recorded startup prompt (about 32,000 tokens before the first message):
+# Workflow, EnterWorktree, ScheduleWakeup, ReportFindings, ListAgents,
+# ReadNotifications, AskUserQuestion and SendUserFile, about 11,000 tokens of
+# definitions duplicating `herald ask`, `herald notify` and Herald's own
+# scheduling. SendUserFile only reaches a person watching in the Claude app,
+# never Telegram.
+HERALD_PROFILE_TOOLS = ("Bash", "Read", "Edit", "Write", "Agent", "Skill", "ToolSearch",
+                        "Monitor", "TaskStop", "WebSearch")
+
+
+def herald_profile_args() -> list[str]:
+    """Claude Code flags for a session in Herald's own profile, or [] for stock.
+
+    `engines.claude.session_profile` "herald" (the default) replaces Claude
+    Code's built-in system prompt with config/claude-session-prompt.md, so the
+    first thing a session reads after the CLI's fixed identity line is that it
+    is Herald on this machine. The stock prompt told Herald-started sessions to
+    isolate every edit in a git worktree, never push to main and ask before
+    committing, all contrary to Herald's rules; claude.ai-opened sessions were
+    also told they ran in a disposable cloud container. CLAUDE.md still loads
+    as usual and stays the single source of the rules.
+
+    A settings file, passed with --settings and so layered over the user's and
+    project's (the guard's hooks keep running), turns off Claude Code's bundled
+    skills and the skills and plugins synced from claude.ai, which leaves
+    Herald's skills, and lets a background session edit the working copy
+    without EnterWorktree (`worktree.bgIsolation` "none"). --strict-mcp-config
+    with no config loads no MCP servers.
+    """
+    if (config.get("engines.claude.session_profile") or "herald") != "herald":
+        return []
+    import socket  # noqa: PLC0415
+    settings = {"disableBundledSkills": True, "syncClaudeAiSkills": False,
+                "syncClaudeAiPlugins": False, "worktree": {"bgIsolation": "none"},
+                # Built into the CLI but not one of its "bundled" skills, so
+                # disableBundledSkills leaves it listed.
+                "skillOverrides": {"plugin-authoring": "off"}}
+    run_dir = Path(config.HOME) / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / "claude-session-profile.json"
+    text = json.dumps(settings, indent=2) + "\n"
+    if not path.exists() or path.read_text() != text:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    prompt = (Path(config.ROOT) / "config" / "claude-session-prompt.md").read_text()
+    prompt = prompt.replace("{host}", socket.gethostname()).strip()
+    # --tools is variadic, so a single-valued option must follow it.
+    return ["--tools", ",".join(HERALD_PROFILE_TOOLS), "--settings", str(path),
+            "--system-prompt", prompt, "--strict-mcp-config"]
+
+
 def launch_background(prompt: str = "", *, name: str, cwd: str | Path,
                       model: str | None = None, effort: str | None = None,
                       remote_control: bool = True, add_dirs: list[str] | None = None,
@@ -2323,6 +2377,7 @@ def launch_background(prompt: str = "", *, name: str, cwd: str | Path,
         # and a single-valued option always follows it.
         for d in add_dirs or []:
             cmd += ["--add-dir", d]
+        cmd += herald_profile_args()
         if remote_control:
             cmd += ["--remote-control", name]
         cmd += ["--name", name, "--permission-mode", "bypassPermissions"]
