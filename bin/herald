@@ -672,7 +672,15 @@ def _cadence(path: pathlib.Path) -> int:
     to ask how often it should run would connect to its source to find out.
     """
     m = re.search(r"^CADENCE_MINUTES\s*=\s*(\d+)", path.read_text(), re.M)
-    return int(m.group(1)) if m else 30
+    declared = int(m.group(1)) if m else 30
+    # `collectors.cadence.<name>` overrides the declaration, so an install can
+    # poll a source more or less often without editing program code. The
+    # timer still fires every 30 minutes, so that is the effective floor.
+    override = (config.get("collectors.cadence") or {}).get(path.stem)
+    try:
+        return max(1, int(override)) if override is not None else declared
+    except (TypeError, ValueError):
+        return declared
 
 
 def _requires(path: pathlib.Path) -> tuple[str, ...]:
@@ -1649,6 +1657,21 @@ def cmd_act(args) -> int:
             print(rendered)
             return 0
         result = red.run("github.issue", payload, actor=args.actor,
+                         timeout=args.timeout, thread_id=args.telegram_thread)
+    elif args.kind == "calendar-delete":
+        ids = list(args.event or [])
+        if args.events_file:
+            ids += pathlib.Path(args.events_file).expanduser().read_text().split()
+        try:
+            payload = red.calendar_delete_payload(args.calendar, ids)
+            rendered = red.render("calendar.delete", payload)
+        except Exception as exc:                                 # noqa: BLE001
+            print(f"cannot prepare the deletion: {exc}", file=sys.stderr)
+            return 1
+        if args.show:
+            print(rendered)
+            return 0
+        result = red.run("calendar.delete", payload, actor=args.actor,
                          timeout=args.timeout, thread_id=args.telegram_thread)
     elif args.kind == "pr-open":
         # The payload is read from the checkout itself, so the tap shows the
@@ -2977,6 +3000,13 @@ def main() -> int:
     issue.add_argument("--title", required=True)
     issue.add_argument("--body-file", required=True)
     issue.add_argument("--show", action="store_true", help="preview without asking or posting")
+    cd = act_sub.add_parser("calendar-delete", parents=[common],
+                            help="red: delete named calendar events (any creator) after one "
+                                 "tap listing each; to Google's trash, nobody notified")
+    cd.add_argument("--calendar", required=True, help="calendar display name")
+    cd.add_argument("--event", action="append", help="event id (repeatable)")
+    cd.add_argument("--events-file", help="file of event ids, whitespace-separated")
+    cd.add_argument("--show", action="store_true", help="preview without asking or deleting")
     pr = act_sub.add_parser("pr-open", parents=[common],
                             help="red: push a branch and open a GitHub pull request, "
                                  "only after the user taps yes")

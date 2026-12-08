@@ -102,6 +102,15 @@ It puts the exact message on the user's phone and sends only on their tap. Their
 having asked in the conversation is still required; the tap is still required
 too.
 
+Deleting calendar events the user names, including ones Herald did not create,
+goes through `herald act calendar-delete --calendar '<name>' --event <id>
+[--event <id> ...]` (or `--events-file`). `--show` previews. One tap lists each
+event's title and time as read live from Google, up to 50 per tap; the events go
+to the calendar's trash for 30 days, attendees are not notified, and any event
+edited after the request is skipped. Deleting a recurring event's id deletes
+the whole series. `gwrite.calendar_delete_own` and `calendar_delete_synced` stay
+the amber paths for Herald's own and synced events.
+
 **Read-only inspection is not a license for unrelated writes.** Being asked to look
 something up does not extend to fixing, tidying, or reorganizing what you find along
 the way.

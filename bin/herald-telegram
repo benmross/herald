@@ -1213,10 +1213,18 @@ def should_rotate(ts: dict, is_general: bool = False) -> str | None:
         return "no session yet"
     idle_hours = (time.time() - ts.get("last_ts", 0)) / 3600
     if is_general:
-        if idle_hours >= GENERAL_IDLE_ROTATE_HOURS:
+        limit = _hours_setting("telegram.general_idle_rotate_hours", GENERAL_IDLE_ROTATE_HOURS)
+        if limit and idle_hours >= limit:
             return f"{idle_hours:.1f} hours since the last message (General)"
-    elif idle_hours / 24 >= IDLE_ROTATE_DAYS:
-        return f"{idle_hours / 24:.0f} days since the last message"
+    else:
+        # Off by default: a topic is a long-lived conversation and the handoff
+        # carries its work. An install that would rather not pay to re-cache a
+        # large context after a long gap sets telegram.idle_rotate_hours.
+        limit = _hours_setting("telegram.idle_rotate_hours", None)
+        if limit and idle_hours >= limit:
+            return f"{idle_hours:.1f} hours since the last message"
+        if idle_hours / 24 >= IDLE_ROTATE_DAYS:
+            return f"{idle_hours / 24:.0f} days since the last message"
     window, used = ts.get("context_window"), ts.get("context_tokens")
     share = float(config.get("engines.renewal_context_share", 0.75))
     if window and used and used >= window * share:
@@ -1224,6 +1232,15 @@ def should_rotate(ts: dict, is_general: bool = False) -> str | None:
     if ts.get("turns", 0) >= MAX_TURNS:
         return f"{ts['turns']} turns"
     return None
+
+
+def _hours_setting(path: str, default):
+    """A positive number of hours from config, or `default`; 0 turns it off."""
+    value = config.get(path, default)
+    try:
+        return float(value) if value is not None and float(value) > 0 else None
+    except (TypeError, ValueError):
+        return default
 
 
 def _clear_context(ts: dict) -> None:
@@ -3172,6 +3189,50 @@ def _study_session(review: dict | None, state: dict) -> None:
     threading.Thread(target=run, daemon=True).start()
 
 
+def _handle_extension_tap(update: dict, key: str) -> None:
+    """A tap on a button an extension sent: its on_tap runs, and may redraw."""
+    cq = update["callback_query"]
+    owner = config.secret("telegram.user_id")
+    if owner is None or (cq.get("from") or {}).get("id") != owner:
+        api("answerCallbackQuery", callback_query_id=cq["id"], text="Not your Herald.")
+        return
+    extension, payload = tgcommands.parse_tap(cq.get("data") or "")
+    tap = tgcommands.tap_handlers().get(extension)
+    if tap is None:
+        api("answerCallbackQuery", callback_query_id=cq["id"],
+            text="That button's extension is not enabled.")
+        return
+    if key in _private:
+        # Its code writes outside the private session's sandbox.
+        api("answerCallbackQuery", callback_query_id=cq["id"],
+            text="Extension buttons are unavailable in a private session.")
+        return
+    message = cq.get("message") or {}
+    # Not under the topic's lock: a tap must answer at once even while a
+    # turn is running in that topic, and the handler only touches the db.
+    try:
+        with db.session() as con:
+            result = tgcommands.tap_result(tap.handler(con, payload, message))
+            con.commit()
+    except Exception as exc:                                     # noqa: BLE001
+        print(f"telegram: {extension} button failed ({type(exc).__name__}: {exc})",
+              file=sys.stderr)
+        api("answerCallbackQuery", callback_query_id=cq["id"], text="That button failed.")
+        return
+    api("answerCallbackQuery", callback_query_id=cq["id"], text=result.get("toast"))
+    chat_id = (message.get("chat") or {}).get("id")
+    if not (chat_id and message.get("message_id")):
+        return
+    if "text" in result:
+        extra = {"reply_markup": result["markup"]} if "markup" in result else {}
+        api("editMessageText", chat_id=chat_id, message_id=message["message_id"],
+            text=tgtext.to_html(result["text"][:tgtext.LIMIT]), parse_mode="HTML",
+            link_preview_options={"is_disabled": True}, **extra)
+    elif "markup" in result:
+        api("editMessageReplyMarkup", chat_id=chat_id, message_id=message["message_id"],
+            reply_markup=result["markup"])
+
+
 def _handle_study_callback(update: dict, state: dict) -> None:
     cq = update["callback_query"]
     if (cq.get("from") or {}).get("id") != config.secret("telegram.user_id"):
@@ -3375,6 +3436,8 @@ def _dispatch(update: dict, state: dict) -> None:
             elif (update["callback_query"].get("data") or "").startswith(
                     obligations.CALLBACK + ":"):
                 _handle_obligation_callback(update)
+            elif tgcommands.parse_tap(update["callback_query"].get("data") or ""):
+                _handle_extension_tap(update, key)
             else:
                 _handle_callback(update)
         elif _is_stop_command(update):

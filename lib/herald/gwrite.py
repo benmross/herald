@@ -406,6 +406,30 @@ def calendar_delete_own(con, *, actor: str, cal_id: str, cal_name: str,
     return True
 
 
+def calendar_delete_approved(con, *, actor: str, cal_id: str, cal_name: str,
+                             event_id: str, summary: str) -> None:
+    """Delete an event the user named and approved with a tap.
+
+    The third delete, and the only one that reaches events Herald did not
+    create: ones the user typed in, or ones early sessions made before creates
+    were logged. Callable only from inside red.py's `calendar.delete`
+    performer (`red.acting()`), so the tap that lists this event is the only
+    way here. Google keeps a deleted event in the calendar's trash for 30
+    days, and attendees are not told.
+    """
+    from . import red  # noqa: PLC0415
+    approval_id = red.acting()
+    if approval_id is None:
+        raise PermissionError("calendar_delete_approved runs only inside an approved "
+                              "calendar.delete; use `herald act calendar-delete`")
+    calendar_service().events().delete(calendarId=cal_id, eventId=event_id,
+                                       sendUpdates="none").execute()
+    db.record_action(con, actor=actor, tier="red", kind="calendar.delete", target=cal_name,
+                     summary=f"deleted '{summary}' (approved)"[:200],
+                     ref=f"gcal:{cal_id}:{event_id}", approval_id=approval_id)
+    con.commit()
+
+
 def calendar_delete_synced(con, *, actor: str, cal_id: str, cal_name: str,
                            event: dict, reason: str, key_prefixes: tuple[str, ...],
                            tier: str = "amber") -> bool:

@@ -38,6 +38,18 @@ class Renewal(unittest.TestCase):
         ts.update(context_tokens=None, context_window=None, turns=self.tg.MAX_TURNS)
         self.assertIn("turns", self.tg.should_rotate(ts))
 
+    def test_an_idle_gap_renews_only_when_configured(self):
+        ts = {"session_id": "a", "turns": 3, "last_ts": time.time() - 3 * 3600}
+        settings = {"telegram.idle_rotate_hours": None, "telegram.general_idle_rotate_hours": 5}
+        get = lambda path, default=None: settings.get(path, default)  # noqa: E731
+        with mock.patch.object(self.tg.config, "get", side_effect=get):
+            self.assertIsNone(self.tg.should_rotate(ts))
+            self.assertIsNone(self.tg.should_rotate(ts, is_general=True))
+            settings["telegram.idle_rotate_hours"] = 2
+            self.assertIn("hours since", self.tg.should_rotate(ts))
+            settings["telegram.general_idle_rotate_hours"] = 0
+            self.assertIsNone(self.tg.should_rotate(ts, is_general=True))
+
     def test_a_handoff_clears_the_old_sessions_size_and_keeps_its_work(self):
         ts = {"session_id": "a", "turns": 9, "context_tokens": 9, "context_window": 10,
               "work": {"request": "build it"}}

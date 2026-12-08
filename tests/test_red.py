@@ -347,5 +347,54 @@ class ApprovalTopic(unittest.TestCase):
                          ["message_thread_id"], 5)
 
 
+class CalendarDelete(RedTier):
+    """One tap lists every event, and an event edited after it is left alone."""
+
+    def payload(self):
+        return {"cal_name": "Personal", "cal_id": "cal1", "events": [
+            {"id": "e1", "summary": "Study block", "when": "Mon 7 Dec 2026, 3:00 PM",
+             "updated": "t1", "recurring": True},
+            {"id": "e2", "summary": "Old course", "when": "Tue 8 Dec 2026, all day",
+             "updated": "t2", "recurring": False}]}
+
+    def test_the_tap_lists_every_event(self):
+        text = red.render("calendar.delete", self.payload())
+        for part in ("Delete 2 events from Personal", "Study block", "every occurrence",
+                     "Old course", "Nobody is notified"):
+            self.assertIn(part, text)
+
+    def test_too_many_or_duplicate_events_are_refused(self):
+        p = self.payload()
+        p["events"][1]["id"] = "e1"
+        with self.assertRaises(ValueError):
+            red.render("calendar.delete", p)
+        p["events"] = [{"id": f"e{i}", "summary": "x", "when": "y"}
+                       for i in range(red.CALENDAR_DELETE_MAX + 1)]
+        with self.assertRaises(ValueError):
+            red.render("calendar.delete", p)
+
+    def test_only_unchanged_events_are_deleted(self):
+        from herald import gwrite
+        live = {"e1": {"updated": "t1"}, "e2": {"updated": "t2-edited"}}
+        svc = mock.MagicMock()
+        svc.events.return_value.get.side_effect = (
+            lambda calendarId, eventId: mock.Mock(execute=lambda: live[eventId]))
+        i = self.add("approved", "calendar.delete", self.payload())
+        with mock.patch.object(gwrite, "calendar_service", return_value=svc):
+            result = red.execute(i)
+        delete = svc.events.return_value.delete
+        delete.assert_called_once_with(calendarId="cal1", eventId="e1", sendUpdates="none")
+        self.assertIn("deleted 1 of 2", result["summary"])
+        self.assertIn("changed after approval", result["summary"])
+
+    def test_the_gwrite_door_refuses_outside_an_approval(self):
+        from herald import gwrite
+        with mock.patch.object(gwrite, "calendar_service") as svc, \
+                self.assertRaises(PermissionError):
+            gwrite.calendar_delete_approved(self.con, actor="x", cal_id="c", cal_name="C",
+                                            event_id="e", summary="s")
+        svc.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

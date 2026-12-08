@@ -46,6 +46,7 @@ $HERALD_HOME/extensions/<name>/
   hooks/hooks.json         shared hooks, synced into both CLIs' hook settings
   red.py                   red actions of its own, behind the same tap
   telegram_commands.py     deterministic slash commands for ledger queries
+  telegram_callbacks.py    taps on its own inline buttons, redrawn in place
   tests/                   run by `herald test`
 ```
 
@@ -81,11 +82,50 @@ extension. They are unavailable inside a private conversation because their
 code runs outside its sandbox.
 
 This interface is for queries. Handlers must not start models, ask for taps,
-or write files or services. It supplies no callback registration, so an
-extension cannot intercept `approve:` or root callbacks through it. The
+or write files or services. Button taps use the separate interface below,
+and neither can intercept `approve:` or root callbacks. The
 query-only connection catches accidental database writes; installed extension
 code remains trusted Python and can open other connections. It is not a
 sandbox for untrusted code.
+
+## Telegram buttons
+
+An extension can send a message with inline buttons and handle every tap on
+them, for controls that stay live: a checklist ticked through the day, a
+toggle, a pager. Build each button's callback_data with
+`tgcommands.callback_data("<extension>", payload)`, which produces
+`x:<extension>:<payload>` and refuses anything over Telegram's 64 bytes. Send
+the message with `notify.buttons(text, rows, thread_id=...)`. Then put
+`telegram_callbacks.py` beside the manifest:
+
+```python
+from herald import tgcommands
+
+def on_tap(con, payload, message):
+    item = int(payload)
+    con.execute("UPDATE checklist SET done = 1 - done WHERE id = ?", (item,))
+    rows = con.execute("SELECT id, title, done FROM checklist ORDER BY id").fetchall()
+    return {
+        "toast": "Updated",
+        "text": "Today",
+        "buttons": [[(("✓ " if r["done"] else "") + r["title"],
+                      tgcommands.callback_data("checklist", str(r["id"])))]
+                    for r in rows],
+    }
+```
+
+`on_tap` receives a writable database connection (committed after it returns),
+the payload after the prefix, and the Telegram message the button is on. It
+returns None, a toast string, or a dict with any of `toast`, `text` (the
+message's new text) and `buttons` (rows of label and callback_data pairs; an
+empty list removes them). The message is edited in place, so it stays in the
+topic. Keep state in a table of the extension's own; the tap does not start a
+model.
+
+The bridge checks the tapper is the owner, routes only `x:<extension>:` data to
+that extension, and refuses taps in a private session. The handler runs as
+soon as the tap arrives, even mid-turn, so it must be quick. Handlers load once
+when the bridge starts. Like commands, this is trusted installed code.
 
 ```bash
 herald ext new tides          # scaffold one

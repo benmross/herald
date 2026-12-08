@@ -269,6 +269,21 @@ from deadlines, silence or other activity, or create lists on their own. The
 quoted statement is an audit requirement, not proof of identity: a session
 must use the user's actual words. Private sessions refuse all three writes.
 
+## Deleting calendar events
+
+`gwrite` deletes only events Herald created or unmodified synced events. For
+anything else the user names, request one tap for the batch:
+
+```bash
+herald act calendar-delete --calendar 'Personal' --event <id> --event <id> --show
+```
+
+Without `--show` it asks on the phone, listing every event's title and time read
+live from Google (at most 50, and the list must fit one message). After the tap
+it deletes those events with `sendUpdates="none"`, writes one `actions` row per
+event tied to the approval, and skips any event edited since the request. Google
+keeps deleted events in the calendar's trash for 30 days.
+
 ## GitHub issues
 
 Prepare an issue in a file and preview it without posting:

@@ -17,7 +17,10 @@
     "max_parallel_turns": 2,
     "command_menu": "short",
     "_engine_topic_dots_comment": "Append an engine marker to known forum topic names: orange Claude, blue Codex, purple Kiro. Names are learned from topic creation/rename events and root replies. General and private sessions are excluded.",
-    "engine_topic_dots": false
+    "engine_topic_dots": false,
+    "_idle_rotate_comment": "idle_rotate_hours: start a fresh session in a topic after this many idle hours, handing its work on (null keeps one session until context reaches engines.renewal_context_share or the 250-turn ceiling). Resuming a large session after the prompt cache has expired re-writes its whole context. general_idle_rotate_hours is the same for the General topic; 0 turns either off.",
+    "idle_rotate_hours": null,
+    "general_idle_rotate_hours": 5
   },
   "engines": {
     "worker_memory_high": "2G",
@@ -290,6 +293,10 @@
     "_gpu_wedge_minutes_comment": "A process waiting inside a GPU driver (uninterruptible sleep, wait channel drm_*, nvidia*, nv_*, amdgpu*, i915*) longer than this counts as a wedge.",
     "unit_owners": [],
     "_unit_owners_comment": "Owners for stuck processes no claim covers, by systemd unit: [{pattern: regex (a (?P<lane>...) group is recorded), name: who, owner: the holder id alerts go to, as `herald devices claim` records it, e.g. herald_session_label=<label>}]."
+  },
+  "collectors": {
+    "_cadence_comment": "Minutes between runs per collector, overriding its CADENCE_MINUTES, e.g. {\"gtasks\": 30}. herald-collect.timer fires every 30 minutes, so lower values run every timer tick.",
+    "cadence": {}
   },
   "handoff": {
     "_comment": "tools/context_hook.py: tell a Claude session to hand off (`herald handoff`) once its context passes warn, and again at urgent, of window_tokens.",

@@ -240,12 +240,111 @@ def _perform_consent(p: dict) -> tuple[str, str]:
     return (f"consent granted: {p['question']}", "consent")
 
 
+#: Most events one calendar.delete tap may list. The whole list must also fit
+#: one Telegram message, so the user sees every event they are approving.
+CALENDAR_DELETE_MAX = 50
+
+
+def _event_when(ev: dict) -> str:
+    import datetime as dt  # noqa: PLC0415
+    start = ev.get("start") or {}
+    if start.get("dateTime"):
+        moment = dt.datetime.fromisoformat(start["dateTime"].replace("Z", "+00:00"))
+        moment = moment.astimezone(config.tz())
+        return f"{moment.strftime('%a %-d %b %Y')}, {config.clock(moment)}"
+    if start.get("date"):
+        return dt.date.fromisoformat(start["date"]).strftime("%a %-d %b %Y") + ", all day"
+    return "no date"
+
+
+def calendar_delete_payload(cal_name: str, event_ids: list[str]) -> dict:
+    """Read each event live, so the tap shows what is on the calendar now."""
+    from . import gwrite  # noqa: PLC0415
+    cal_id = gwrite.calendar_id(cal_name)
+    if not cal_id:
+        raise ValueError(f"no calendar named {cal_name!r}")
+    ids = list(dict.fromkeys(i.strip() for i in event_ids if i and i.strip()))
+    if not ids:
+        raise ValueError("calendar-delete needs at least one event id")
+    if len(ids) > CALENDAR_DELETE_MAX:
+        raise ValueError(f"{len(ids)} events; one tap covers at most "
+                         f"{CALENDAR_DELETE_MAX}, so split them")
+    svc = gwrite.calendar_service()
+    events = []
+    for event_id in ids:
+        ev = svc.events().get(calendarId=cal_id, eventId=event_id).execute()
+        if ev.get("status") == "cancelled":
+            raise ValueError(f"event {event_id} is already deleted")
+        events.append({"id": event_id, "summary": ev.get("summary") or "(no title)",
+                       "when": _event_when(ev), "updated": ev.get("updated"),
+                       "recurring": bool(ev.get("recurrence"))})
+    return {"cal_name": cal_name, "cal_id": cal_id, "events": events}
+
+
+def _render_calendar_delete(p: dict) -> str:
+    cal_name, cal_id, events = p.get("cal_name"), p.get("cal_id"), p.get("events")
+    if not isinstance(cal_name, str) or not isinstance(cal_id, str) or not cal_id:
+        raise ValueError("calendar.delete needs the calendar's name and id")
+    if not isinstance(events, list) or not events:
+        raise ValueError("calendar.delete needs at least one event")
+    if len(events) > CALENDAR_DELETE_MAX:
+        raise ValueError(f"at most {CALENDAR_DELETE_MAX} events per tap")
+    ids = [e.get("id") for e in events if isinstance(e, dict)]
+    if len(ids) != len(events) or not all(isinstance(i, str) and i for i in ids) \
+            or len(set(ids)) != len(ids):
+        raise ValueError("every event needs a distinct id")
+    noun = "event" if len(events) == 1 else "events"
+    lines = [f"Delete {len(events)} {noun} from {cal_name}?",
+             "They go to Google Calendar's trash for 30 days. Nobody is notified.", ""]
+    for e in events:
+        series = " (recurring: every occurrence)" if e.get("recurring") else ""
+        lines.append(f"- {e.get('summary') or '(no title)'}, {e.get('when') or 'no date'}{series}")
+    text = "\n".join(lines)
+    if len(text.encode("utf-16-le")) // 2 > tgtext.LIMIT:
+        raise ValueError("the event list does not fit one Telegram message; split it")
+    return text
+
+
+def _perform_calendar_delete(p: dict) -> tuple[str, str]:
+    """Delete exactly the approved events, skipping any edited since the tap."""
+    from . import gwrite  # noqa: PLC0415
+    _render_calendar_delete(p)
+    svc = gwrite.calendar_service()
+    deleted, skipped = 0, []
+    with db.session() as con:
+        for e in p["events"]:
+            try:
+                live = svc.events().get(calendarId=p["cal_id"], eventId=e["id"]).execute()
+            except Exception as exc:                             # noqa: BLE001
+                skipped.append(f"{e['summary']}: {str(exc)[:80]}")
+                continue
+            if live.get("status") == "cancelled":
+                skipped.append(f"{e['summary']}: already gone")
+                continue
+            if live.get("updated") != e.get("updated"):
+                skipped.append(f"{e['summary']}: changed after approval")
+                continue
+            try:
+                gwrite.calendar_delete_approved(
+                    con, actor="red", cal_id=p["cal_id"], cal_name=p["cal_name"],
+                    event_id=e["id"], summary=e["summary"])
+                deleted += 1
+            except Exception as exc:                             # noqa: BLE001
+                skipped.append(f"{e['summary']}: {str(exc)[:80]}")
+        con.commit()
+    summary = f"deleted {deleted} of {len(p['events'])} events from {p['cal_name']}"
+    if skipped:
+        summary += "; skipped " + "; ".join(skipped)
+    return summary, f"gcal:{p['cal_id']}"
+
+
 KINDS = {
     "mail.send": (_render_mail, _perform_mail),
     "drill": (_render_drill, _perform_drill),
     "safety.allow": (_render_safety_allow, _perform_safety_allow),
     "github.pr": (_render_pr, _perform_pr),
     "github.issue": (_render_issue, _perform_issue),
+    "calendar.delete": (_render_calendar_delete, _perform_calendar_delete),
     "consent": (_render_consent, _perform_consent),
 }
 
@@ -328,11 +427,13 @@ def request(kind: str, payload: dict, *, actor: str,
         target = payload.get("repo")
     elif kind == "mail.send":
         target = payload.get("to")
+    elif kind == "calendar.delete":
+        target = payload.get("cal_name")
     else:
         target = payload.get("target") if kind not in KINDS or kind == "github.pr" else None
     approval_id = approvals.request(actor=actor, kind=kind, target=target,
                                     summary=text.splitlines()[0], payload=payload)
-    display = {"plain": True} if kind == "github.issue" else {}
+    display = {"plain": True} if kind in ("github.issue", "calendar.delete") else {}
     if not notify.ask(approval_id, text, yes="Yes, do it", no="No",
                       thread_id=thread_id, **display):
         # An approval nobody can see is an approval that will only ever expire.
