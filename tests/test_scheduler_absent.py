@@ -71,5 +71,25 @@ class WindowsLeaksIntoWsl(unittest.TestCase):
             self.assertEqual(preflight._wsl_checks(pathlib.Path("/home/x/herald")), [])
 
 
+
+
+class SupervisorWithoutContainerFlag(unittest.TestCase):
+    """bin/herald-supervisor running where HERALD_CONTAINER is unset."""
+
+    def test_a_live_supervisor_without_systemctl_counts_as_the_container_path(self):
+        with mock.patch.dict("os.environ", {"HERALD_CONTAINER": ""}), \
+                mock.patch.object(services.platform, "system", return_value="Linux"), \
+                mock.patch.object(services.shutil, "which", return_value=None), \
+                mock.patch.object(services, "supervisor_state", return_value={"ts": 1}):
+            self.assertEqual(services.platform_name(), "container")
+
+    def test_systemctl_present_stays_systemd(self):
+        with mock.patch.dict("os.environ", {"HERALD_CONTAINER": ""}), \
+                mock.patch.object(services.platform, "system", return_value="Linux"), \
+                mock.patch.object(services.shutil, "which", return_value="/usr/bin/systemctl"), \
+                mock.patch.object(services, "supervisor_state", return_value={"ts": 1}):
+            self.assertEqual(services.platform_name(), "systemd")
+
+
 if __name__ == "__main__":
     unittest.main()

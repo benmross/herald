@@ -43,6 +43,12 @@ def platform_name() -> str:
     from .engine import in_container  # noqa: PLC0415
     if in_container():
         return "container"
+    if platform.system() == "Linux" and not shutil.which("systemctl") and supervisor_state():
+        # bin/herald-supervisor running without HERALD_CONTAINER=1 (a
+        # hand-built image or a box without systemd). Until 8 Dec 2026 this
+        # counted as systemd, so every update and restart called a missing
+        # systemctl and the bridge ran its first-started version for weeks.
+        return "container"
     return {"Linux": "systemd", "Darwin": "launchd"}.get(platform.system(), "none")
 
 
