@@ -109,9 +109,15 @@ For the install that is upstream:
 
 ```bash
 herald release --preview      # what has accumulated since the last tag
-herald release                # cut it: version, changelog, tag, push
+herald release                # cut it: version, changelog, tag, push, GitHub release
 herald release --minor        # or --major
+herald release --publish-missing  # GitHub releases for tags that have none
 ```
+
+Each cut also creates a GitHub Release for the tag with that version's
+changelog section as its notes, through the local `gh` login, so it appears
+under Releases on the repository page. If that step fails the tag is still
+out; `--publish-missing` retries it.
 
 `main` reaches nobody; a tag reaches everybody. A release refuses to go out if
 `herald check` fails (which includes the scan that no personal data has entered

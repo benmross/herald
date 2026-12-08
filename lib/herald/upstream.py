@@ -484,6 +484,37 @@ def write_changelog(tag: str, commits: list[str]) -> None:
         CHANGELOG.write_text(intro + header + body)
 
 
+def publish_github_release(tag: str, *, latest: bool = True) -> tuple[bool, str]:
+    """Create the GitHub Release for a pushed tag, with its changelog section.
+
+    A tag alone does not appear under Releases on the repository page; until
+    8 Dec 2026 every release was only a tag, so the sidebar said "25 tags"
+    and the changelog was visible only inside CHANGELOG.md. Uses the local
+    `gh` login against the checkout's origin. Failure leaves the tag in
+    place and is reported, since installs update from the tag, not this page.
+    """
+    notes = changelog_section(tag) or f"Herald {tag}."
+    r = subprocess.run(
+        ["gh", "release", "create", tag, "--verify-tag", "--title", f"Herald {tag}",
+         "--notes-file", "-", f"--latest={'true' if latest else 'false'}"],
+        input=notes, capture_output=True, text=True, cwd=str(config.ROOT))
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout).strip()[:300]
+    return True, (r.stdout or "").strip().splitlines()[-1] if r.stdout.strip() else tag
+
+
+def tags_without_github_release() -> list[str]:
+    """Release tags, oldest first, that have no GitHub Release yet."""
+    r = subprocess.run(["gh", "release", "list", "--limit", "1000", "--json", "tagName",
+                        "--jq", ".[].tagName"], capture_output=True, text=True,
+                       cwd=str(config.ROOT))
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip()[:300])
+    have = set(r.stdout.split())
+    tags = [t for t in _git("tag", "--list", "v*").stdout.split() if _TAG.match(t)]
+    return [t for t in sorted(tags, key=_sort_key) if t not in have]
+
+
 def set_version(new: str) -> None:
     path = config.ROOT / "lib" / "herald" / "__init__.py"
     text = path.read_text()

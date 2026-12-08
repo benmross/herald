@@ -919,6 +919,9 @@ def cmd_release(args) -> int:
                  f"{upstream.mode()}.", WARN), file=sys.stderr)
         return 1
 
+    if getattr(args, "publish_missing", False):
+        return _publish_missing_releases()
+
     commits = upstream.unreleased()
     if not commits:
         print(f"  nothing since {upstream.current_release()}")
@@ -973,7 +976,30 @@ def cmd_release(args) -> int:
                  f"{(push.stderr or '').strip()[:300]}", BAD), file=sys.stderr)
         return 1
     print(f"  released {_c(tag, OK)}. Installs that receive updates will offer it within a day")
+    ok, detail = upstream.publish_github_release(tag)
+    print(f"  GitHub release: {detail}" if ok else
+          _c(f"  the tag is out, but the GitHub release was not created: {detail}\n"
+             f"  `herald release --publish-missing` retries it", WARN))
     return 0
+
+
+def _publish_missing_releases() -> int:
+    """GitHub Releases for tags that have none, oldest first; the newest is Latest."""
+    try:
+        missing = upstream.tags_without_github_release()
+    except RuntimeError as exc:
+        print(_c(f"  cannot list GitHub releases: {exc}", BAD), file=sys.stderr)
+        return 1
+    if not missing:
+        print("  every release tag has a GitHub release")
+        return 0
+    newest = upstream.current_release()
+    rc = 0
+    for tag in missing:
+        ok, detail = upstream.publish_github_release(tag, latest=(tag == newest))
+        print(f"  {tag}: {detail}" if ok else _c(f"  {tag}: FAILED {detail}", BAD))
+        rc = rc or (0 if ok else 1)
+    return rc
 
 
 def cmd_debug(args) -> int:
@@ -3597,6 +3623,8 @@ def main() -> int:
 
     rl = sub.add_parser("release", help="cut a release other installs will take")
     rl.add_argument("--preview", action="store_true", help="say what it would ship")
+    rl.add_argument("--publish-missing", action="store_true",
+                    help="create GitHub releases, with changelogs, for tags that have none")
     rl.add_argument("--minor", action="store_true")
     rl.add_argument("--major", action="store_true")
     rl.set_defaults(fn=cmd_release)
