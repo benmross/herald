@@ -308,6 +308,12 @@ cycles. For long work the user wants to watch, `herald think --background NAME`
 starts a Claude Code background session that `claude agents` lists and,
 through Remote Control, the Claude app shows live and accepts typing into;
 `--exec` adds a shell job (a Codex run, a batch log) to the same view.
+Under `engines.claude.session_profile` "herald" (the default) such a session
+reads Herald's own system prompt (`config/claude-session-prompt.md`) instead
+of Claude Code's, gets a fixed tool list and only Herald's skills, loads no
+MCP servers, and edits the checkout in place without a worktree; see
+`think.herald_profile_args`. The brain's Remote Control server starts
+claude.ai sessions in `think.claude_permission_mode("brain")`.
 `think.launch_terminal` hosts one long-lived conversation in tmux that a
 script can add messages to with `type_into_terminal`. These use the
 default Claude login, book no runs row, and are never used by cycles. A session id belongs to the engine that made it; switching engines in a
