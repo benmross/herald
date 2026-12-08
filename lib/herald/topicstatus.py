@@ -241,6 +241,8 @@ def guide() -> str:
                      "a summary of what the topic was working on.")
     lines += [
         "/stop  Stop what it is doing.",
+        "/app  Continue this Claude conversation in the Claude app or on "
+        "claude.ai. The topic then starts fresh, with a summary of it.",
         "/private  A conversation that saves nothing, until /private off.",
         "/help  This guide again.",
     ]

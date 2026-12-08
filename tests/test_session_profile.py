@@ -52,6 +52,15 @@ class SessionProfile(unittest.TestCase):
         self.assertFalse(settings["syncClaudeAiSkills"])
         self.assertFalse(settings["syncClaudeAiPlugins"])
 
+    def test_where_the_person_reads_is_filled_in(self):
+        with _config({}):
+            tg = think.herald_profile_args("telegram")
+            bg = think.herald_profile_args()
+        tg_prompt, bg_prompt = (a[a.index("--system-prompt") + 1] for a in (tg, bg))
+        self.assertNotIn("{where}", tg_prompt + bg_prompt)
+        self.assertIn("through Telegram", tg_prompt)
+        self.assertIn("Claude app", bg_prompt)
+
     def test_variadic_tools_is_followed_by_a_single_valued_option(self):
         # --tools takes several values; a prompt right after it would be eaten.
         with _config({}):

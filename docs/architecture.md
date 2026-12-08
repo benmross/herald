@@ -312,7 +312,8 @@ Under `engines.claude.session_profile` "herald" (the default) such a session
 reads Herald's own system prompt (`config/claude-session-prompt.md`) instead
 of Claude Code's, gets a fixed tool list and only Herald's skills, loads no
 MCP servers, and edits the checkout in place without a worktree; see
-`think.herald_profile_args`. The brain's Remote Control server starts
+`think.herald_profile_args`. Free-form Telegram turns get the same profile,
+with the prompt saying the person reads them in Telegram. The brain's Remote Control server starts
 claude.ai sessions in `think.claude_permission_mode("brain")`.
 `think.launch_terminal` hosts one long-lived conversation in tmux that a
 script can add messages to with `type_into_terminal`. These use the

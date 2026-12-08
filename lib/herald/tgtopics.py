@@ -7,6 +7,11 @@ DOTS = {"claude": "🟠", "codex": "🔵", "kiro": "🟣"}
 _SUFFIX = re.compile(r"(?:\s*[🟠🔵🟣])+$")
 
 
+def base_name(name: str) -> str:
+    """A topic's name without the engine marker."""
+    return _SUFFIX.sub("", name or "").rstrip()
+
+
 def marked_name(name: str, engine: str) -> str:
     """Telegram limits names to 128 characters, including the marker."""
     base = _SUFFIX.sub("", name).rstrip()

@@ -134,3 +134,41 @@ def outcome_text(res: dict) -> str:
         return f"{head} It's connected on claude.ai: {res['link']}"
     return (f"{head} It hasn't reconnected to claude.ai yet; give it a minute, then "
             "open it there.")
+
+
+MOVE_PROMPT = ("This conversation has just moved from Telegram to the Claude app, where the person "
+               "will continue it through Remote Control. Their next messages arrive here, not on "
+               "Telegram, and your replies no longer reach Telegram. Reply in one or two sentences "
+               "that you are ready, with where things stand.")
+
+
+def app_name(raw: str, fallback: str) -> str:
+    """A background-session name from what the person typed or the topic's name."""
+    name = re.sub(r"[^a-z0-9]+", "-", (raw or "").lower()).strip("-")[:40]
+    return name or re.sub(r"[^a-z0-9]+", "-", fallback.lower()).strip("-")[:40] or "telegram"
+
+
+def move_to_app(session_id: str, name: str, *, model: str | None = None,
+                effort: str | None = None, wait: float = 30) -> dict:
+    """Continue a Telegram topic's Claude conversation as a background session
+    with Remote Control, so the person can pick it up on claude.ai or in the app.
+
+    A Telegram turn is a `claude -p` process, which cannot join Remote Control,
+    and claude.ai resuming its session id would put two writers on one
+    transcript. `claude --bg --resume` continues the same session id under
+    Claude's daemon instead, with the full conversation (verified 8 December
+    2026: the resumed session recalled a word from the Telegram turn and
+    connected on claude.ai). The caller detaches the topic first. Returns
+    {"id", "name", "link"}; `link` is None if it had not connected within
+    `wait` seconds. Raises RuntimeError.
+    """
+    r = think.launch_background(MOVE_PROMPT, name=name, cwd=str(config.ROOT), model=model,
+                                effort=effort, remote_control=True, resume=session_id)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        time.sleep(2)
+        live = next((x for x in think.background_sessions(include_done=True)
+                     if x.get("id") == r["id"] and x.get("pid")), None)
+        if live and (bid := _bridge_id(int(live["pid"]))):
+            return {"id": r["id"], "name": name, "link": link(bid)}
+    return {"id": r["id"], "name": name, "link": None}

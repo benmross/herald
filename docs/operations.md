@@ -177,6 +177,14 @@ one the name fits with `claude respawn`, on the same claude.ai conversation,
 and replies with its link; a name that fits several, or none at all, gets a
 picker. `herald resume <name>` does the same from a shell. Sessions started on
 claude.ai need neither: the Remote Control server restarts them when opened.
+`/app [name]` moves a topic's Claude conversation to the Claude app: a
+Telegram turn is a `claude -p` process that Remote Control cannot attach to,
+so the topic lets go of the session (as `/new` does, with a summary for its
+next conversation) and `rcresume.move_to_app` continues the same session id
+as a named `claude --bg --remote-control` session, then replies with its
+claude.ai link. It refuses mid-turn, in private mode and on other engines,
+and a reply to one of the moved conversation's messages no longer resumes it
+in Telegram.
 Private sessions are never journaled or recovered. An entering `/private`
 fences later messages in the same poll before dispatch.
 

@@ -156,6 +156,7 @@ MENU = (("new", "Fresh conversation that sees the last few messages"), ("stop", 
         ("help", "How to use these commands"))
 FULL_MENU = (*MENU,
              ("resume", "Restart a Claude session by name, or continue a saved one"),
+             ("app", "Continue this conversation in the Claude app"),
              ("update", "Update Herald to the latest release"),
              ("obligations", "What you owe and this week's deadlines"),
              ("usage", "Subscription usage and reset times"),
@@ -192,7 +193,7 @@ OBLIGATION_COMMANDS = ("/obligations",)
 HELP_COMMANDS = ("/help", "/start")
 # Built-in commands the bridge answers itself. Extensions register query
 # commands separately; unknown slash words are refused before reaching a model.
-SESSION_COMMANDS = ("/new", "/clear", "/reset", "/stop", "/private", "/resume")
+SESSION_COMMANDS = ("/new", "/clear", "/reset", "/stop", "/private", "/resume", "/app")
 # These commands ask the selected engine to carry out a documented workflow.
 # Keep the original message for history and add these instructions to its turn.
 PROMPT_COMMANDS = {
@@ -1325,6 +1326,10 @@ def _reply_target(msg: dict, key: str, ts: dict):
         return None
     if not row or row["topic"] != key or row["session_id"] == ts.get("session_id"):
         return None
+    if row["session_id"] in (ts.get("moved_to_app") or {}):
+        # /app moved it to a background session; resuming it here as well
+        # would put two writers on one transcript.
+        return None
     return row
 
 
@@ -1473,6 +1478,11 @@ def handle(update: dict, state: dict) -> None:
                         (text.split(None, 1) + [""])[1].strip(), ts)
         if key not in _private:
             _sync_topic_name(thread_state(state, key), key)
+        return
+
+    if command_word(text) == "/app":
+        _move_to_app(state, key, msg, chat_id, thread_id, ts, pv,
+                     (text.split(None, 1) + [""])[1].strip())
         return
 
     if command_word(text) == '/resume':
@@ -2156,6 +2166,66 @@ def _replace_picker(msg: dict, text: str, keyboard: list | None = None) -> dict 
 
 
 RC_PICKER_LIMIT = 8
+
+
+def _move_to_app(state: dict, key: str, msg: dict, chat_id: int, thread_id: int | None,
+                 ts: dict, pv, raw_name: str) -> None:
+    """/app [name]: continue this topic's Claude conversation in the Claude app.
+
+    Telegram turns are `claude -p` processes, which Remote Control cannot
+    attach to, so "start on Telegram, continue in the app" needs the
+    conversation moved: the topic lets go of it (like /new, so the next
+    message here starts fresh with a summary of it) and lib/herald/rcresume.py
+    resumes the same session as a named background session with Remote
+    Control. A reply to one of its old messages no longer resumes it here."""
+    from herald import rcresume  # noqa: PLC0415
+    if pv is not None:
+        send(chat_id, "A private conversation stays on Telegram. /private off first.", thread_id)
+        return
+    engine = ts.get("engine") or config.default_engine()
+    if engine != "claude":
+        send(chat_id, f"Only a Claude conversation can move to the Claude app; this topic is on {engine}.", thread_id)
+        return
+    session_id = ts.get("session_id")
+    if not session_id:
+        send(chat_id, "This topic has no conversation yet. Send a message first, then /app.", thread_id)
+        return
+    if any(a.get("service") == "telegram" and a.get("key") == key for a in activity.active()):
+        send(chat_id, "I'm still working on this topic. Wait for the reply or /stop, then send /app.", thread_id)
+        return
+    name = rcresume.app_name(raw_name, tgtopics.base_name(ts.get("topic_name") or "") or f"telegram-{key}")
+    tgturns.cancel(key)
+    turns = ts.get("turns", 0)
+    moved = dict(ts.get("moved_to_app") or {})
+    moved[session_id] = name
+    ts["moved_to_app"] = dict(list(moved.items())[-20:])
+    ts["previous_session"] = session_id
+    ts["session_id"] = None
+    ts["turns"] = 0
+    ts["last_ts"] = time.time()
+    ts.pop("work", None)
+    ts["handoff_from"] = session_id
+    ts["handoff_after_new"] = True
+    _clear_context(ts)
+    _checkpoint(state)
+    note = send(chat_id, f"Moving this conversation to the Claude app as {name}…", thread_id)
+    _remember_turn(chat_id, key, session_id, ts, [msg.get("message_id"), *note], turns=turns)
+    model, effort = ts.get("model"), ts.get("effort")
+
+    def work() -> None:
+        try:
+            res = rcresume.move_to_app(session_id, name, model=model, effort=effort)
+        except RuntimeError as e:
+            send(chat_id, f"Moving it failed: {e}. This topic now starts fresh; "
+                          f"/resume {session_id} continues the old conversation here.", thread_id)
+            return
+        where = (f"Open it on claude.ai or in the Claude app: {res['link']}" if res["link"] else
+                 "It hasn't connected to claude.ai yet; give it a minute, then find it in the app's session list.")
+        send(chat_id, f"{name} now continues this conversation. {where} "
+                      "Your next message here starts a fresh conversation that knows what that one was doing.",
+             thread_id)
+
+    threading.Thread(target=work, name=f"app-move-{key}", daemon=True).start()
 
 
 def _resume_rc_session(state: dict, key: str, chat_id: int, thread_id: int | None, query: str) -> None:

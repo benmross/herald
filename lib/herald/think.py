@@ -929,6 +929,7 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
                 submitted: list[str] | None = None,
                 timing: dict | None = None, lean: bool = False,
                 claude_account: str | None = None,
+                profile_args: list[str] | None = None,
                ) -> tuple[int, dict | None, int | None, str, str, bool]:
     staged, tmp = _stage_prompt(prompt, cwd)
 
@@ -967,6 +968,8 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
         cmd += ["--tools", "", "--strict-mcp-config", "--setting-sources", "",
                 "--disable-slash-commands", "--no-session-persistence",
                 "--system-prompt", "Reply with one word."]
+    elif profile_args:
+        cmd += profile_args
     if model:
         cmd += ["--model", model]
     if effort:
@@ -2294,8 +2297,17 @@ _BACKGROUNDED = re.compile(r"backgrounded\s*\S\s*([0-9a-f]{6,})")
 HERALD_PROFILE_TOOLS = ("Bash", "Read", "Edit", "Write", "Agent", "Skill", "ToolSearch",
                         "Monitor", "TaskStop", "WebSearch")
 
+# Where the person reads a profile session, for the prompt's {where} line.
+PROFILE_WHERE = {
+    "background": ("The person may be watching live in the Claude app or on claude.ai, or may "
+                   "read the outcome later. Write every message so it reads on its own."),
+    "telegram": ("The person is talking to you through Telegram. Herald's bridge relays what you "
+                 "write and the tools you run to their phone, so write every message so it reads "
+                 "on its own there."),
+}
 
-def herald_profile_args() -> list[str]:
+
+def herald_profile_args(where: str = "background") -> list[str]:
     """Claude Code flags for a session in Herald's own profile, or [] for stock.
 
     `engines.claude.session_profile` "herald" (the default) replaces Claude
@@ -2331,7 +2343,8 @@ def herald_profile_args() -> list[str]:
         tmp.write_text(text)
         os.replace(tmp, path)
     prompt = (Path(config.ROOT) / "config" / "claude-session-prompt.md").read_text()
-    prompt = prompt.replace("{host}", socket.gethostname()).strip()
+    prompt = (prompt.replace("{host}", socket.gethostname())
+              .replace("{where}", PROFILE_WHERE.get(where, PROFILE_WHERE["background"])).strip())
     # --tools is variadic, so a single-valued option must follow it.
     return ["--tools", ",".join(HERALD_PROFILE_TOOLS), "--settings", str(path),
             "--system-prompt", prompt, "--strict-mcp-config"]
@@ -2602,6 +2615,15 @@ def think(prompt: str, *, label: str,
         permission_mode = config.get(f"{block}.permission_mode")
     if not permission_mode:
         permission_mode = claude_permission_mode((label or "think").split(":", 1)[0])
+    # Telegram conversations get Herald's session profile too (8 Dec 2026):
+    # its prompt in place of Claude Code's, the fixed tool list, Herald's skills
+    # only, no MCP servers. Cycles and collectors keep their own narrow
+    # prompts and structured outputs, so only a free-form Telegram turn
+    # qualifies. A resumed conversation reuses the prompt it started with, so
+    # the profile reaches a topic from its next fresh session.
+    profile_args = (herald_profile_args("telegram")
+                    if engine == "claude" and not lean and not json_schema
+                    and (label or "").split(":", 1)[0] == "telegram" else None)
 
     # The person's half, $HERALD_HOME, is always a working directory. The
     # repository reaches it through the `ledger` symlink, but Claude Code
@@ -2642,6 +2664,7 @@ def think(prompt: str, *, label: str,
             append_system_prompt=append_system_prompt, json_schema=json_schema,
             resume=resume_id, permission_mode=permission_mode, add_dirs=add_dirs,
             on_progress=on_progress, cancel_key=cancel_key, timing=timing, lean=lean,
+            profile_args=profile_args,
             **({"claude_account": claude_account} if claude_account is not None else {}))
 
     def _launch(text: str, resume_id: str | None, timing: dict):
