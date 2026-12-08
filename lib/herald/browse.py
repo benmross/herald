@@ -214,7 +214,10 @@ def chrome_args(*, headless: bool, workspace=None) -> list[str]:
             "--remote-debugging-address=127.0.0.1",
             f"--user-data-dir={profile_dir(workspace)}",
             "--no-first-run", "--no-default-browser-check",
-            "--disable-features=Translate,MediaRouter",
+            # Glic is Chrome's built-in Gemini panel. It runs a hidden
+            # webview even with no window open; on 8 Dec 2026 it was most of
+            # what an idle signed-in browser held in memory.
+            "--disable-features=Translate,MediaRouter,Glic",
             # Agents work in tabs that are not in front. Without these,
             # Chromium throttles and eventually freezes a background tab,
             # and a frozen tab stops answering DevTools. These are the same
