@@ -655,6 +655,10 @@ def _stage_prompt(prompt: str, workdir: Path) -> tuple[str, Path | None]:
 class Progress:
     """One thing that just happened inside a running turn.
 
+    A subagent's own work arrives as "agent_start" (text: its description),
+    "agent_text", "agent_tool" and "agent_done" (text: its report), each with
+    `agent` set, so a surface can show it apart from the main session.
+
     `kind` is "text" for something the model said -- the sentences it writes
     between tool calls, explaining what it is about to do and what it found --
     "reasoning" for a reasoning summary (Codex only; never meant as a message to
@@ -674,6 +678,10 @@ class Progress:
     """
     kind: str
     text: str
+    # The Agent call this event belongs to, for the "agent_*" kinds: the
+    # tool_use id of the call that started the subagent. None for the main
+    # session. See `_handle_subagent_line`.
+    agent: str | None = None
 
 
 def _text_summary(block: dict) -> str:
@@ -695,6 +703,8 @@ def _tool_summary(block: dict) -> str:
     never shown to the model, never costs a token."""
     name = block.get("name") or "tool"
     tool_input = block.get("input") or {}
+    if name in _AGENT_TOOLS and tool_input.get("description"):
+        return f"{name}: {tool_input['description']}"
     for key in ("command", "file_path", "path", "url", "query", "pattern", "prompt"):
         val = tool_input.get(key)
         if val:
@@ -703,6 +713,53 @@ def _tool_summary(block: dict) -> str:
                 val = val[:57] + "..."
             return f"{name}: {val}"
     return name
+
+
+_AGENT_TOOLS = ("Agent", "Task")
+
+
+def _agent_started(state: dict, on_progress, agent_id: str, description: str) -> None:
+    """Announce a subagent once, whichever of its two signals arrives first."""
+    agents = state.setdefault("agents", {})
+    if not agent_id or agent_id in agents:
+        return
+    agents[agent_id] = "running"
+    if on_progress:
+        on_progress(Progress("agent_start", description or "subagent", agent=agent_id))
+
+
+def _agent_finished(state: dict, on_progress, agent_id: str, report: str) -> None:
+    agents = state.setdefault("agents", {})
+    if agents.get(agent_id) != "running":
+        return
+    agents[agent_id] = "done"
+    if on_progress:
+        on_progress(Progress("agent_done", report or "", agent=agent_id))
+
+
+def _handle_subagent_line(candidate: dict, state: dict, on_progress) -> None:
+    """One event from inside a subagent: `parent_tool_use_id` names the Agent
+    call that started it (verified against `claude -p` 2.1.339 on 9 Dec 2026).
+
+    Until then these went through the main path. A subagent's narration was
+    sent to Telegram as if the main session had said it, so a turn with two
+    agents read as three sessions talking at once in one topic, and each
+    subagent reply reset the turn's timing and overwrote the usage that
+    /context reports. They are now their own kinds, and touch nothing else.
+    """
+    parent = candidate["parent_tool_use_id"]
+    if candidate.get("type") != "assistant":
+        return
+    _agent_started(state, on_progress, parent, candidate.get("task_description") or "")
+    if not on_progress:
+        return
+    for block in (candidate.get("message") or {}).get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "tool_use":
+            on_progress(Progress("agent_tool", _tool_summary(block), agent=parent))
+        elif block.get("type") == "text" and _text_summary(block):
+            on_progress(Progress("agent_text", _text_summary(block), agent=parent))
 
 
 def _mark(state: dict, kind: str, name: str | None, since: float,
@@ -747,6 +804,27 @@ def _handle_stream_line(line: str, state: dict, on_progress,
         return
     kind_top = candidate.get("type")
     mark = state.get("mark") or state.get("t0")
+
+    if candidate.get("parent_tool_use_id") and kind_top in ("assistant", "user"):
+        _handle_subagent_line(candidate, state, on_progress)
+        return
+
+    if kind_top == "system" and candidate.get("subtype") == "task_started":
+        if candidate.get("task_type") == "local_agent":
+            _agent_started(state, on_progress, candidate.get("tool_use_id") or "",
+                           candidate.get("description") or "")
+        return
+
+    if kind_top == "system" and candidate.get("subtype") == "task_notification":
+        # A background agent's report. Monitors and Bash jobs send these too;
+        # only an id announced as an agent is one.
+        tid = candidate.get("tool_use_id") or ""
+        status = candidate.get("status") or ""
+        report = candidate.get("summary") or ""
+        if status and status != "completed":
+            report = f"{status}: {report}" if report else status
+        _agent_finished(state, on_progress, tid, report)
+        return
 
     if kind_top == "system" and candidate.get("subtype") == "background_tasks_changed":
         # The CLI's own list of what is still running in the background (a
@@ -815,6 +893,13 @@ def _handle_stream_line(line: str, state: dict, on_progress,
                 continue
             pend = state.setdefault("pending_tools", {}).pop(
                 block.get("tool_use_id"), None)
+            meta = candidate.get("tool_use_result")
+            if not (isinstance(meta, dict) and meta.get("isAsync")):
+                # A foreground agent's tool_result is its report. A background
+                # one returns "async_launched" here and reports later through
+                # `task_notification`.
+                _agent_finished(state, on_progress, block.get("tool_use_id") or "",
+                                _result_text(block))
             if pend and pend[0] == "Monitor":
                 m = _MONITOR_STARTED.search(_result_text(block))
                 if m:
@@ -876,6 +961,9 @@ def _handle_stream_line(line: str, state: dict, on_progress,
             if on_progress:
                 on_progress(Progress({"tool_use": "tool", "thinking": "thinking"}.get(kind, "text"),
                                      summary))
+            if kind == "tool_use" and block.get("name") in _AGENT_TOOLS:
+                _agent_started(state, on_progress, block.get("id") or "",
+                               (block.get("input") or {}).get("description") or "")
             if kind == "tool_use":
                 state.setdefault("pending_tools", {})[block.get("id")] = (
                     block.get("name") or "tool", time.monotonic(), summary)
@@ -1333,6 +1421,27 @@ def _handle_codex_line(line: str, state: dict, on_progress,
         return
     kind_top = candidate.get("type")
     mark = state.get("mark") or state.get("t0")
+
+    if candidate.get("parent_tool_use_id") and kind_top in ("assistant", "user"):
+        _handle_subagent_line(candidate, state, on_progress)
+        return
+
+    if kind_top == "system" and candidate.get("subtype") == "task_started":
+        if candidate.get("task_type") == "local_agent":
+            _agent_started(state, on_progress, candidate.get("tool_use_id") or "",
+                           candidate.get("description") or "")
+        return
+
+    if kind_top == "system" and candidate.get("subtype") == "task_notification":
+        # A background agent's report. Monitors and Bash jobs send these too;
+        # only an id announced as an agent is one.
+        tid = candidate.get("tool_use_id") or ""
+        status = candidate.get("status") or ""
+        report = candidate.get("summary") or ""
+        if status and status != "completed":
+            report = f"{status}: {report}" if report else status
+        _agent_finished(state, on_progress, tid, report)
+        return
 
     if kind_top == "thread.started":
         state["session_id"] = candidate.get("thread_id")

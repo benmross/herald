@@ -138,6 +138,12 @@ sends a notification; the snapshot is free and silent.
   (since 23 Nov 2026; `telegram.thinking` is `messages`, `transcript` or
   `off`). Most carry none. That day the answer to a question sent mid-turn
   came through as one and was dropped, so the user never saw a reply.
+- **A subagent's work is one card, not narration (since 9 Dec 2026).**
+  Stream events with `parent_tool_use_id` become `agent_*` progress kinds
+  (`think._handle_subagent_line`), and the bridge shows each subagent as one
+  silent message replying to the turn's block, edited as it works, with its
+  steps and then its report in an expandable blockquote (`AgentCard`).
+  Before that, a subagent's sentences arrived as if the main session wrote them.
 - **To say what reached Telegram, read the log, not the transcript.**
   `herald telegram log` (since 23 Nov 2026) has every message, edit and file
   sent, with Telegram's answer, and every update received. A session

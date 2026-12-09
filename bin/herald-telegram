@@ -483,6 +483,54 @@ def _clock(seconds: int) -> str:
     return f"{seconds}s" if seconds < 60 else f"{seconds // 60}m {seconds % 60}s"
 
 
+#: Body budget for a subagent card, under Telegram's 4096 with room for its header.
+AGENT_CARD_LIMIT = 3500
+#: Card edits are slower than the main block's: several agents run at once.
+AGENT_EDIT_SECONDS = 8
+
+
+class AgentCard:
+    """One subagent, shown as one message that is edited as it works.
+
+    A subagent's narration used to reach the topic as ordinary messages, so a
+    turn with two agents read as three sessions talking at once (9 Dec 2026).
+    Its work now lives in a single message, sent silently as a reply to the
+    turn's progress block so it is visibly part of that turn. The header says
+    what it is doing; its steps, and then its report, sit in an expandable
+    blockquote that stays collapsed unless opened. Telegram's rich messages
+    have a `<details>` block that would do the same, but the expandable
+    blockquote works with the HTML every other Herald message uses, through
+    the same send, edit, outbox and log paths.
+    """
+
+    def __init__(self, description: str):
+        self.description = description or "subagent"
+        self.started = time.monotonic()
+        self.ended: float | None = None
+        self.status = "working"
+        self.lines: list[str] = []
+        self.steps = 0
+        self.report = ""
+        self.msg_id: int | None = None
+        self.reply_to: int | None = None
+        self.sent_text = ""
+        self.dirty = True
+        self.last_edit = 0.0
+
+    def render(self) -> str:
+        clock = _clock(int((self.ended or time.monotonic()) - self.started))
+        steps = f" · {self.steps} step{'' if self.steps == 1 else 's'}" if self.steps else ""
+        head = (f"<b>Subagent: {tgtext.escape(self.description)}</b>\n"
+                f"<i>{tgtext.escape(f'{self.status} · {clock}{steps}')}</i>")
+        body = self.report if self.status != "working" and self.report else "\n".join(self.lines)
+        if not body.strip():
+            return head
+        if len(body) > AGENT_CARD_LIMIT:
+            body = (body[:AGENT_CARD_LIMIT] + " [...]" if self.status != "working"
+                    else "[earlier steps trimmed]\n" + body[-AGENT_CARD_LIMIT:])
+        return f"{head}\n<blockquote expandable>{tgtext.escape(body)}</blockquote>"
+
+
 class Working:
     """One message per turn, edited as the turn runs, showing what it is doing.
 
@@ -547,6 +595,7 @@ class Working:
         self._sent_replies: list[str] = []   # interim replies already sent
         self.message_ids: list[int] = []     # everything this turn has posted
         self.journal_root: str | None = None
+        self._agents: dict[str, AgentCard] = {}  # subagents, by their Agent call
 
     def _save_messages(self):
         if self.journal_root:
@@ -585,6 +634,8 @@ class Working:
             return  # handled by the turn's durable session callback
         if kind == "thinking_tokens":
             return self._note_thinking(text)
+        if kind.startswith("agent_"):
+            return self._agent_event(kind, getattr(event, "agent", None) or "", text)
         self._last_event = time.monotonic()
         with self._lock:
             # Anything it says or runs ends the stretch of silent thinking.
@@ -627,6 +678,67 @@ class Working:
                 self._latest = text
                 self._lines.append(f"{TOOL_BULLET} {text}")
             self._dirty = True
+
+    def _agent_event(self, kind: str, agent: str, text: str) -> None:
+        """A subagent's step, kept on its card and out of the main transcript.
+        It still counts as activity, so the header does not call it quiet."""
+        self._last_event = time.monotonic()
+        with self._lock:
+            card = self._agents.get(agent)
+            if card is None:
+                card = self._agents[agent] = AgentCard(text if kind == "agent_start" else "")
+                card.reply_to = self._msg_id
+            if kind == "agent_text":
+                card.lines.append(text)
+            elif kind == "agent_tool":
+                card.steps += 1
+                card.lines.append(f"{TOOL_BULLET} {text}")
+            elif kind == "agent_done":
+                failed = any(text.startswith(w) for w in ("failed", "killed", "stopped", "error"))
+                card.status = "stopped" if failed else "done"
+                card.report = text
+                card.ended = time.monotonic()
+            card.dirty = True
+        if kind in ("agent_start", "agent_done"):
+            self._publish_agent(card)
+
+    def _publish_agent(self, card: AgentCard, *, force: bool = False) -> None:
+        with self._publish_lock:
+            text = card.render()
+            if text == card.sent_text:
+                card.dirty = False
+                return
+            if card.msg_id is None:
+                extra = {"message_thread_id": self.thread_id} if self.thread_id else {}
+                if card.reply_to:
+                    extra["reply_parameters"] = {"message_id": card.reply_to,
+                                                 "allow_sending_without_reply": True}
+                resp = api("sendMessage", chat_id=self.chat_id, text=text, parse_mode="HTML",
+                           disable_notification=True,
+                           link_preview_options={"is_disabled": True}, **extra)
+                mid = ((resp or {}).get("result") or {}).get("message_id") if (resp or {}).get("ok") else None
+                if mid:
+                    card.msg_id = mid
+                    self.message_ids.append(mid)
+                    self._save_messages()
+            else:
+                resp = api("editMessageText", chat_id=self.chat_id, message_id=card.msg_id,
+                           text=text, parse_mode="HTML",
+                           link_preview_options={"is_disabled": True})
+            if resp and resp.get("ok"):
+                card.sent_text, card.dirty = text, False
+            card.last_edit = time.monotonic()
+
+    def _publish_agents(self, *, final: bool = False) -> None:
+        with self._lock:
+            cards = list(self._agents.values())
+        now = time.monotonic()
+        for card in cards:
+            if final and card.status == "working":
+                # The turn ended without the agent reporting back.
+                card.status, card.ended, card.dirty = "ended with the turn", now, True
+            if card.dirty and (final or now - card.last_edit >= AGENT_EDIT_SECONDS):
+                self._publish_agent(card)
 
     def _note_thinking(self, text: str) -> None:
         """A token count from a model thinking without words. Not narration:
@@ -870,6 +982,7 @@ class Working:
         """
         self._settled = True
         self._finished_failed = failed
+        self._publish_agents(final=True)
         if self._msg_id is None and not self._lines:
             return
         self._publish(done=True, failed=failed)
@@ -908,6 +1021,7 @@ class Working:
                 with self._lock:
                     self._dirty = False
                 self._publish()
+            self._publish_agents()
             self._stop.wait(TYPING_REFRESH)
 
 
@@ -2605,10 +2719,11 @@ def _question_answer(row: dict, update: dict, state: dict) -> None:
     if original.get("message_id"):
         api("editMessageReplyMarkup", chat_id=row["chat_id"], message_id=row["message_id"],
             reply_markup={"inline_keyboard": []})
-    if not row["wake"]:
+    if not row["wake"] or questions.waiter_alive(row.get("waiter")):
         # A waiting command, or a session outside this topic, collects the
         # answer itself. Starting a turn here would hand it to a conversation
-        # that did not ask (see questions.asked_from).
+        # that did not ask (see questions.asked_from). A waiter that has died
+        # cannot collect it, so then the topic is woken (questions.wait).
         send(row["chat_id"], f"Answer recorded: {answer}. The session that asked will pick it up.",
              row["thread_id"])
         return

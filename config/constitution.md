@@ -188,4 +188,6 @@ or bounded status checks. Do not wait using `pgrep -f` loops: they can match the
 waiting shell's own command line and never finish. Run a polling loop's
 command once by hand first, and never discard its errors with `2>/dev/null`: a
 failing check looks identical to "not done yet". In Telegram, say what you are
-waiting on before a wait longer than a minute.
+waiting on before a wait longer than a minute. A Telegram turn stops every
+process it started when it ends, including `nohup` and `setsid` jobs. To act
+on an approval after the turn, ask without `--wait`: the tap starts a new turn.

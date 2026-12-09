@@ -1624,7 +1624,7 @@ def cmd_ask(args) -> int:
                     if args.file else args.question)
             row = questions.request(text, options=args.option, approval=args.approval,
                                     actor=args.actor, timeout=args.timeout,
-                                    wake=not args.wait, thread_id=args.telegram_thread)
+                                    thread_id=args.telegram_thread)
         if args.wait:
             row = questions.wait(row["id"])
     except (OSError, ValueError, RuntimeError, PermissionError) as exc:

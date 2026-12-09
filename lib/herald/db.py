@@ -444,7 +444,8 @@ CREATE TABLE IF NOT EXISTS questions (
     state TEXT NOT NULL DEFAULT 'pending',
     answer TEXT,
     answered_at TEXT,
-    answered_by TEXT
+    answered_by TEXT,
+    waiter TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_questions_message ON questions (chat_id, message_id);
 """
@@ -525,6 +526,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         _add_column_if_missing(con, "runs", col, "INTEGER")
     _add_column_if_missing(con, "actions", "approval_id", "INTEGER")
     _add_column_if_missing(con, "actions", "account", "TEXT")
+    _add_column_if_missing(con, "questions", "waiter", "TEXT")
     for col in ("announced_at", "confirmed_at", "asked_at"):
         _add_column_if_missing(con, "commitments", col, "TEXT")
     for col in ("watch_url", "watch_for", "watch_hash", "watch_checked",

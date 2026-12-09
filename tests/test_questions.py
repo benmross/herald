@@ -148,12 +148,42 @@ class Questions(unittest.TestCase):
                 self.ask()
         self.api.assert_not_called()
 
-    def test_blocking_wait_returns_answer_and_disables_async_resume(self):
-        row = self.ask(wake=False)
+    def test_blocking_wait_returns_answer_and_records_its_waiter(self):
+        row = self.ask()
         with mock.patch.object(questions.time, "sleep", side_effect=lambda _: self.tap(row, 1)):
             answered = questions.wait(row["id"])
         self.assertEqual(answered["answer"], "JSON")
-        self.assertFalse(answered["wake"])
+        self.assertTrue(questions.waiter_alive(answered["waiter"]))
+
+    def test_a_live_waiter_keeps_the_answer_to_itself(self):
+        row = self.ask()
+        with mock.patch.object(questions.time, "sleep", side_effect=lambda _: self.tap(row, 1)):
+            answered = questions.wait(row["id"])
+        with mock.patch.object(self.bridge, "api"), mock.patch.object(self.bridge, "send"), \
+                mock.patch.object(self.bridge, "_try_steer") as steer, \
+                mock.patch.object(self.bridge, "handle") as handle:
+            self.bridge._question_answer(answered, {"update_id": 1}, {})
+        steer.assert_not_called()
+        handle.assert_not_called()
+
+    def test_a_dead_waiter_hands_the_answer_to_its_topic(self):
+        # 9 Dec 2026: the turn's scope stopped a detached job waiting on an
+        # upload approval, and the tap was parked for a waiter that was gone.
+        row = self.ask()
+        with db.session() as con:
+            con.execute("UPDATE questions SET waiter='999999999:1' WHERE id=?", (row["id"],))
+        answered = self.tap(questions.get(row["id"]))
+        self.assertFalse(questions.waiter_alive(answered["waiter"]))
+        with mock.patch.object(self.bridge, "api"), mock.patch.object(self.bridge, "send"), \
+                mock.patch.object(self.bridge, "_try_steer", return_value=False), \
+                mock.patch.object(self.bridge, "handle") as handle:
+            self.bridge._question_answer(answered, {"update_id": 1}, {})
+        handle.assert_called_once()
+
+    def test_a_recycled_pid_is_not_the_waiter(self):
+        import os
+        self.assertTrue(questions.waiter_alive(questions._process_token(os.getpid())))
+        self.assertFalse(questions.waiter_alive(f"{os.getpid()}:1"))
 
     def test_async_answer_steers_live_topic(self):
         row = self.tap(self.ask())
@@ -277,7 +307,7 @@ class Questions(unittest.TestCase):
                         mock.patch.object(questions, "wait", return_value={
                             "id": 1, "approval_id": None, "state": "answered"}) as waiting:
                     self.assertEqual(self.cli.main(), 0)
-                self.assertEqual(request.call_args.kwargs["wake"], not wait)
+                self.assertNotIn("wake", request.call_args.kwargs)
                 self.assertEqual(request.call_args.kwargs["approval"], approval)
                 self.assertEqual(waiting.call_count, int(wait))
 

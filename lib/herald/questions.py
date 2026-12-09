@@ -12,6 +12,7 @@ nor executes the action described in the question.
 from __future__ import annotations
 
 import json
+import os
 import time
 
 from . import approvals, config, db, notify, private, red, tgtext
@@ -184,9 +185,43 @@ def reply(msg: dict) -> dict | None:
                   sender=(msg.get("from") or {}).get("id"), message=original)
 
 
+def _process_token(pid: int) -> str:
+    """`pid:starttime`, so a recycled pid is not mistaken for the waiter."""
+    try:
+        stat = open(f"/proc/{pid}/stat", encoding="ascii").read()
+        return f"{pid}:{stat.rsplit(')', 1)[1].split()[19]}"
+    except (OSError, IndexError):
+        return str(pid)
+
+
+def waiter_alive(token: str | None) -> bool:
+    """Whether the process that said it would wait for this answer still is."""
+    if not token:
+        return False
+    try:
+        pid = int(token.split(":", 1)[0])
+        os.kill(pid, 0)
+    except (ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        return True
+    return ":" not in token or _process_token(pid) == token
+
+
 def wait(question_id: int) -> dict:
+    """Block until the question is answered or expires.
+
+    The waiter is recorded rather than switching off the topic wake. Until
+    9 Dec 2026 a wait set `wake=0`, so the answer went only to this process.
+    When it died first (a Telegram turn's scope is stopped when the turn
+    ends, and a nohup or setsid job inside it goes too), the tap said "the
+    session that asked will pick it up" and nothing ever did: a TestFlight
+    upload approval was stranded that way. Now the bridge wakes the topic
+    unless this waiter is still alive to collect the answer itself.
+    """
     with db.session() as con:
-        con.execute("UPDATE questions SET wake=0 WHERE id=? AND state='pending'", (question_id,))
+        con.execute("UPDATE questions SET waiter=? WHERE id=? AND state='pending'",
+                    (_process_token(os.getpid()), question_id))
     while True:
         row = result(question_id)
         if row["state"] != "pending":

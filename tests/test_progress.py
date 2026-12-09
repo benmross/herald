@@ -539,3 +539,85 @@ class SilentThinkingIsShownAsThinking(_Bridge):
         self.assertFalse(self.w._dirty)
         self._think(t0 + 25, 5000)
         self.assertTrue(self.w._dirty)
+
+
+class Subagents(unittest.TestCase):
+    """A subagent's work is its own, not the main session's (9 Dec 2026).
+
+    The events are shaped like `claude -p` 2.1.339's: subagent messages carry
+    `parent_tool_use_id`, and a background agent reports by task_notification.
+    """
+
+    LAUNCH = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_A", "name": "Agent",
+         "input": {"description": "probe echo", "prompt": "a long prompt " * 20}}]}}
+
+    def feed(self, *events):
+        seen, state = [], {}
+        for e in events:
+            think._handle_stream_line(json.dumps(e), state, seen.append)
+        return seen, state
+
+    def test_subagent_events_are_tagged_and_kept_out_of_the_main_stream(self):
+        seen, state = self.feed(
+            self.LAUNCH,
+            {"type": "user", "tool_use_result": {"isAsync": True},
+             "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_A", "content": "launched"}]}},
+            {"type": "system", "subtype": "task_started", "task_type": "local_agent",
+             "tool_use_id": "toolu_A", "description": "probe echo"},
+            {"type": "assistant", "parent_tool_use_id": "toolu_A", "task_description": "probe echo",
+             "message": {"usage": {"input_tokens": 5}, "content": [
+                 {"type": "text", "text": "Running it."},
+                 {"type": "tool_use", "id": "toolu_B", "name": "Bash", "input": {"command": "echo hi"}}]}},
+            {"type": "user", "parent_tool_use_id": "toolu_A",
+             "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_B", "content": "hi"}]}},
+            {"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_A",
+             "status": "completed", "summary": "It printed hi."},
+        )
+        self.assertEqual([(e.kind, e.agent) for e in seen], [
+            ("tool", None), ("agent_start", "toolu_A"), ("agent_text", "toolu_A"),
+            ("agent_tool", "toolu_A"), ("agent_done", "toolu_A")])
+        self.assertEqual(seen[0].text, "Agent: probe echo")
+        self.assertEqual(seen[-1].text, "It printed hi.")
+        self.assertIsNone(state.get("last_assistant_usage"))
+        self.assertEqual(state.get("round_trips"), 1)
+
+    def test_a_foreground_agent_finishes_with_its_tool_result(self):
+        seen, _ = self.feed(self.LAUNCH, {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_A", "content": "Report."}]}})
+        self.assertEqual([e.kind for e in seen], ["tool", "agent_start", "agent_done"])
+        self.assertEqual(seen[-1].text, "Report.")
+
+    def test_a_monitor_notification_is_not_an_agent(self):
+        seen, _ = self.feed({"type": "system", "subtype": "task_notification",
+                             "tool_use_id": "toolu_M", "status": "completed", "summary": "x"})
+        self.assertEqual(seen, [])
+
+
+class SubagentCards(_Bridge):
+    NARRATION = "messages"
+
+    def test_one_card_per_subagent_threaded_and_silent(self):
+        P = think.Progress
+        self.w.on_progress(P("tool", "Agent: probe echo"))
+        self.w._publish()
+        self.w.on_progress(P("agent_start", "probe echo", agent="A"))
+        self.w.on_progress(P("agent_text", "Running it.", agent="A"))
+        self.w.on_progress(P("agent_tool", "Bash: echo hi", agent="A"))
+        self.w.on_progress(P("agent_done", "It printed hi.", agent="A"))
+        sends = [kw for m, kw in self.sent if m == "sendMessage"]
+        self.assertEqual(len(sends), 2)          # the main block and one card
+        card = sends[1]
+        self.assertTrue(card["disable_notification"])
+        self.assertEqual(card["reply_parameters"]["message_id"], 1)
+        self.assertIn("Subagent: probe echo", card["text"])
+        final = [kw for m, kw in self.sent if m == "editMessageText" and kw["message_id"] == 2][-1]
+        self.assertIn("done", final["text"])
+        self.assertIn("<blockquote expandable>It printed hi.</blockquote>", final["text"])
+        self.assertNotIn("Running it.", self.w._render())   # not in the main transcript
+
+    def test_an_unfinished_card_is_closed_with_the_turn(self):
+        self.w.on_progress(think.Progress("agent_start", "slow", agent="A"))
+        self.w.settle("Done.")
+        last = [kw for m, kw in self.sent if kw.get("text", "").startswith("<b>Subagent")][-1]
+        self.assertIn("ended with the turn", last["text"])
