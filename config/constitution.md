@@ -191,3 +191,5 @@ failing check looks identical to "not done yet". In Telegram, say what you are
 waiting on before a wait longer than a minute. A Telegram turn stops every
 process it started when it ends, including `nohup` and `setsid` jobs. To act
 on an approval after the turn, ask without `--wait`: the tap starts a new turn.
+A `herald act` red action prints its approval id when it asks; if the asking
+process ended before the tap, `herald act resume <id>` carries it out once.

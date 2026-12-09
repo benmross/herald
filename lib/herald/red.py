@@ -487,6 +487,10 @@ def run(kind: str, payload: dict, *, actor: str, timeout: int = TAP_TIMEOUT,
         thread_id: int | None = None) -> dict:
     """Request, wait for the tap, and act if approved."""
     approval_id = request(kind, payload, actor=actor, thread_id=thread_id)
+    # Said at once, because this process may not live to see the tap (a Telegram
+    # turn stops what it started when it ends), and the id is what resumes it.
+    print(f"approval {approval_id} requested; if this process ends before the tap, "
+          f"`herald act resume {approval_id}` carries it out", file=sys.stderr, flush=True)
     state = approvals.wait(approval_id, timeout=timeout)
     if state != approvals.APPROVED:
         return {"approval_id": approval_id, "kind": kind, "state": state,

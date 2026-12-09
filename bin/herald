@@ -1729,6 +1729,28 @@ def cmd_act(args) -> int:
     elif args.kind == "drill":
         result = red.run("drill", {}, actor=args.actor, timeout=args.timeout,
                          thread_id=args.telegram_thread)
+    elif args.kind == "resume":
+        # The process that asked can die before the tap: a Telegram turn stops
+        # everything it started when it ends. The approval is still on record,
+        # so a later session finishes the job instead of asking twice. execute()
+        # still refuses anything not approved, and acts at most once.
+        from herald import approvals
+        row = approvals.get(args.approval_id)
+        if row is None:
+            print(f"approval {args.approval_id} does not exist", file=sys.stderr)
+            return 1
+        if row["state"] == approvals.PENDING:
+            state = approvals.wait(args.approval_id, timeout=args.timeout)
+            if state != approvals.APPROVED:
+                print(json.dumps({"approval_id": args.approval_id, "kind": row["kind"],
+                                  "state": state, "summary": f"not done: {state}"}))
+                return 3
+        try:
+            result = red.execute(args.approval_id, actor=args.actor)
+        except PermissionError as exc:
+            print(str(exc), file=sys.stderr)
+            return 3
+        result["state"] = "done"
     elif args.kind == "run":
         # A kind an extension ships. The payload comes from a file because it
         # is the exact thing the user is shown and the exact thing done.
@@ -3066,6 +3088,10 @@ def main() -> int:
                     help="JSON: exactly what will be done")
     rk.add_argument("--show", action="store_true",
                     help="print what the user would be asked, and ask nothing")
+    rs = act_sub.add_parser("resume", parents=[common],
+                            help="carry out an approval whose asking process ended before the tap "
+                                 "(waits up to --timeout if it is still pending)")
+    rs.add_argument("approval_id", type=int)
     act.set_defaults(fn=cmd_act)
 
     tg = sub.add_parser("telegram", help="what was sent to and received from Telegram")
