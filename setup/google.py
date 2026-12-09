@@ -46,6 +46,14 @@ SCOPES = [
     "https://www.googleapis.com/auth/tasks",
 ]
 
+def scopes() -> list[str]:
+    """The base scopes plus any an install adds in config (`google.extra_scopes`), e.g.
+    Search Console for a site the user runs. Kept out of the base list so other installs
+    are not asked for access they have no use for."""
+    extra = [x for x in (config.get("google.extra_scopes", []) or []) if isinstance(x, str) and x.startswith("https://")]
+    return SCOPES + [x for x in extra if x not in SCOPES]
+
+
 APIS = [
     ("Gmail API", "gmail.googleapis.com"),
     ("Google Calendar API", "calendar-json.googleapis.com"),
@@ -245,7 +253,7 @@ def authorize(port: int = DEFAULT_PORT, on_url=None, timeout: int = 900) -> str:
     if not client.exists():
         raise FileNotFoundError(f"no credentials.json in {directory}")
 
-    flow = InstalledAppFlow.from_client_secrets_file(str(client), SCOPES)
+    flow = InstalledAppFlow.from_client_secrets_file(str(client), scopes())
     flow.redirect_uri = f"http://localhost:{port}/"
     auth_url, _ = flow.authorization_url(access_type="offline", prompt="consent",
                                          include_granted_scopes="true")
@@ -315,7 +323,7 @@ def install_helpers() -> pathlib.Path:
         (directory / "google_api.py").write_text(GOOGLE_API_PY)
     if not (directory / "authorize.py").exists():
         (directory / "authorize.py").write_text(
-            AUTHORIZE_PY.replace("{scopes}", json.dumps(SCOPES, indent=4))
+            AUTHORIZE_PY.replace("{scopes}", json.dumps(scopes(), indent=4))
                         .replace("{port}", str(DEFAULT_PORT)))
     return directory
 
