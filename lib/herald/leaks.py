@@ -79,9 +79,18 @@ def needles() -> dict[str, str]:
     for path in (config.HOME, pathlib.Path.home()):
         out[str(path).lower()] = "an absolute path into this user's home"
 
+    # Fields of a Google service-account key whose values are the same public
+    # constants in every key ("service_account", "googleapis.com", Google's
+    # OAuth URLs). They appear in setup docs, so treating them as secrets
+    # fails the check on every install that stores such a key.
+    public_fields = {"type", "universe_domain", "auth_uri", "token_uri",
+                     "auth_provider_x509_cert_url"}
+
     def _walk(node, prefix=""):
         if isinstance(node, dict):
             for k, v in node.items():
+                if k in public_fields and isinstance(v, str):
+                    continue
                 _walk(v, f"{prefix}.{k}" if prefix else k)
         elif isinstance(node, str) and len(node) >= 12 and not node.startswith("_"):
             out[node.lower()] = f"a value from secrets.json ({prefix})"
