@@ -133,6 +133,8 @@ def coalesce_queued() -> None:
         if row['id'] in used:
             continue
         update = json.loads(row['payload'])
+        if update.get('_approval_session'):
+            continue  # Never merge an approval answer into somebody else's paste.
         msg = update.get('message') or {}
         gid = msg.get('media_group_id')
         text = msg.get('text') or ''
@@ -146,9 +148,11 @@ def coalesce_queued() -> None:
             for candidate in rows[rows.index(row) + 1:]:
                 if candidate['topic'] != row['topic']:
                     continue
-                cm = json.loads(candidate['payload']).get('message') or {}
+                candidate_update = json.loads(candidate['payload'])
+                cm = candidate_update.get('message') or {}
                 ct = cm.get('text') or ''
-                if (candidate['created_at'] - last['created_at'] > 2.5 or not ct or ct.startswith('/')
+                if (candidate_update.get('_approval_session')
+                        or candidate['created_at'] - last['created_at'] > 2.5 or not ct or ct.startswith('/')
                         or any(cm.get(k) for k in ('document', 'photo', 'voice', 'audio', 'media_group_id'))):
                     break
                 group.append(candidate)

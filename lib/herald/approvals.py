@@ -53,13 +53,24 @@ def request(*, actor: str, kind: str, summary: str, target: str | None = None,
 
 
 def get(approval_id: int) -> dict | None:
-    rows = db.query("SELECT * FROM approvals WHERE id = ?", (approval_id,))
-    return dict(rows[0]) if rows else None
+    from . import approvalflow
+    approvalflow.expire(approval_id)
+    rows = db.query('SELECT a.*, w.expires_at FROM approvals a LEFT JOIN approval_waits w '
+                    'ON w.approval_id=a.id WHERE a.id=?', (approval_id,))
+    result = dict(rows[0]) if rows else None
+    if (result and result['state'] == PENDING and result.get('expires_at') is not None
+            and result['expires_at'] <= time.time()):
+        result['state'] = EXPIRED
+    return result
 
 
 def pending() -> list[dict]:
+    from . import approvalflow
+    approvalflow.expire()
     return [dict(r) for r in db.query(
-        "SELECT * FROM approvals WHERE state = ? ORDER BY ts", (PENDING,))]
+        "SELECT * FROM approvals WHERE state = ? AND NOT EXISTS "
+        "(SELECT 1 FROM approval_waits WHERE approval_id=approvals.id AND expires_at<=?) ORDER BY ts",
+        (PENDING, time.time()))]
 
 
 def decide(approval_id: int, state: str, by: str) -> bool:
@@ -67,11 +78,14 @@ def decide(approval_id: int, state: str, by: str) -> bool:
     old notification cannot re-approve something already handled."""
     if state not in (APPROVED, DENIED):
         raise ValueError(state)
+    from . import approvalflow
+    approvalflow.expire(approval_id)
     with db.session() as con:
         cur = con.execute(
             "UPDATE approvals SET state = ?, decided_at = ?, decided_by = ?"
-            " WHERE id = ? AND state = ?",
-            (state, db.now(), by, approval_id, PENDING))
+            " WHERE id = ? AND state = ? AND NOT EXISTS "
+            "(SELECT 1 FROM approval_waits WHERE approval_id=? AND expires_at<=?)",
+            (state, db.now(), by, approval_id, PENDING, approval_id, time.time()))
         con.commit()
         return cur.rowcount > 0
 
@@ -90,6 +104,12 @@ def wait(approval_id: int, *, timeout: int = 300, poll: float = 2.0) -> str:
     two seconds of latency on a message a human is thinking about is not the
     slow part.
     """
+    from . import approvalflow
+    approvalflow.waiting(approval_id)
+    return _wait(approval_id, timeout=timeout, poll=poll)
+
+
+def _wait(approval_id: int, *, timeout: int, poll: float) -> str:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         row = get(approval_id)

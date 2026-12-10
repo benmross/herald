@@ -369,7 +369,8 @@ def telegram_document(path, *, caption: str | None = None,
 
 
 def ask(approval_id: int, text: str, *, yes: str = "Yes, do it",
-        no: str = "No", thread_id: int | None = None, plain: bool = False) -> bool:
+        no: str = "No", thread_id: int | None = None, plain: bool = False,
+        on_sent=None) -> bool:
     """Put a red-tier action in front of the user as two buttons.
 
     Pairs with lib/herald/approvals.py: this only asks. The tap is recorded by
@@ -403,6 +404,11 @@ def ask(approval_id: int, text: str, *, yes: str = "Yes, do it",
             {"text": yes, "callback_data": f"approve:{approval_id}"},
             {"text": no, "callback_data": f"deny:{approval_id}"},
         ]]}, **extra)
+    if resp and resp.get('ok') and on_sent:
+        message_id = (resp.get('result') or {}).get('message_id')
+        if not message_id:
+            return False
+        on_sent(chat_id, thread_id, message_id)
     return bool(resp and resp.get("ok"))
 
 

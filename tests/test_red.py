@@ -42,6 +42,7 @@ class RedTier(unittest.TestCase):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
         self.con.executescript(DDL)
+        self.con.executescript(db.SCHEMA)
 
         @contextlib.contextmanager
         def session():

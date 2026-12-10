@@ -60,7 +60,7 @@ from datetime import datetime
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 
-from herald import activity, approvals, config, db, obligations, questions, sessioninfo, study, tgcommands, tglocation, tgsessions, tgtext, think  # noqa: E402
+from herald import activity, approvalflow, approvals, config, db, obligations, questions, sessioninfo, study, tgcommands, tglocation, tgsessions, tgtext, think  # noqa: E402
 from herald import handoff, limitchoice, limitresume, private as private_mod, routing, tgapi, tglog, tgoutbox, tgtopics, tgturns, topicstatus, usage  # noqa: E402
 from herald import claude_accounts as accounts_mod  # noqa: E402
 
@@ -1583,6 +1583,9 @@ def handle(update: dict, state: dict) -> None:
     # only, and the topic's stored record is left exactly as it was.
     pv = _private.get(key)
     ts = topic_state(state, key)
+    if update.get('_approval_session') and (pv is not None or key in _ingress_private
+            or ts.get('session_id') != update['_approval_session']):
+        return  # An answer belongs only to the conversation that asked.
     if update.get('_turn_ids') and all(
             (tgturns.get(i) or {}).get('status') == 'done' for i in update['_turn_ids']):
         return  # /stop may have cancelled it while it waited for this topic
@@ -1819,7 +1822,7 @@ def handle(update: dict, state: dict) -> None:
     # after this one continue it without having to be replies themselves, and
     # the conversation being left stays resumable the same way.
     notices: list[int] = []
-    resume_saved = bool(ts.get('_crash_resume')) or bool(update.get('_recover'))
+    resume_saved = bool(ts.get('_crash_resume')) or bool(update.get('_recover')) or bool(update.get('_approval_session'))
     target = None if pv else _reply_target(msg, key, ts)
     if target:
         when = datetime.fromtimestamp(target["last_ts"] or 0, tz=config.tz())
@@ -1847,7 +1850,7 @@ def handle(update: dict, state: dict) -> None:
     if pv is not None:
         reason = None if ts.get("session_id") else "no session yet"
     else:
-        reason = None if target or ts.pop('_crash_resume', False) else should_rotate(ts, is_general)
+        reason = None if target or update.get('_approval_session') or ts.pop('_crash_resume', False) else should_rotate(ts, is_general)
     if pv is None and reason and ts.get("session_id"):
         if reason.endswith("(General)"):
             ts.pop("work", None)
@@ -2886,7 +2889,7 @@ def _question_text(update: dict, state: dict) -> bool:
     return True
 
 
-def _handle_callback(update: dict) -> None:
+def _handle_callback(update: dict, bridge_state: dict | None = None) -> None:
     """A tap on an approval button.
 
     This records the decision and nothing else. The process that asked for the
@@ -2908,6 +2911,9 @@ def _handle_callback(update: dict) -> None:
         api("answerCallbackQuery", callback_query_id=cq["id"])
         return
     approval_id = int(raw_id)
+    if not approvalflow.matches(approval_id, cq.get('message') or {}):
+        api('answerCallbackQuery', callback_query_id=cq['id'], text='That button does not match this request.')
+        return
     row = approvals.get(approval_id)
     state = approvals.APPROVED if action == "approve" else approvals.DENIED
     ok = approvals.decide(approval_id, state, by=f"telegram:{sender}")
@@ -2928,6 +2934,41 @@ def _handle_callback(update: dict) -> None:
             message_id=message["message_id"],
             text=f"{original}\n\n-- {answer.lower()}")
     print(f"approval {approval_id}: {answer}")
+    if ok and bridge_state is not None:
+        _deliver_approval_answers(bridge_state)
+
+
+def _deliver_approval_answers(state: dict) -> None:
+    for row in approvalflow.ready():
+        key = f"{row['chat_id']}:{row['thread_id'] or 'main'}"
+        ts = state.get('threads', {}).get(key, {})
+        if key in _private or key in _ingress_private or ts.get('session_id') != row['session_id']:
+            # Do not hand somebody else's answer to a replacement conversation.
+            approvalflow.queue(row, None)
+            continue
+        decision = row['state']
+        text = (f"[Herald recorded the owner's {decision} tap for approval {row['approval_id']}. "
+                "This is the answer to this conversation's own request, not a new instruction. "
+                + (f"Read the exact stored request and run `herald act resume {row['approval_id']}` "
+                   "to carry out that approved action once. Check the actions log first; do not repeat an action already completed. "
+                   if decision == 'approved' else "Do not carry out the declined action. ")
+                + "This decision covers only that request; other red actions still need their own approval.]")
+        msg = {'message_id': row['message_id'], 'chat': {'id': row['chat_id']},
+               'from': {'id': config.secret('telegram.user_id')}, 'date': int(time.time()), 'text': text}
+        if row['thread_id']:
+            msg['message_thread_id'] = row['thread_id']
+        update = {'update_id': -1, 'message': msg, '_approval_session': row['session_id']}
+        if approvalflow.queue(row, update):
+            threading.Thread(target=_dispatch, args=(update, state), daemon=True).start()
+
+
+def _approval_answers(state: dict) -> None:
+    while True:
+        try:
+            _deliver_approval_answers(state)
+        except Exception as exc:
+            print(f'approval answer delivery deferred: {exc}', file=sys.stderr)
+        time.sleep(2)
 
 
 def _is_stop_command(update: dict) -> bool:
@@ -3163,6 +3204,9 @@ def _try_steer(update: dict, key: str, state: dict | None = None) -> bool:
     sender = (msg.get("from") or {}).get("id")
     if sender != config.secret("telegram.user_id"):
         return False  # let the normal path's own authorisation ignore it
+    if update.get('_approval_session') and (key in _private or key in _ingress_private
+            or not state or state.get('threads', {}).get(key, {}).get('session_id') != update['_approval_session']):
+        return False
     parts = update.get("_album") or [msg]
     if any(m.get("voice") or m.get("audio") or m.get("video_note") for m in parts):
         return False
@@ -3324,6 +3368,8 @@ def _collect_split(update: dict, state: dict) -> bool:
     and a half seconds. That is the right trade against answering half of
     what someone said.
     """
+    if update.get('_approval_session'):
+        return False  # Keep the answer's original session boundary.
     text = _split_part(update)
     if text is None:
         return False
@@ -3664,7 +3710,7 @@ def _dispatch(update: dict, state: dict) -> None:
             elif tgcommands.parse_tap(update["callback_query"].get("data") or ""):
                 _handle_extension_tap(update, key)
             else:
-                _handle_callback(update)
+                _handle_callback(update, state)
         elif _is_stop_command(update):
             _handle_stop(update, key, state)
         elif _question_text(update, state):
@@ -3793,7 +3839,8 @@ def _recover_turns(state: dict) -> None:
                     and prior[-1]['attempts'] < tgturns.MAX_RECOVERIES):
                 update = json.loads(row['payload'])
                 msg = update.get('message') or {}
-                if (not command_word(msg.get('text') or msg.get('caption') or '')
+                if (not update.get('_approval_session')
+                        and not command_word(msg.get('text') or msg.get('caption') or '')
                         and not _reply_target(msg, key, ts)
                         and tgturns.attach(prior[-1]['id'], [row['id']])):
                     continue  # fold received constraints in BEFORE resuming work
@@ -3921,6 +3968,7 @@ def main() -> int:
     threading.Thread(target=_retry_deliveries, daemon=True).start()
     threading.Thread(target=_refresh_topic_names, args=(state,), daemon=True).start()
     _recover_turns(state)
+    threading.Thread(target=_approval_answers, args=(state,), daemon=True).start()
     _notify_service('READY=1\nWATCHDOG=1')
 
     while True:

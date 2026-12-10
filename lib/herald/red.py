@@ -419,9 +419,11 @@ def render(kind: str, payload: dict) -> str:
 
 
 def request(kind: str, payload: dict, *, actor: str,
-            thread_id: int | None = None) -> int:
+            thread_id: int | None = None, timeout: int = TAP_TIMEOUT, wait: bool = False) -> int:
     """File the approval and put it on the user's phone. Returns its id."""
     private.refuse("A red action")
+    if not 1 <= timeout <= 604800:
+        raise ValueError('approval lifetime must be between 1 second and 7 days')
     text = render(kind, payload)
     if kind == "github.issue":
         target = payload.get("repo")
@@ -433,9 +435,12 @@ def request(kind: str, payload: dict, *, actor: str,
         target = payload.get("target") if kind not in KINDS or kind == "github.pr" else None
     approval_id = approvals.request(actor=actor, kind=kind, target=target,
                                     summary=text.splitlines()[0], payload=payload)
+    from . import approvalflow
+    approvalflow.prepare(approval_id, timeout, wait=wait)
     display = {"plain": True} if kind in ("github.issue", "calendar.delete") else {}
     if not notify.ask(approval_id, text, yes="Yes, do it", no="No",
-                      thread_id=thread_id, **display):
+                      thread_id=thread_id, on_sent=lambda chat, thread, message:
+                      approvalflow.sent(approval_id, chat, thread, message), **display):
         # An approval nobody can see is an approval that will only ever expire.
         # Say so now rather than letting the caller wait out the timeout.
         with db.session() as con:
@@ -484,13 +489,17 @@ def execute(approval_id: int, *, actor: str = "red") -> dict:
 
 
 def run(kind: str, payload: dict, *, actor: str, timeout: int = TAP_TIMEOUT,
-        thread_id: int | None = None) -> dict:
+        thread_id: int | None = None, wait: bool = True) -> dict:
     """Request, wait for the tap, and act if approved."""
-    approval_id = request(kind, payload, actor=actor, thread_id=thread_id)
+    approval_id = request(kind, payload, actor=actor, thread_id=thread_id, timeout=timeout, wait=wait)
     # Said at once, because this process may not live to see the tap (a Telegram
     # turn stops what it started when it ends), and the id is what resumes it.
     print(f"approval {approval_id} requested; if this process ends before the tap, "
           f"`herald act resume {approval_id}` carries it out", file=sys.stderr, flush=True)
+    if not wait:
+        return {'approval_id': approval_id, 'kind': kind, 'state': 'pending',
+                'summary': 'Approval requested; no action performed',
+                'resume_command': f'herald act resume {approval_id}'}
     state = approvals.wait(approval_id, timeout=timeout)
     if state != approvals.APPROVED:
         return {"approval_id": approval_id, "kind": kind, "state": state,

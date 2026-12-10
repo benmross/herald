@@ -429,6 +429,17 @@ CREATE TABLE IF NOT EXISTS approvals (
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_pending ON approvals (state, ts);
 
+CREATE TABLE IF NOT EXISTS approval_waits (
+    approval_id INTEGER PRIMARY KEY,
+    expires_at REAL NOT NULL,
+    chat_id INTEGER,
+    thread_id INTEGER,
+    message_id INTEGER,
+    session_id TEXT,
+    waiter TEXT,
+    delivered INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS questions (
     id INTEGER PRIMARY KEY,
     ts TEXT NOT NULL,

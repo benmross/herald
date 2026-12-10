@@ -68,6 +68,12 @@ Native `--system-prompt` can replace Claude's default system prompt, but doing
 so also removes its default guidance. Prefer reducing Herald-owned duplication
 first. See [Claude CLI reference](https://code.claude.com/docs/en/cli-reference).
 
+Herald CLI commands are discovered through domain skills and the
+`herald-tools` skill, whose description is available before its body is loaded.
+The shared rules route unfamiliar command/flag semantics there. The skill asks
+for the complete operation-level help and only the relevant lifecycle runbook;
+it does not inject every command's documentation into each session.
+
 Claude auto-memory is a separate store. Before disabling it for Herald, preserve
 any unique facts and restrictions in the ledger. Use a per-project or
 per-invocation setting rather than disabling it for the user's unrelated work.

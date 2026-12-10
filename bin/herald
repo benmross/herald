@@ -1678,7 +1678,7 @@ def cmd_act(args) -> int:
             if getattr(args, key):
                 payload[key] = getattr(args, key)
         result = red.run("mail.send", payload, actor=args.actor,
-                         timeout=args.timeout, thread_id=args.telegram_thread)
+                         timeout=args.timeout, thread_id=args.telegram_thread, wait=args.wait)
     elif args.kind == "issue-open":
         try:
             body = pathlib.Path(args.body_file).expanduser().read_text()
@@ -1691,7 +1691,7 @@ def cmd_act(args) -> int:
             print(rendered)
             return 0
         result = red.run("github.issue", payload, actor=args.actor,
-                         timeout=args.timeout, thread_id=args.telegram_thread)
+                         timeout=args.timeout, thread_id=args.telegram_thread, wait=args.wait)
     elif args.kind == "calendar-delete":
         ids = list(args.event or [])
         if args.events_file:
@@ -1706,7 +1706,7 @@ def cmd_act(args) -> int:
             print(rendered)
             return 0
         result = red.run("calendar.delete", payload, actor=args.actor,
-                         timeout=args.timeout, thread_id=args.telegram_thread)
+                         timeout=args.timeout, thread_id=args.telegram_thread, wait=args.wait)
     elif args.kind == "pr-open":
         # The payload is read from the checkout itself, so the tap shows the
         # branch as it is, with its commit hash, and the performer refuses to
@@ -1725,10 +1725,10 @@ def cmd_act(args) -> int:
             print(red.render("github.pr", payload))
             return 0
         result = red.run("github.pr", payload, actor=args.actor,
-                         timeout=args.timeout, thread_id=args.telegram_thread)
+                         timeout=args.timeout, thread_id=args.telegram_thread, wait=args.wait)
     elif args.kind == "drill":
         result = red.run("drill", {}, actor=args.actor, timeout=args.timeout,
-                         thread_id=args.telegram_thread)
+                         thread_id=args.telegram_thread, wait=args.wait)
     elif args.kind == "resume":
         # The process that asked can die before the tap: a Telegram turn stops
         # everything it started when it ends. The approval is still on record,
@@ -1740,6 +1740,10 @@ def cmd_act(args) -> int:
             print(f"approval {args.approval_id} does not exist", file=sys.stderr)
             return 1
         if row["state"] == approvals.PENDING:
+            if not args.wait:
+                print(json.dumps({'approval_id': args.approval_id, 'kind': row['kind'],
+                                  'state': 'pending', 'summary': 'Still waiting for the approval tap'}))
+                return 0
             state = approvals.wait(args.approval_id, timeout=args.timeout)
             if state != approvals.APPROVED:
                 print(json.dumps({"approval_id": args.approval_id, "kind": row["kind"],
@@ -1768,12 +1772,12 @@ def cmd_act(args) -> int:
             print(red.render(args.red_kind, payload))
             return 0
         result = red.run(args.red_kind, payload, actor=args.actor,
-                         timeout=args.timeout, thread_id=args.telegram_thread)
+                         timeout=args.timeout, thread_id=args.telegram_thread, wait=args.wait)
     else:
         print(f"unknown kind {args.kind}", file=sys.stderr)
         return 1
     print(json.dumps(result))
-    return 0 if result.get("state") == "done" else 3
+    return 0 if result.get("state") in ("done", "pending") else 3
 
 
 def cmd_telegram(args) -> int:
@@ -3032,8 +3036,12 @@ def main() -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--actor", default="session",
                         help="who is acting, for the audit row (default session)")
-    common.add_argument("--timeout", type=int, default=600,
-                        help="seconds to wait for a tap (red kinds)")
+    common.add_argument("--timeout", "--expires-in", type=int, default=600,
+                        help="approval lifetime in seconds (default 600); expires the request, not just the command wait. Use --no-wait to return immediately")
+    action_wait = common.add_mutually_exclusive_group()
+    action_wait.add_argument("--wait", dest="wait", action="store_true", help="wait for the decision and execute if approved (default)")
+    action_wait.add_argument("--no-wait", dest="wait", action="store_false", help="return a pending approval immediately; its answer resumes the asking Telegram conversation")
+    common.set_defaults(wait=True)
     common.add_argument("--telegram-thread", type=int, default=None,
                         help="forum topic to ask in (default: the topic of the Telegram turn asking, else Updates)")
     up = act_sub.add_parser("drive-upload", parents=[common],

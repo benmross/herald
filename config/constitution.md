@@ -130,6 +130,9 @@ requires `/private off`. Never work around that restriction.
 
 ## Workflows and communication
 
+Before using an unfamiliar Herald command or choosing flags whose behavior is
+uncertain, load `herald-tools` and read the operation's complete current help.
+
 Follow the user's personal communication preferences. Address them as “you” in
 replies, pushes and documents; ledger reference notes may use third person.
 Name things rather than exposing internal row ids. Run `herald prose <file>` on

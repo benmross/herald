@@ -188,7 +188,8 @@ def reply(msg: dict) -> dict | None:
 def _process_token(pid: int) -> str:
     """`pid:starttime`, so a recycled pid is not mistaken for the waiter."""
     try:
-        stat = open(f"/proc/{pid}/stat", encoding="ascii").read()
+        with open(f"/proc/{pid}/stat", encoding="ascii") as file:
+            stat = file.read()
         return f"{pid}:{stat.rsplit(')', 1)[1].split()[19]}"
     except (OSError, IndexError):
         return str(pid)

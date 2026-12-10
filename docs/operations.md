@@ -254,6 +254,27 @@ their sign-in commands: `claude auth login` or `codex login`. It asks the CLIs
 for authentication status and never reads their credential files. A failure
 affects that provider; it never switches to the other one.
 
+## Red-action approval lifetimes
+
+Use `herald act <kind> ... --no-wait` in Telegram to request approval and
+return immediately. The result includes an approval id and
+`herald act resume <id>`, which performs that exact approved action once.
+The default blocking mode, `--wait`, waits for a tap and performs the action
+in the waiting command.
+
+`--timeout` (also `--expires-in`) sets when the approval buttons expire,
+600 seconds by default. Do not background a blocking approval command
+inside a Telegram turn; it ends when the turn ends.
+
+An approval answer returns to the conversation that requested it if that
+conversation is still selected, even if the waiting command has ended or
+Herald has restarted. That conversation must carry out the approved action.
+Terminal, scheduled, cross-topic and private-session requests never wake
+another conversation.
+
+Read the action result or audit log before reporting success. If the
+destination, content or commit changes, request a new approval.
+
 ## Google Tasks changes
 
 Interactive sessions can use `gwrite.task_complete` and `task_reopen` with
