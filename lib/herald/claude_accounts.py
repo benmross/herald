@@ -284,7 +284,54 @@ def commit_switch(session, plan, token, *, hard=False):
                     (token,session,json.dumps(target),plan['required_percent'],now+900))
 
 
-def select(resume: str | None, model: str | None) -> dict:
+def identity(account: dict) -> dict:
+    return {k: account[k] for k in ("email", "organizationUuid")}
+
+
+def manual_target(rows: list[dict], wanted: str, model: str | None) -> dict:
+    """Resolve an explicit choice without applying automatic move heuristics."""
+    matches = [row for row in rows if wanted.casefold() in
+               (str(row['number']), row['email'].casefold(), str(row.get('alias') or '').casefold())]
+    if len(matches) != 1:
+        raise AccountError('That account is missing or ambiguous. Use /account to see the account numbers.')
+    target = matches[0]
+    if sum(row['email'] == target['email'] for row in rows) != 1:
+        raise AccountError('That account email is ambiguous in cswap; use distinct subscription logins.')
+    pct = pressure(target, model)
+    if pct is None:
+        raise AccountError('That account has no fresh, valid subscription usage reading. Try /usage claude first.')
+    if pct + reserved(target) >= 100:
+        raise AccountError('That account has no verified capacity available. Choose another account or wait for its reset.')
+    return target
+
+
+def manual_switch(session: str, previous: dict, target: dict, model: str | None) -> bool:
+    """An owner's explicit command overrides automatic cache/cooldown policy.
+
+    Does not launch work, change the default login, or enable automatic moves.
+    """
+    rows = accounts()
+    checked = manual_target(rows, target['email'], model)
+    if identity(checked) != identity(target):
+        raise AccountError('That account changed while checking the switch. Use /account again.')
+    with _store() as con:
+        con.execute('BEGIN IMMEDIATE')
+        row = con.execute('SELECT identity FROM bindings WHERE session=?', (session,)).fetchone()
+        if not row or json.loads(row[0]) != previous:
+            raise AccountError('The conversation account changed while checking the switch. Use /account again.')
+        if previous == identity(target):
+            return False
+        if pressure(checked, model) + reserved(target, session=session, con=con) >= 100:
+            raise AccountError('Another conversation reserved the available account capacity.')
+        con.execute('UPDATE bindings SET identity=? WHERE session=?', (json.dumps(identity(target)), session))
+        con.execute('DELETE FROM reservations WHERE session=?', (session,))
+        con.execute('INSERT INTO moves(session,at,previous,target,source_pressure,target_pressure) VALUES(?,?,?,?,?,?)',
+                    (session, time.time(), json.dumps(previous), json.dumps(identity(target)),
+                     None, pressure(checked, model)))
+    return True
+
+
+def select(resume: str | None, model: str | None, *, preferred: dict | None = None) -> dict:
     rows = accounts()
 
     def target(row):
@@ -308,6 +355,11 @@ def select(resume: str | None, model: str | None) -> dict:
         owner = target(active)
     if owner is not None:
         return owner
+    if preferred is not None:
+        chosen = manual_target(rows, preferred.get('email', ''), model)
+        if identity(chosen) != preferred:
+            raise AccountError('The selected Claude account changed; use /account again.')
+        return chosen
     candidates = [(pressure(row, model), row) for row in rows]
     candidates = [(pct + reserved(row, session=resume) if pct is not None else None, row) for pct,row in candidates]
     candidates = [(pct, row) for pct, row in candidates if pct is not None and pct < 100]

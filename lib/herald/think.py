@@ -1033,6 +1033,7 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
                 submitted: list[str] | None = None,
                 timing: dict | None = None, lean: bool = False,
                 claude_account: str | None = None,
+                claude_account_preference: dict | None = None,
                 profile_args: list[str] | None = None,
                ) -> tuple[int, dict | None, int | None, str, str, bool]:
     staged, tmp = _stage_prompt(prompt, cwd)
@@ -1112,8 +1113,10 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
         # other terminals' login intact and shares native transcript history.
         # Private sandboxes and untargeted lean probes keep their existing login.
         from . import claude_accounts
-        if claude_account is not None or (claude_accounts.enabled() and _private_scratch() is None and not lean):
+        if claude_account is not None or claude_account_preference is not None or (claude_accounts.enabled() and _private_scratch() is None and not lean):
             try:
+                if claude_account_preference is not None and not claude_accounts.enabled():
+                    raise claude_accounts.AccountError('Claude account routing was disabled; enable it before using the selected account')
                 if cmd[0] not in ("claude", shutil.which("claude")):
                     raise claude_accounts.AccountError("Claude account routing requires the standard claude command on PATH")
                 # Existing conversations move only through the surface's
@@ -1132,7 +1135,8 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
                                    if key != "fiveHour")):
                         raise claude_accounts.AccountError("The Claude anchor account is no longer idle or has reached its weekly guard")
                 else:
-                    account = claude_accounts.select(resume, model)
+                    account = (claude_accounts.select(resume, model, preferred=claude_account_preference)
+                               if claude_account_preference is not None else claude_accounts.select(resume, model))
                 # Email is stable across cswap slot renumbering. Refuse
                 # ambiguous identities rather than accidentally charge another.
                 email = account["email"]
@@ -2640,7 +2644,8 @@ def think(prompt: str, *, label: str,
           engine: str | None = None, effort: str | None = None,
           codex_transport: str = "exec",
           private: Path | str | None = None, lean: bool = False,
-          claude_account: str | None = None) -> Result:
+          claude_account: str | None = None,
+          claude_account_preference: dict | None = None) -> Result:
     """Run one metered agent invocation.
 
     `label` is what shows up in the runs table — use `cycle:dawn`,
@@ -2674,6 +2679,8 @@ def think(prompt: str, *, label: str,
     Pass an empty `cwd` with it. `claude_account` targets an exact cswap email
     for a fresh, non-private Claude lean probe only; it never changes the
     default login or a conversation's account.
+    `claude_account_preference` selects an exact subscription identity for a
+    fresh conversation. Existing session ownership always wins.
 
     `cancel_key`, if given, registers the underlying subprocess with
     `cancel()` under that key for exactly as long as this call is running --
@@ -2686,6 +2693,11 @@ def think(prompt: str, *, label: str,
     over on top of half-finished files -- on the same engine, since a
     session id means nothing to the other one.
     """
+    if claude_account_preference is not None and (
+            resolve_engine(engine) != "claude" or lean or private is not None
+            or _private_scratch() is not None):
+        return Result(ok=False, engine=resolve_engine(engine), model=model,
+                      error="A Claude account preference requires a non-private Claude conversation")
     if claude_account is not None and (
             resolve_engine(engine) != "claude" or not lean or resume
             or private is not None or _private_scratch() is not None):
@@ -2790,6 +2802,7 @@ def think(prompt: str, *, label: str,
             resume=resume_id, permission_mode=permission_mode, add_dirs=add_dirs,
             on_progress=on_progress, cancel_key=cancel_key, timing=timing, lean=lean,
             profile_args=profile_args,
+            **({"claude_account_preference": claude_account_preference} if claude_account_preference is not None else {}),
             **({"claude_account": claude_account} if claude_account is not None else {}))
 
     def _launch(text: str, resume_id: str | None, timing: dict):

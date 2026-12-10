@@ -437,6 +437,21 @@ considering a move. A missing bound account pauses the conversation.
 
 `/usage` and `herald usage claude` show each account. `--cached` makes no cswap
 call. Quota choices use the owning account, not the unrelated default login.
+
+In a Claude Telegram topic, `/account` (also `/accounts`) lists saved accounts
+with their cswap numbers, aliases, current usage and conversation ownership.
+Use `/account 2`, `/account alias` or `/account email` to choose explicitly.
+The switch applies from the next turn. It keeps the saved
+conversation, model and thinking level; the next turn can incur a cold cache.
+In a new topic it selects the account for the first conversation. Missing or ambiguous identities,
+invalid or stale subscription readings and accounts without capacity are refused.
+Private sessions require `/private off` first.
+
+An explicit command works even with `switching_enabled` false. It bypasses the
+automatic quota threshold and cooldown. It does not estimate the quota needed to replay
+the conversation on the chosen account. It cancels a
+pending quota continuation, but does not start work; send the next message to
+continue. The machine's default login and other conversations stay as they are.
 Provider switches remain explicit choices and start a new native session from
 the saved work. A provider-default model option can also queue a fresh session
 after reset. Account switches preserve the current model and native session.

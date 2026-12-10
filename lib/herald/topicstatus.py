@@ -234,6 +234,9 @@ def guide() -> str:
         "conversation is.",
         "/models  Choose a model and thinking level. On the same provider the "
         "conversation continues.",
+        "/account  List Claude accounts. /account 2 (or an email or alias) "
+        "switches this conversation's account, keeping its model and thinking "
+        "level. The next turn may rebuild the conversation cache.",
     ]
     if len(engines) > 1:
         shown = ", ".join(f"/{e}" for e in engines)

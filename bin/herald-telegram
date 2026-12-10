@@ -169,6 +169,8 @@ FULL_MENU = (*MENU,
              ("update", "Update Herald to the latest release"),
              ("obligations", "What you owe and this week's deadlines"),
              ("usage", "Subscription usage and reset times"),
+             ("account", "Show or switch this conversation's Claude account"),
+             ("accounts", "Same as /account"),
              ("models", "Choose model and thinking level"),
              ("effort", "Thinking level"),
              ("low", "Thinking: low"), ("medium", "Thinking: medium"), ("high", "Thinking: high"),
@@ -228,7 +230,7 @@ and tell the user whether the deferred restart is still pending.
 }
 COMMANDS = (*SESSION_COMMANDS, *MODEL_COMMANDS, *ENGINE_COMMANDS,
             *EFFORT_COMMANDS, *DEBUG_COMMANDS, *OBLIGATION_COMMANDS, *HELP_COMMANDS,
-            *PROMPT_COMMANDS, "/models", "/usage")
+            *PROMPT_COMMANDS, "/models", "/usage", "/account", "/accounts")
 
 
 def command_menu(setting: str, extension_commands) -> list[dict]:
@@ -1731,6 +1733,9 @@ def handle(update: dict, state: dict) -> None:
         send(chat_id, "Updating changes files. Use /private off before /update.", thread_id)
         return
     arg = text.strip().split(None, 1)[1].strip() if len(text.strip().split(None, 1)) > 1 else ""
+    if cmd in ("/account", "/accounts"):
+        _handle_account(state, key, ts, chat_id, thread_id, arg, private=pv is not None)
+        return
     if cmd in MODEL_COMMANDS or cmd in ENGINE_COMMANDS:
         if cmd in MODEL_COMMANDS:
             engine, model = "claude", MODEL_COMMANDS[cmd]
@@ -1756,6 +1761,8 @@ def handle(update: dict, state: dict) -> None:
             ts["effort"] = "auto"
         ts["engine"] = engine
         ts["model"] = model
+        if switched:
+            ts.pop("claude_account_preference", None)
         ts["pinned"] = True
         if switched:
             # The other engine cannot read this one's transcript, so the
@@ -1937,6 +1944,7 @@ def handle(update: dict, state: dict) -> None:
     def save_progress(event, working):
         if getattr(event, 'kind', None) == 'session':
             ts['session_id'] = event.text
+            ts.pop('claude_account_preference', None)
             if journal_root:
                 tgturns.session(journal_root, event.text, dict(ts, engine=engine, model=model,
                     effort=effort if effort is not None else config.get(f'engines.{engine}.effort')), chat_id,
@@ -1987,7 +1995,9 @@ def handle(update: dict, state: dict) -> None:
                     permission_mode=None, allowed_tools=interactive_tools(engine),
                     append_system_prompt=system_card,
                     on_progress=lambda event: save_progress(event, working), cancel_key=key,
-                    private=pv["scratch"] if pv else None)
+                    private=pv["scratch"] if pv else None,
+                    **({'claude_account_preference': ts['claude_account_preference']}
+                       if engine == 'claude' and pv is None and ts.get('claude_account_preference') else {}))
             finally:
                 if lease:
                     from herald import claude_accounts
@@ -2044,6 +2054,8 @@ def handle(update: dict, state: dict) -> None:
                 with db.session() as con:
                     tgturns.finish_in(con, journal_root)
             ts["session_id"] = result.session_id or ts.get("session_id")
+            if ts.get('session_id'):
+                ts.pop('claude_account_preference', None)
             ts["turns"] = 1 if reason else ts.get("turns", 0) + 1
             ts.pop(limitresume.ATTEMPTS, None)
         elif result.cancelled:
@@ -2107,6 +2119,58 @@ _topic_locks: dict[str, threading.Lock] = {}
 # make the saved offset skip past it on restart, silently, forever.
 _inflight_lock = threading.Lock()
 _inflight: set[int] = set()
+
+
+def _handle_account(state, key, ts, chat_id, thread_id, wanted, *, private=False):
+    """Called under the topic lock, between model turns; never starts a model."""
+    if private:
+        send(chat_id, 'Use /private off before choosing a Claude account.', thread_id)
+        return
+    if topicstatus.resolved(ts)[0] != 'claude':
+        send(chat_id, 'This topic uses another provider. Use /claude first, then /account.', thread_id)
+        return
+    if not accounts_mod.enabled():
+        send(chat_id, 'Claude account routing is not enabled. Enable engines.claude.accounts.enabled after setting up cswap.', thread_id)
+        return
+    model = topicstatus.resolved(ts)[1]
+    try:
+        rows = accounts_mod.accounts()
+        session = ts.get('session_id')
+        owner = accounts_mod.binding(session) if session else ts.get('claude_account_preference')
+        if not wanted:
+            lines = ['Claude accounts for this conversation:']
+            for row in rows:
+                current = owner == accounts_mod.identity(row)
+                pct = accounts_mod.pressure(row, model)
+                quota = f'{pct:g}% used in its fullest applicable window' if pct is not None else 'usage unavailable'
+                lines.append(f"{row['number']}. {row.get('alias') or row['email']}"
+                             f"{' (current)' if current else ''}: {quota}")
+            if not rows:
+                lines.append('No saved accounts. Add subscription accounts in cswap first.')
+            elif not owner:
+                lines.append('No account selected yet.' if not session else 'This conversation uses the default login; ownership will be recorded on its next turn.')
+            lines.append('Use /account 2 (or an email or alias) to choose. The conversation, model and thinking level stay; the next turn may rebuild the conversation cache.')
+            send(chat_id, '\n'.join(lines), thread_id, markup=False)
+            return
+        target = accounts_mod.manual_target(rows, wanted, model)
+        if session:
+            # Record legacy ownership before moving; select never balances a resume.
+            if owner is None:
+                owner = accounts_mod.identity(accounts_mod.select(session, model))
+            changed = accounts_mod.manual_switch(session, owner, target, model)
+        else:
+            changed = owner != accounts_mod.identity(target)
+            ts['claude_account_preference'] = accounts_mod.identity(target)
+        limitresume.cancel(ts)
+        ts['last_ts'] = time.time()
+        _checkpoint(state)
+        label = target.get('alias') or target['email']
+        lead = f'Switched to Claude account {label}.' if changed else f'Already using Claude account {label}.'
+        note = (' Same conversation, model and thinking level. The next turn may rebuild the conversation cache.'
+                if session else ' Your next message starts the conversation on this account.')
+        send(chat_id, lead + note, thread_id, markup=False)
+    except (accounts_mod.AccountError, OSError, ValueError) as exc:
+        send(chat_id, 'Could not choose a Claude account: ' + str(exc), thread_id, markup=False)
 
 
 def _lock_for(key: str) -> threading.Lock:
