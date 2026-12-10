@@ -94,6 +94,15 @@ QUIET_NOTE_SECONDS = 60
 THINKING_NOTE_SECONDS = 20
 THINKING_STALE_SECONDS = 15
 TOOL_BULLET = "\u2023"      # a single right-pointing bracket
+# A step's state, once its result is back. Before 10 Dec 2026 every step
+# looked the same whether it had returned in a second or had been running for
+# twenty minutes, so a long command, a hung one and a thinking model were
+# indistinguishable from a phone. A running step now says how long it has run,
+# a finished one how long it took, and the header names what the turn is
+# waiting on.
+TOOL_DONE = "\u2713"
+TOOL_FAILED = "\u2717"
+STEP_TIME_SECONDS = 2        # finished steps quicker than this show no time
 # A topic IS the conversation, for as long as the user wants it to be.
 #
 # This started at five hours of silence, which was the right policy when
@@ -596,6 +605,8 @@ class Working:
         self.message_ids: list[int] = []     # everything this turn has posted
         self.journal_root: str | None = None
         self._agents: dict[str, AgentCard] = {}  # subagents, by their Agent call
+        # Steps whose call id is known: id -> [line index, started, ended, ok]
+        self._tools: dict[str, list] = {}
 
     def _save_messages(self):
         if self.journal_root:
@@ -636,6 +647,13 @@ class Working:
             return self._note_thinking(text)
         if kind.startswith("agent_"):
             return self._agent_event(kind, getattr(event, "agent", None) or "", text)
+        if kind == "tool_done":
+            self._last_event = time.monotonic()
+            with self._lock:
+                entry = self._tools.get(getattr(event, "tool", None) or "")
+                if entry is not None and entry[2] is None:
+                    entry[2], entry[3], self._dirty = time.monotonic(), text != "error", True
+            return
         self._last_event = time.monotonic()
         with self._lock:
             # Anything it says or runs ends the stretch of silent thinking.
@@ -676,6 +694,9 @@ class Working:
             else:
                 self._steps += 1
                 self._latest = text
+                tool_id = getattr(event, "tool", None)
+                if tool_id:
+                    self._tools[tool_id] = [len(self._lines), time.monotonic(), None, True]
                 self._lines.append(f"{TOOL_BULLET} {text}")
             self._dirty = True
 
@@ -813,6 +834,7 @@ class Working:
             with self._lock:
                 self.message_ids += sent
                 self._lines, self._steps, self._latest = [], 0, ""
+                self._tools = {}
                 self._msg_id = sent[-1] if sent else None
                 self._anchor = tgtext.to_html(anchor)
                 self._anchor_units = self._display_units(self._anchor)
@@ -872,9 +894,29 @@ class Working:
                 continue
             break
 
+    def _step_lines(self, now: float, done: bool) -> tuple[list[str], float | None]:
+        """The transcript with each known step marked running, done or failed,
+        and when the longest-running step still open began. Caller holds the lock."""
+        lines, running = list(self._lines), None
+        for start_i, started, ended, ok in self._tools.values():
+            if start_i >= len(lines) or not lines[start_i].startswith(TOOL_BULLET):
+                continue
+            body = lines[start_i][len(TOOL_BULLET):]
+            if ended is not None:
+                took = ended - started
+                mark = TOOL_DONE if ok else TOOL_FAILED
+                note = f" \u00b7 {_clock(int(took))}" if took >= STEP_TIME_SECONDS else ""
+                lines[start_i] = f"{mark}{body}{note}"
+            elif not done:
+                lines[start_i] = f"{TOOL_BULLET}{body} \u00b7 running {_clock(int(now - started))}"
+                running = started if running is None else min(running, started)
+        return lines, running
+
     def _render(self, *, done: bool = False, failed: bool = False) -> str:
+        now = time.monotonic()
         with self._lock:
-            lines, steps = list(self._lines), self._steps
+            lines, running = self._step_lines(now, done)
+            steps = self._steps
             anchor, anchor_units = self._anchor, self._anchor_units
         clock = _clock(int(self.elapsed))
         step_note = f" · {steps} step{'' if steps == 1 else 's'}" if steps else ""
@@ -885,10 +927,14 @@ class Working:
             now = time.monotonic()
             quiet = int(now - self._last_event)
             thinking = self._thinking_note(now)
-            if thinking:
+            if running is not None and now - running >= QUIET_NOTE_SECONDS:
+                head += f" · a step has run for {_clock(int(now - running))}"
+            elif thinking:
                 head += thinking
             elif quiet >= QUIET_NOTE_SECONDS:
-                head += f" · nothing new for {_clock(quiet)}"
+                # No step open and no thinking tokens: the model request
+                # itself is what is slow (or being retried).
+                head += f" · waiting on the model for {_clock(quiet)}"
         prefix = anchor + "\n\n" if anchor else ""
         if done and not lines:
             return prefix + f"<i>{tgtext.escape(head)}</i>"

@@ -166,6 +166,27 @@ class TheTranscript(_Bridge):
         self.w.settle("done")
         self.assertIn("done", self.w._sent_text)
 
+    def test_steps_show_running_done_and_failed(self):
+        with mock.patch.object(self.mod.time, "monotonic", return_value=1000.0):
+            self.w.on_progress(think.Progress("tool", "Bash: Fetch the repo", tool="a"))
+            self.w.on_progress(think.Progress("tool", "Bash: Run the tests", tool="b"))
+            self.w.on_progress(think.Progress("tool", "Bash: Wait on the build", tool="c"))
+        with mock.patch.object(self.mod.time, "monotonic", return_value=1001.0):
+            self.w.on_progress(think.Progress("tool_done", "ok", tool="a"))
+        with mock.patch.object(self.mod.time, "monotonic", return_value=1005.0):
+            self.w.on_progress(think.Progress("tool_done", "error", tool="b"))
+        with mock.patch.object(self.mod.time, "monotonic", return_value=1161.0):
+            body = self.w._render()
+        self.assertIn("\u2713 Bash: Fetch the repo\n", body)
+        self.assertIn("\u2717 Bash: Run the tests \u00b7 5s", body)
+        self.assertIn("Bash: Wait on the build \u00b7 running 2m 41s", body)
+        self.assertIn("a step has run for 2m 41s", body)
+
+    def test_a_settled_turn_does_not_call_an_open_step_running(self):
+        self.w.on_progress(think.Progress("tool", "Bash: Wait on the build", tool="c"))
+        self.w.settle("done")
+        self.assertNotIn("running", self.w._sent_text)
+
     def test_a_turn_with_no_events_sends_nothing(self):
         """A two-second answer should not get a progress message at all."""
         self.w._finish()
@@ -523,7 +544,7 @@ class SilentThinkingIsShownAsThinking(_Bridge):
             self._think(t0 + s, 100 * s)
         head = self._head(t0 + 120)
         self.assertNotIn("thinking for", head)
-        self.assertIn("nothing new for 2m 0s", head)
+        self.assertIn("waiting on the model for 2m 0s", head)
 
     def test_saying_something_ends_the_stretch(self):
         t0 = self._pin()
@@ -575,8 +596,8 @@ class Subagents(unittest.TestCase):
              "status": "completed", "summary": "It printed hi."},
         )
         self.assertEqual([(e.kind, e.agent) for e in seen], [
-            ("tool", None), ("agent_start", "toolu_A"), ("agent_text", "toolu_A"),
-            ("agent_tool", "toolu_A"), ("agent_done", "toolu_A")])
+            ("tool", None), ("agent_start", "toolu_A"), ("tool_done", None),
+            ("agent_text", "toolu_A"), ("agent_tool", "toolu_A"), ("agent_done", "toolu_A")])
         self.assertEqual(seen[0].text, "Agent: probe echo")
         self.assertEqual(seen[-1].text, "It printed hi.")
         self.assertIsNone(state.get("last_assistant_usage"))
@@ -585,8 +606,8 @@ class Subagents(unittest.TestCase):
     def test_a_foreground_agent_finishes_with_its_tool_result(self):
         seen, _ = self.feed(self.LAUNCH, {"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": "toolu_A", "content": "Report."}]}})
-        self.assertEqual([e.kind for e in seen], ["tool", "agent_start", "agent_done"])
-        self.assertEqual(seen[-1].text, "Report.")
+        self.assertEqual([e.kind for e in seen], ["tool", "agent_start", "agent_done", "tool_done"])
+        self.assertEqual(seen[-2].text, "Report.")
 
     def test_a_monitor_notification_is_not_an_agent(self):
         seen, _ = self.feed({"type": "system", "subtype": "task_notification",

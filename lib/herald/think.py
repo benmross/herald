@@ -682,6 +682,10 @@ class Progress:
     # tool_use id of the call that started the subagent. None for the main
     # session. See `_handle_subagent_line`.
     agent: str | None = None
+    # The tool_use id, for "tool" and "tool_done": it pairs a call with its
+    # result, so a surface can show which steps are still running. A
+    # "tool_done" event's text is "ok" or "error".
+    tool: str | None = None
 
 
 def _text_summary(block: dict) -> str:
@@ -705,6 +709,13 @@ def _tool_summary(block: dict) -> str:
     tool_input = block.get("input") or {}
     if name in _AGENT_TOOLS and tool_input.get("description"):
         return f"{name}: {tool_input['description']}"
+    if name == "Bash" and tool_input.get("description"):
+        # Claude Code asks the model for a plain-English description of every
+        # shell command. A truncated command ("cd ~/x && git fetch -q origin
+        # && g...") told someone on a phone nothing about what was running
+        # (10 Dec 2026); the description is what the Claude app shows too.
+        tail = " (background)" if tool_input.get("run_in_background") else ""
+        return f"{name}: {str(tool_input['description']).strip()}{tail}"
     for key in ("command", "file_path", "path", "url", "query", "pattern", "prompt"):
         val = tool_input.get(key)
         if val:
@@ -906,6 +917,10 @@ def _handle_stream_line(line: str, state: dict, on_progress,
                     state.setdefault("monitor_tasks", set()).add(m.group(1))
             if pend:
                 _mark(state, "tool", pend[0], pend[1], pend[2])
+                if on_progress:
+                    on_progress(Progress("tool_done",
+                                         "error" if block.get("is_error") else "ok",
+                                         tool=block.get("tool_use_id")))
         return
 
     if kind_top == "result":
@@ -960,7 +975,8 @@ def _handle_stream_line(line: str, state: dict, on_progress,
                 continue
             if on_progress:
                 on_progress(Progress({"tool_use": "tool", "thinking": "thinking"}.get(kind, "text"),
-                                     summary))
+                                     summary,
+                                     tool=block.get("id") if kind == "tool_use" else None))
             if kind == "tool_use" and block.get("name") in _AGENT_TOOLS:
                 _agent_started(state, on_progress, block.get("id") or "",
                                (block.get("input") or {}).get("description") or "")
