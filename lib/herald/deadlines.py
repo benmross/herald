@@ -191,6 +191,13 @@ def _body(row: dict) -> dict:
         elif not end:
             mins = int(cfg.get("test_minutes", 120) if row["kind"] in ("quiz", "test") else 60)
             end = (start_t + dt.timedelta(minutes=mins)).isoformat()
+        else:
+            # A stored end may lack seconds or an offset ("2026-12-16T20:30");
+            # Google rejects anything short of full RFC 3339 and fails the pass.
+            end_t = dt.datetime.fromisoformat(end)
+            if end_t.tzinfo is None:
+                end_t = end_t.replace(tzinfo=config.tz())
+            end = end_t.isoformat()
         due = start_t.isoformat()
     desc = "\n".join(x for x in (row["notes"] or "",
                                  f"Tracked by Herald (deadline #{row['id']}, from {row['source']}).")
