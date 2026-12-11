@@ -69,14 +69,33 @@ class CodexStreamTests(unittest.TestCase):
                                  "text": "{\"answer\":\"probe-ok\",\"n\":7}"}},
                        {"type": "turn.completed", "usage": USAGE}], seen)
         kinds = [p.kind for p in seen]
-        self.assertEqual(kinds, ["session", "text", "tool", "text"])
+        self.assertEqual(kinds, ["session", "text", "tool", "tool_done", "text"])
         self.assertEqual(seen[0].text, THREAD['thread_id'])
-        self.assertEqual(seen[2].text, "Bash: echo probe-ok && pwd")
+        self.assertEqual(seen[2].text, "Print text")
+        self.assertEqual(seen[2].tool, "item_1")
+        self.assertEqual((seen[3].tool, seen[3].text), ("item_1", "ok"))
         tools = [p for p in state["phases"] if p["kind"] == "tool"]
         self.assertEqual([t["name"] for t in tools], ["Bash"])
         self.assertEqual(state["pending_tools"], {})
         # The final message is the answer, not the narration before the tool.
         self.assertEqual(json.loads(state["payload"]["result"])["n"], 7)
+
+    def test_command_labels_and_failed_steps(self):
+        for command, label in [
+            ('/bin/bash -lc "herald db select"', 'Query the ledger'),
+            ("cd repo && git status -sb", "Check repository status"),
+            ("PYTHONPATH=lib venv/bin/python -m unittest tests", "Run tests"),
+            ("cat docs/architecture.md", "Read architecture.md"),
+            ("python3 - <<'PY'\nprint(42)\nPY", "Run a Python script"),
+        ]:
+            self.assertEqual(think._command_description(command), label)
+        for failure in ({"exitCode": 1}, {"exit_code": 2}, {"status": "failed"}):
+            seen = []
+            item = {"id": "test", "type": "command_execution", "command": "git status"}
+            _feed([THREAD, {"type": "item.started", "item": item},
+                   {"type": "item.completed", "item": dict(item, **failure)}], seen)
+            self.assertEqual((seen[-1].kind, seen[-1].tool, seen[-1].text),
+                             ("tool_done", "test", "error"))
 
     def test_cli_notices_are_kept_but_not_counted(self):
         """codex-cli emits its own warnings as `error` items before the turn
@@ -151,6 +170,16 @@ class EffortTests(unittest.TestCase):
         capture = mock.patch("herald.debugtrace.Trace")
         capture.start()
         self.addCleanup(capture.stop)
+
+    def test_cycle_default_preserves_explicit_engine(self):
+        settings = {"engines.cycle_engine": "claude", "engines.default_engine": "codex"}
+        result = (0, {"result":"ok", "usage":{}}, None, "", "", False)
+        with mock.patch.object(think.config, "get", side_effect=lambda k,d=None:settings.get(k,d)), \
+             mock.patch.object(think, "_record"), mock.patch.object(think, "_run_claude", return_value=result), \
+             mock.patch.object(think, "_run_codex", return_value=result):
+            for engine, wanted in ((None,"claude"), ("codex","codex")):
+                r = think.think("probe", label="cycle:test", engine=engine, permission_mode="auto")
+                self.assertEqual(r.engine, wanted)
 
     def test_retired_escalation_settings_cannot_change_a_run(self):
         settings = {"engines.codex.model": "chosen-model",

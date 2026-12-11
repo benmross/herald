@@ -230,6 +230,18 @@ class AReplyHeldForBackgroundWork(unittest.TestCase):
 
 
 class TheBridgeSendsAnInterimReply(TheTranscript):
+    def test_codex_commentary_stays_out_of_step_edits(self):
+        for text in ("Checking now.", "Found it."):
+            self.assertTrue(self.w.on_progress(think.Progress("commentary", text)))
+            self.w.on_progress(think.Progress("tool", "Read files", tool=text))
+            self.w._publish()
+            self.w.on_progress(think.Progress("tool_done", "ok", tool=text))
+        self.w.settle("Done.")
+        bodies = [kw["text"] for _, kw in self.sent]
+        for text in ("Checking now.", "Found it."):
+            self.assertEqual(sum(text in body for body in bodies), 1)
+        self.assertIn("✓ Read files", bodies[-1])
+
     def test_it_goes_out_as_a_reply_and_leaves_the_transcript(self):
         w = self.w
         w.on_progress(think.Progress("tool", "Agent: check postings"))

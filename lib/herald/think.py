@@ -730,6 +730,7 @@ class Progress:
 
     `kind` is "text" for something the model said -- the sentences it writes
     between tool calls, explaining what it is about to do and what it found --
+    "commentary" for a standalone Codex update,
     "reasoning" for a reasoning summary (Codex only; never meant as a message to
     the user), "thinking" for a Claude thinking block that arrived with words in
     it (most carry none; one that does is usually something the model meant to
@@ -1455,27 +1456,77 @@ def _nullable(prop: dict) -> dict:
     return prop
 
 
+def _command_description(command: str) -> str:
+    """Describe common actions without displaying arguments, SQL or scripts."""
+    try:
+        words = shlex.split(command)
+        if len(words) >= 3 and words[0].split("/")[-1] in ("sh", "bash", "zsh") and words[1] in ("-c", "-lc"):
+            command = words[2]
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        words = []
+        for word in lexer:
+            if word in (";", "&&", "||", "|", "&"):
+                if words and words[0] != "cd":
+                    break
+                words = []
+            elif words or not re.match(r"^[A-Za-z_]\w*=", word):
+                words.append(word)
+    except ValueError:
+        return "Run a shell script"
+    if not words:
+        return "Run a shell command"
+    tool = words[0].split("/")[-1]
+    args = words[1:]
+    if tool == "git" and args[:1] == ["-C"]:
+        args = args[2:]
+    action = args[0] if args else ""
+    if tool == "git":
+        return {"status": "Check repository status", "diff": "Review changes",
+                "log": "Read commit history", "show": "Inspect a commit",
+                "add": "Stage changes", "commit": "Commit changes", "push": "Push commits",
+                "fetch": "Fetch repository updates"}.get(action, "Run Git")
+    if tool == "herald":
+        return {"db": "Query the ledger", "search": "Search the ledger",
+                "context": "Read topic notes", "usage": "Check subscription usage",
+                "browse": "Browse the web", "exa": "Look up web sources",
+                "telegram": "Inspect Telegram activity", "test": "Run Herald tests",
+                "check": "Check Herald", "collect": "Refresh sources",
+                "config": "Update settings" if args[1:2] == ["set"] else "Read settings",
+                "restart": "Request a service restart", "notify": "Send a notification",
+                "devices": "Manage device claims"}.get(action, "Run a Herald command")
+    if tool.startswith("python"):
+        return "Run tests" if args[:2] in (["-m", "unittest"], ["-m", "pytest"]) else "Run a Python script"
+    if tool in ("cat", "head", "tail", "less", "sed"):
+        if tool == "sed" and any(a.startswith("-i") for a in args):
+            return "Edit a file"
+        name = args[-1].split("/")[-1] if args else ""
+        return "Read " + name if re.fullmatch(r"[\w.-]{1,60}", name) else "Read file contents"
+    if tool in ("rg", "grep", "find", "fd"):
+        return "Search files"
+    if re.fullmatch(r"[\w.+-]{1,40}", tool):
+        return {"ls": "List files", "pwd": "Check the working directory",
+                "ssh": "Run a remote command", "pytest": "Run tests",
+                "apply_patch": "Edit files", "curl": "Fetch web content",
+                "mkdir": "Create a directory", "echo": "Print text",
+                "date": "Check the time"}.get(tool, "Run " + tool)
+    return "Run a shell command"
+
+
 def _codex_item_summary(item: dict) -> tuple[str, str]:
-    """(tool name, one-line summary) for a Codex stream item, in the same
-    shape `_tool_summary` gives a Claude tool_use block, so the progress
-    display and the run_phases table read the same for both engines."""
+    """Keep the tool name for timing and show the action on Telegram."""
     kind = item.get("type") or "tool"
     if kind == "command_execution":
-        cmd = str(item.get("command") or "")
-        # Codex wraps every command as `/bin/bash -lc '<cmd>'`; the wrapper
-        # is noise in a progress line.
-        if cmd.startswith("/bin/bash -lc "):
-            cmd = cmd[len("/bin/bash -lc "):].strip("'")
-        name, val = "Bash", cmd
+        return "Bash", _command_description(str(item.get("command") or ""))
     elif kind == "file_change":
         paths = [c.get("path", "") for c in item.get("changes") or []
                  if isinstance(c, dict)]
-        name, val = "Edit", ", ".join(p for p in paths if p)
+        name, val = "Edit", ", ".join(Path(p).name for p in paths if p)
     elif kind == "mcp_tool_call":
         name = f"mcp__{item.get('server', '')}__{item.get('tool', '')}"
-        val = json.dumps(item.get("arguments") or {}) if item.get("arguments") else ""
+        return name, "Use " + str(item.get("tool") or "a connected tool").replace("_", " ")
     elif kind == "web_search":
-        name, val = "WebSearch", str(item.get("query") or "")
+        return "WebSearch", "Search the web"
     else:
         name, val = kind, ""
     if len(val) > 60:
@@ -1548,6 +1599,11 @@ def _handle_codex_line(line: str, state: dict, on_progress,
         if kind_top == "item.completed" and item_id in pending:
             pend = pending.pop(item_id)
             _mark(state, "tool", pend[0], pend[1], pend[2])
+            if on_progress:
+                failed = (item.get("status") in ("failed", "declined", "cancelled", "aborted")
+                          or item.get("exitCode", item.get("exit_code")) not in (None, 0)
+                          or bool(item.get("error")))
+                on_progress(Progress("tool_done", "error" if failed else "ok", tool=item_id))
             return
         if item.get("type") == "error":
             # The CLI talking, not the model: "hook trust bypassed", "hooks
@@ -1573,7 +1629,7 @@ def _handle_codex_line(line: str, state: dict, on_progress,
         if kind_top == "item.started":
             name, summary = _codex_item_summary(item)
             if on_progress:
-                on_progress(Progress("tool", summary))
+                on_progress(Progress("tool", summary, tool=item_id))
             pending[item_id] = (name, time.monotonic(), summary)
             if active_key:
                 with _active_lock:
@@ -1604,6 +1660,16 @@ def _handle_codex_line(line: str, state: dict, on_progress,
             "num_turns": state.get("round_trips") or None,
         }
         return
+
+
+def _codex_agent_args() -> list[str]:
+    """Apply the same native worker defaults to each login and transport."""
+    args = []
+    for key in ("default_subagent_model", "default_subagent_reasoning_effort"):
+        value = config.get(f"engines.codex.{key}")
+        if value:
+            args.extend(["-c", f"agents.{key}=" + _toml_string(value)])
+    return args
 
 
 def _run_codex(prompt: str, *, model: str | None, effort: str | None, cwd: Path,
@@ -1655,6 +1721,7 @@ def _run_codex(prompt: str, *, model: str | None, effort: str | None, cwd: Path,
            # only raises the read ceiling; keep actual instructions compact.
            "-c", "project_doc_max_bytes=65536",
            "-c", "project_doc_fallback_filenames=" + json.dumps(["CLAUDE.md"])]
+    cmd += _codex_agent_args()
     if lean:
         cmd += ["--ephemeral", "-c", "project_doc_max_bytes=0"]
     if permission_mode == "plan":
@@ -1745,6 +1812,7 @@ def _run_codex_app_server(prompt: str, *, model: str | None, effort: str | None,
     if append_system_prompt:
         overrides["developer_instructions"] = append_system_prompt
     cmd = [config.engine_settings("codex").get("cmd") or "codex", "--dangerously-bypass-hook-trust", "app-server", "--listen", "stdio://"]
+    cmd += _codex_agent_args()
     for key, value in overrides.items():
         cmd += ["-c", key + "=" + json.dumps(value)]
     state = {"payload": None, "t0": time.monotonic(), "mark": None, "saw_init": False,
@@ -1953,7 +2021,7 @@ def _run_codex_app_server(prompt: str, *, model: str | None, effort: str | None,
                     if method == "item/completed" and item.get("text"):
                         temporary = state.get("payload")
                         state["payload"] = {"result": item["text"]}
-                        _offer_interim(state, on_progress)
+                        _offer_interim(state, on_progress, kind="commentary")
                         state["payload"] = temporary
                     continue
                 if kind == "reasoning":
@@ -2290,7 +2358,7 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
     return code, payload, context_tokens, out, err, cancelled.is_set()
 
 
-def _offer_interim(state: dict, on_progress) -> None:
+def _offer_interim(state: dict, on_progress, *, kind="interim") -> None:
     """A `result` is about to be held because background work is still out.
 
     Its text goes to `on_progress` as a `Progress("interim", ...)`. A surface
@@ -2305,7 +2373,7 @@ def _offer_interim(state: dict, on_progress) -> None:
     delivered = False
     if on_progress:
         try:
-            delivered = on_progress(Progress("interim", text)) is True
+            delivered = on_progress(Progress(kind, text)) is True
         except Exception:
             delivered = False
     if not delivered:
@@ -2801,6 +2869,8 @@ def think(prompt: str, *, label: str,
             _private.scratch = None
     _private.topic = cancel_key
     cwd = Path(cwd) if cwd else config.ROOT
+    if engine is None and (label or "").startswith("cycle:"):
+        engine = config.get("engines.cycle_engine")
     engine = resolve_engine(engine)
     if codex_transport not in ("exec", "app-server"):
         raise ValueError(f"unknown Codex transport {codex_transport!r}")
@@ -2875,7 +2945,7 @@ def think(prompt: str, *, label: str,
                     if account and event.kind == 'session':
                         codex_accounts.bind(event.text, account)
                     if on_progress:
-                        on_progress(event)
+                        return on_progress(event)
                 result = runner(
                     text, model=model, effort=codex_effort(effort), cwd=cwd,
                     timeout=timeout, idle_timeout=idle_timeout,
@@ -3087,6 +3157,7 @@ def interactive(engine: str | None = None) -> int:
         cmd += ["chat", "--v3", "--mode", "default", "--agent", name, "--trust-workspace"]
     if engine == "codex":
         cmd += ["--dangerously-bypass-hook-trust", "-c", 'project_doc_fallback_filenames=["CLAUDE.md"]']
+        cmd += _codex_agent_args()
     if settings.get("model"):
         cmd += ["--model", settings["model"]]
     effort = normalize_effort(settings.get("effort"))

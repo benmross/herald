@@ -493,6 +493,18 @@ and unconfirmed follow-ups are reported rather than replayed. `/stop` requests
 native interruption and terminates the process group if it does not finish.
 Unattended approval requests are declined. Commentary, final replies, tool
 progress, usage and phase timing feed the existing Telegram display and ledger.
+Telegram sends Codex commentary separately from the editable list of steps.
+Both account adapters pass delivery acknowledgments back to the engine.
+Codex command descriptions come from local parsing without a second model call.
+
+Optional settings separate workloads. `engines.cycle_engine` selects the
+provider for cycles without an explicit engine. In a forum's General topic,
+`telegram.general_codex_model` and `telegram.general_codex_effort` supply
+missing Codex choices. Other topics retain the provider defaults.
+`engines.codex.default_subagent_model` and `default_subagent_reasoning_effort`
+set native Codex worker defaults. `engines.claude.accounts.preferred_plan`
+prefers an eligible plan label for fresh work after explicit account choices.
+All these settings default to null.
 
 Codex can optionally use multiple subscription logins through
 `lib/herald/codex_accounts.py`. Each login has a separate native credential

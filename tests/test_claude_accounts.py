@@ -43,9 +43,17 @@ class Accounts(unittest.TestCase):
         with mock.patch.object(ca, 'accounts', return_value=self.rows):
             return ca.switch_plan(None, {'engine':'claude','model':'opus','session_id':'native-session','context_tokens':100000}, hard=hard)
 
-    def choose(self, resume=None, model="opus"):
-        with mock.patch.object(ca, "accounts", return_value=self.rows):
+    def choose(self, resume=None, model="opus", preferred_plan=None):
+        settings = {"engines.claude.accounts.preferred_plan": preferred_plan}
+        with mock.patch.object(config, "get", side_effect=lambda k,d=None:settings.get(k,d)), \
+             mock.patch.object(ca, "accounts", return_value=self.rows):
             return ca.select(resume, model)
+
+    def test_plan_preference_only_applies_to_eligible_fresh_work(self):
+        self.rows[0]["plan"]["label"] = "Other"
+        self.assertEqual(self.choose(preferred_plan="Other")["number"], 1)
+        self.rows[0]["usage"]["fiveHour"]["pct"] = 100
+        self.assertEqual(self.choose(preferred_plan="Other")["number"], 2)
 
     def test_new_session_uses_second_account_at_threshold(self):
         self.assertEqual(self.choose()["number"], 2)

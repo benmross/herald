@@ -197,10 +197,29 @@ class AppServerTests(unittest.TestCase):
     def test_commentary_delivered_as_interim_and_not_used_as_final(self):
         seen=[]
         def progress(event):
-            seen.append((event.kind,event.text));return event.kind=='interim'
+            seen.append((event.kind,event.text));return event.kind=='commentary'
         result=self.run_server('commentary',on_progress=progress)
-        self.assertIn(('interim','Working on it.'),seen)
+        self.assertIn(('commentary','Working on it.'),seen)
         self.assertEqual(result[1]['result'],'Done.')
+
+    def test_account_wrapper_preserves_delivery_receipts(self):
+        from herald import codex_accounts
+        for delivered in (True, False):
+            def launch(*args, **kwargs):
+                return self.run_server('commentary', on_progress=kwargs['on_progress'])
+            with patch.object(codex_accounts, 'configured', return_value=[{'home':str(self.root)}]), \
+                 patch.object(codex_accounts, 'select', return_value={'home':str(self.root)}), \
+                 patch.object(codex_accounts, 'bind'), patch.object(codex_accounts, 'identity', return_value={}), \
+                 patch.object(think, '_run_codex', side_effect=launch), patch.object(think, '_record'):
+                result = think.think('probe', label='test', engine='codex', model='gpt-probe',
+                                     on_progress=lambda event: delivered, permission_mode='auto')
+            self.assertEqual(result.text, 'Done.' if delivered else 'Working on it.\n\nDone.')
+
+    def test_native_subagent_overrides(self):
+        with patch.object(think.config, 'get', side_effect=['worker', 'medium']):
+            self.assertEqual(think._codex_agent_args(), [
+                '-c', 'agents.default_subagent_model="worker"',
+                '-c', 'agents.default_subagent_reasoning_effort="medium"'])
 
     def test_missing_session_fails_without_automatically_creating_another(self):
         result=self.run_server('missing',resume='stored')

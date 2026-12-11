@@ -1,6 +1,7 @@
 """Multiple native logins must not share credentials or misroute a resume."""
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -132,6 +133,7 @@ class CodexAccounts(unittest.TestCase):
         self.addCleanup(lambda: setattr(think._private, 'codex_home', None))
         with mock.patch.object(think.subprocess, 'Popen') as popen, \
              mock.patch.dict('os.environ', {'CODEX_ACCESS_TOKEN': 'must-strip'}, clear=False):
+            os.environ.pop('CODEX_SQLITE_HOME', None)
             think._spawn('codex', ['codex', 'exec'], cwd=str(self.root))
         env = popen.call_args.kwargs['env']
         self.assertEqual(env['CODEX_HOME'], self.profiles[1]['home'])
@@ -171,6 +173,17 @@ class TelegramCodexAccounts(unittest.TestCase):
     def say(self, text):
         import test_reply_resume as reply
         return reply.ReplyResume.say(self,text)
+
+    def test_general_defaults_respect_topic_choices(self):
+        with mock.patch.object(config, "get", side_effect=lambda k: "quick" if k.endswith("model") else "low"):
+            for engine, model, effort, expected in (
+                    ("codex", None, None, ("quick", "low")),
+                    ("codex", None, "high", ("quick", "high")),
+                    ("codex", "chosen", None, ("chosen", None)),
+                    ("claude", None, None, (None, None))):
+                ts = dict(engine=engine, model=model, effort=effort)
+                self.tg._general_defaults(ts)
+                self.assertEqual((ts["model"], ts["effort"]), expected)
 
     def test_explicit_move_preserves_model_effort_transcript_and_other_conversations(self):
         ca.bind('native',self.rows[0]);ca.bind('unrelated',self.rows[0])

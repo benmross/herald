@@ -365,6 +365,10 @@ def select(resume: str | None, model: str | None, *, preferred: dict | None = No
     candidates = [(pct, row) for pct, row in candidates if pct is not None and pct < 100]
     if not candidates:
         raise AccountError("No Claude subscription has verified capacity for a new conversation; check herald usage claude")
+    preferred_plan = config.get("engines.claude.accounts.preferred_plan")
+    if preferred_plan:
+        candidates = [(pct, row) for pct, row in candidates
+                      if row["plan"].get("label") == preferred_plan] or candidates
     # New conversations have no established conversation cache to preserve.
     # Give each the most absolute five-hour room: percentages scaled by plan
     # size, so equal plans balance and a Max plan carries most new work

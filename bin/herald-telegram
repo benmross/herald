@@ -633,7 +633,7 @@ class Working:
     def elapsed(self) -> float:
         return time.monotonic() - self.started
 
-    def on_progress(self, event) -> None:
+    def on_progress(self, event) -> bool | None:
         """Passed straight to think.think() as on_progress=.
 
         Called from the thread reading the CLI's stream-json output, which is
@@ -667,6 +667,8 @@ class Working:
             with self._lock:
                 self._pending = None
             return
+        if kind == "commentary":
+            return self._post(text, attach=False)
         if kind == "interim":
             self._drop_pending(text)
             return self._interim(text)
@@ -814,8 +816,8 @@ class Working:
         else:
             self._flush_pending()
 
-    def _post(self, text: str) -> bool:
-        """Send narration once, then append progress by editing that message."""
+    def _post(self, text: str, *, attach: bool = True) -> bool:
+        """Codex commentary stands alone. Other replies can host later steps."""
         with self._publish_lock:
             with self._lock:
                 shown = self._msg_id is not None or bool(self._lines)
@@ -838,8 +840,8 @@ class Working:
                 self.message_ids += sent
                 self._lines, self._steps, self._latest = [], 0, ""
                 self._tools = {}
-                self._msg_id = sent[-1] if sent else None
-                self._anchor = tgtext.to_html(anchor)
+                self._msg_id = sent[-1] if sent and attach else None
+                self._anchor = tgtext.to_html(anchor) if attach else ""
                 self._anchor_units = self._display_units(self._anchor)
                 self._sent_text, self._dirty = self._anchor, False
                 self._last_edit = time.monotonic()
@@ -1275,6 +1277,17 @@ def save_state(state: dict) -> None:
                 cursor = excluded.cursor
         """, (NAME, json.dumps(state)))
         con.commit()
+
+
+def _general_defaults(ts: dict) -> None:
+    """Apply optional forum defaults once, preserving explicit choices."""
+    if (ts.get("engine") or config.default_engine()) != "codex" or ts.get("model"):
+        return
+    model = config.get("telegram.general_codex_model")
+    if model:
+        ts["model"] = model
+        if not ts.get("effort"):
+            ts["effort"] = config.get("telegram.general_codex_effort")
 
 
 def thread_state(state: dict, key: str) -> dict:
@@ -1765,6 +1778,8 @@ def handle(update: dict, state: dict) -> None:
             ts["effort"] = "auto"
         ts["engine"] = engine
         ts["model"] = model
+        if is_general:
+            _general_defaults(ts)
         if switched:
             ts.pop("claude_account_preference", None)
             ts.pop("codex_account_preference", None)
@@ -1925,6 +1940,8 @@ def handle(update: dict, state: dict) -> None:
     if pv is None:
         _sync_topic_name(ts, key)
         handoff.begin(ts, text or "(a file)")
+    if is_general and not (target or resume_saved or update.get("_limit_resume")):
+        _general_defaults(ts)
     frozen = update.get('_model_snapshot') or {}
     model = frozen.get('model', ts.get("model") or config.get(f"engines.{engine}.model"))
     effort = frozen.get('effort', ts.get("effort"))
@@ -2712,6 +2729,8 @@ def _handle_models(update: dict, state: dict) -> None:
     config.reload()
     rows, errors = _model_catalog()
     ts = topic_state(state, key)
+    if msg.get("message_thread_id") is None and chat_id < 0:
+        _general_defaults(ts)
     arg = (msg.get("text") or "").strip().split(None, 1)
     selector = arg[1].strip() if len(arg) > 1 else ""
     if selector:
@@ -3146,7 +3165,9 @@ def _handle_debug(update: dict, key: str, state: dict) -> None:
     if sender != config.secret("telegram.user_id"):
         print(f"ignoring {msg.get('text')!r} from user {sender}", file=sys.stderr)
         return
-    ts = (state.get("threads") or {}).get(key) or {}
+    ts = dict((state.get("threads") or {}).get(key) or {})
+    if msg.get("message_thread_id") is None and chat_id < 0:
+        _general_defaults(ts)
     live = next((a for a in activity.active()
                  if a.get("service") == "telegram" and a.get("key") == key), None)
     running = ({"seconds": time.time() - live["started"],

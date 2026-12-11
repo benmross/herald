@@ -20,13 +20,16 @@
     "engine_topic_dots": false,
     "_idle_rotate_comment": "idle_rotate_hours: start a fresh session in a topic after this many idle hours, handing its work on (null keeps one session until context reaches engines.renewal_context_share or the 250-turn ceiling). Resuming a large session after the prompt cache has expired re-writes its whole context. general_idle_rotate_hours is the same for the General topic; 0 turns either off.",
     "idle_rotate_hours": null,
-    "general_idle_rotate_hours": 5
+    "general_idle_rotate_hours": 5,
+    "general_codex_model": null,
+    "general_codex_effort": null
   },
   "engines": {
     "worker_memory_high": "2G",
     "worker_memory_max": "3G",
     "_comment": "Choose claude, codex, kiro, or a combination during setup. enabled lists the providers you use (null retains claude and codex for existing installs). default_engine is your choice for cycles, terminal sessions and new Telegram topics; null requires a choice. Model and effort null use the selected CLI defaults. No provider is preferred. Auto can switch before a turn; a mid-turn quota limit asks for a choice. engines.primary remains a compatibility alias for engines.claude.",
     "default_engine": null,
+    "cycle_engine": null,
     "_auto_comment": "Auto moves an unpinned Telegram topic before a turn if its provider is already at quota. A usage limit during a turn always pauses for a choice: switch to the other enabled engine default when fresh quota confirms capacity, continue after reset, or stop.",
     "_resume_comment": "Legacy setting retained for compatibility. New Telegram usage-limit failures always ask whether to switch, wait for reset, or stop. Existing queued continuations and explicit maintenance requests still run. New messages and /stop cancel pending choices and continuations; approvals never carry over.",
     "resume_after_limit": false,
@@ -40,6 +43,8 @@
     "codex": {
       "_comment": "Model and effort null use the Codex CLI configuration. Sandbox and approval policy are native CLI settings; Herald guard hooks apply to all providers.",
       "cmd": "codex",
+      "default_subagent_model": null,
+      "default_subagent_reasoning_effort": null,
       "accounts": {
         "_comment": "Opt-in isolated native CLI logins with shared transcripts. Use herald codex-account add NAME and login NAME. Fresh conversations choose verified capacity. Existing threads prefer the last account; switching_enabled permits moving at quota between turns on the same model. /account can explicitly choose another login. Credentials are never read or copied by Herald.",
         "enabled": false,
@@ -65,6 +70,7 @@
         "_switching_comment": "Set switching_enabled false to preserve existing conversations on their owning account, including at hard quota limits. Keep accounts.enabled true so bindings remain honored. New conversations can still choose an account with capacity.",
         "switching_enabled": true,
         "cmd": "cswap",
+        "preferred_plan": null,
         "switch_threshold": 90,
         "switch_margin": 20,
         "cooldown_seconds": 1800,
