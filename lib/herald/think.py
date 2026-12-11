@@ -754,7 +754,11 @@ class Progress:
     agent: str | None = None
     # The tool_use id, for "tool" and "tool_done": it pairs a call with its
     # result, so a surface can show which steps are still running. A
-    # "tool_done" event's text is "ok" or "error".
+    # "tool_done" event's text is "ok" or "error". "tool_detail" (only for
+    # labels starting "apple:") carries JSON with id, name, input, output,
+    # state ("running", "ok" or "error") and, once finished, ms: the input
+    # on the running event, the output on the finished one, redacted and
+    # truncated with an explicit marker.
     tool: str | None = None
 
 
@@ -797,6 +801,162 @@ def _tool_summary(block: dict) -> str:
 
 
 _AGENT_TOOLS = ("Agent", "Task")
+
+# Structured tool detail ("tool_detail" progress events) for surfaces that
+# render each call in full: the actual command or arguments, the result, its
+# state and how long it took. Only labels with this prefix receive it; every
+# other caller sees exactly the events it always did. Hidden reasoning never
+# enters it: only tool calls and their results.
+_TOOL_DETAIL_PREFIX = "apple:"
+_DETAIL_INPUT_LIMIT = 65536
+_DETAIL_OUTPUT_LIMIT = 262144
+# A result read from a credential store is withheld whole: redaction catches
+# shapes, but a secrets file's values have none.
+_SENSITIVE_PATH = re.compile(
+    r"(?i)(?:secrets?\.json|credentials?(?:\.json)?\b|\.netrc\b|\.env\b|id_(?:rsa|ed25519|ecdsa)\b"
+    r"|\.pem\b|\.p12\b|\.mobileprovision\b|cookies?(?:\.sqlite|\.json)?\b|password|keychain|"
+    r"\btoken(?:s)?\.json\b|auth\.json\b|\.ssh/)")
+_FALLBACK_SHAPES = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----"
+    r"|\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}"
+    r"|(?i:bearer)\s+[A-Za-z0-9._~+/=-]{16,})", re.S)
+_FALLBACK_ASSIGNED = re.compile(
+    r"(?i)\b(password|passwd|secret|token|api[_ -]?key|access[_-]?key|client[_-]?secret)\b(\s*[:=]\s*)\S{6,}")
+_SENSITIVE_KEYS = re.compile(
+    r"(?i)^(?:authorization|cookie|set-cookie|password|passwd|secret|token|access_token|refresh_token"
+    r"|client_secret|api_key|apikey|private_key)$")
+
+
+def _detail_scrubber():
+    """This install's redactor (known secret values and credential shapes),
+    with a shape-only fallback so detail never goes out unredacted."""
+    try:
+        from .debugui import redactor  # noqa: PLC0415
+        clean = redactor()
+    except Exception:  # noqa: BLE001 -- any failure falls back to shapes
+        clean = None
+
+    def scrub(value):
+        if isinstance(value, dict):
+            return {k: "[redacted]" if isinstance(k, str) and _SENSITIVE_KEYS.match(k) else scrub(v)
+                    for k, v in value.items()}
+        if isinstance(value, list):
+            return [scrub(v) for v in value]
+        if not isinstance(value, str):
+            return value
+        if clean is not None:
+            try:
+                value = clean(value)
+            except Exception:  # noqa: BLE001
+                pass
+        value = _FALLBACK_SHAPES.sub("[redacted]", value)
+        return _FALLBACK_ASSIGNED.sub(r"\1\2[redacted]", value)
+    return scrub
+
+
+def _truncate_detail(text: str, limit: int) -> str:
+    """Head and tail of `text` within `limit`, saying exactly how much was cut.
+    The tail matters: a failing build's error is at the end."""
+    if len(text) <= limit:
+        return text
+    cut = len(text) - limit
+    head = limit * 2 // 3
+    tail = limit - head
+    return f"{text[:head]}\n[truncated {cut} characters]\n{text[len(text) - tail:]}"
+
+
+def _detail_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _emit_tool_detail(on_progress, tool_id, name, *, state: str, tool_input=None,
+                      output=None, ms: int | None = None, sensitive: bool = False) -> None:
+    """Send one "tool_detail" event if this turn asked for them (see `think`)."""
+    scrub = getattr(_private, "tool_detail", None)
+    if scrub is None or not on_progress or not tool_id:
+        return
+    try:
+        if isinstance(tool_input, (dict, list)):
+            tool_input = scrub(tool_input)
+        text_in = scrub(_detail_text(tool_input))
+        if sensitive and output not in (None, ""):
+            text_out = "[withheld: result of reading a credential file]"
+        else:
+            text_out = scrub(_detail_text(output))
+        detail = {"id": str(tool_id), "name": str(name or "tool"),
+                  "input": _truncate_detail(text_in, _DETAIL_INPUT_LIMIT),
+                  "output": _truncate_detail(text_out, _DETAIL_OUTPUT_LIMIT),
+                  "state": state}
+        if ms is not None:
+            detail["ms"] = int(ms)
+        on_progress(Progress("tool_detail", json.dumps(detail, ensure_ascii=False), tool=str(tool_id)))
+    except Exception:  # noqa: BLE001 -- detail is optional and must never break a turn
+        return
+
+
+def _claude_detail_input(block: dict):
+    """The call as made: a shell command verbatim, otherwise the arguments."""
+    tool_input = block.get("input") or {}
+    if block.get("name") == "Bash" and isinstance(tool_input, dict) and tool_input.get("command"):
+        return str(tool_input["command"])
+    return tool_input
+
+
+def _codex_detail(item: dict) -> tuple[str, str]:
+    """(input, output) for a Codex command, file change, MCP call or search,
+    from either `codex exec --json` or app-server item fields."""
+    kind = item.get("type")
+    if kind == "command_execution":
+        cmd = item.get("command") or ""
+        if isinstance(cmd, list):
+            cmd = shlex.join(str(c) for c in cmd)
+        cmd = str(cmd)
+        if cmd.startswith("/bin/bash -lc "):
+            rest = cmd[len("/bin/bash -lc "):]
+            try:
+                parts = shlex.split(rest)
+                cmd = parts[0] if len(parts) == 1 else rest
+            except ValueError:
+                cmd = rest
+        output = item.get("aggregatedOutput", item.get("aggregated_output")) or ""
+        code = item.get("exitCode", item.get("exit_code"))
+        if code not in (None, 0):
+            output = f"{output}\n[exit code {code}]" if output else f"[exit code {code}]"
+        return cmd, output
+    if kind == "file_change":
+        parts = []
+        for change in item.get("changes") or []:
+            if not isinstance(change, dict):
+                continue
+            ckind = change.get("kind")
+            if isinstance(ckind, dict):
+                ckind = ckind.get("type")
+            head = f"{ckind or 'change'} {change.get('path') or ''}".strip()
+            parts.append(head + ("\n" + str(change["diff"]) if change.get("diff") else ""))
+        return "\n".join(parts), ""
+    if kind == "mcp_tool_call":
+        result = item.get("result")
+        if isinstance(result, dict) and isinstance(result.get("content"), list):
+            result = "\n".join(c.get("text") or "" for c in result["content"] if isinstance(c, dict)) \
+                or result.get("structuredContent") or ""
+        return item.get("arguments") or {}, result or ""
+    if kind == "web_search":
+        return str(item.get("query") or ""), ""
+    return "", ""
+
+
+def _codex_failed(item: dict) -> bool:
+    return (item.get("status") in ("failed", "declined", "cancelled", "aborted")
+            or item.get("exitCode", item.get("exit_code")) not in (None, 0)
+            or bool(item.get("error")))
 
 
 def _agent_started(state: dict, on_progress, agent_id: str, description: str) -> None:
@@ -991,6 +1151,12 @@ def _handle_stream_line(line: str, state: dict, on_progress,
                     on_progress(Progress("tool_done",
                                          "error" if block.get("is_error") else "ok",
                                          tool=block.get("tool_use_id")))
+                _emit_tool_detail(on_progress, block.get("tool_use_id"), pend[0],
+                                  state="error" if block.get("is_error") else "ok",
+                                  output=_result_text(block),
+                                  ms=round((time.monotonic() - pend[1]) * 1000),
+                                  sensitive=state.get("detail_sensitive", {}).pop(
+                                      block.get("tool_use_id"), False))
         return
 
     if kind_top == "result":
@@ -1053,6 +1219,12 @@ def _handle_stream_line(line: str, state: dict, on_progress,
             if kind == "tool_use":
                 state.setdefault("pending_tools", {})[block.get("id")] = (
                     block.get("name") or "tool", time.monotonic(), summary)
+                if getattr(_private, "tool_detail", None) is not None:
+                    detail_input = _claude_detail_input(block)
+                    if _SENSITIVE_PATH.search(_detail_text(detail_input)):
+                        state.setdefault("detail_sensitive", {})[block.get("id")] = True
+                    _emit_tool_detail(on_progress, block.get("id"), block.get("name"),
+                                      state="running", tool_input=detail_input)
             if kind == "tool_use" and active_key:
                 # `current_progress` answers "what is it doing right now", so
                 # it tracks the tool call rather than the commentary around it.
@@ -1550,10 +1722,22 @@ def _handle_codex_line(line: str, state: dict, on_progress,
             pend = pending.pop(item_id)
             _mark(state, "tool", pend[0], pend[1], pend[2])
             if on_progress:
-                failed = (item.get("status") in ("failed", "declined", "cancelled", "aborted")
-                          or item.get("exitCode", item.get("exit_code")) not in (None, 0)
-                          or bool(item.get("error")))
+                failed = _codex_failed(item)
                 on_progress(Progress("tool_done", "error" if failed else "ok", tool=item_id))
+            if getattr(_private, "tool_detail", None) is not None:
+                _, output = _codex_detail(item)
+                error = item.get("error")
+                if isinstance(error, dict):
+                    error = error.get("message") or json.dumps(error)
+                if error and not output:
+                    output = str(error)
+                duration = item.get("durationMs", item.get("duration_ms"))
+                if not isinstance(duration, (int, float)) or isinstance(duration, bool):
+                    duration = round((time.monotonic() - pend[1]) * 1000)
+                _emit_tool_detail(on_progress, item_id, pend[0],
+                                  state="error" if _codex_failed(item) else "ok",
+                                  output=output, ms=duration,
+                                  sensitive=state.get("detail_sensitive", {}).pop(item_id, False))
             return
         if item.get("type") == "error":
             # The CLI talking, not the model: "hook trust bypassed", "hooks
@@ -1581,6 +1765,12 @@ def _handle_codex_line(line: str, state: dict, on_progress,
             if on_progress:
                 on_progress(Progress("tool", summary, tool=item_id))
             pending[item_id] = (name, time.monotonic(), summary)
+            if getattr(_private, "tool_detail", None) is not None:
+                detail_input, _ = _codex_detail(item)
+                if _SENSITIVE_PATH.search(_detail_text(detail_input)):
+                    state.setdefault("detail_sensitive", {})[item_id] = True
+                _emit_tool_detail(on_progress, item_id, name, state="running",
+                                  tool_input=detail_input)
             if active_key:
                 with _active_lock:
                     entry = _active.get(active_key)
@@ -2719,6 +2909,29 @@ def respawn_background(short_id: str) -> str:
     return out
 
 
+def _with_tool_detail(func):
+    """Turn on "tool_detail" progress for one `think` call whose label starts
+    with `_TOOL_DETAIL_PREFIX`, for the duration of that call and on its
+    thread (the stream handlers run there). Private sessions never get it."""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        label = kwargs.get("label") or ""
+        wanted = (isinstance(label, str) and label.startswith(_TOOL_DETAIL_PREFIX)
+                  and kwargs.get("on_progress") is not None and not kwargs.get("private")
+                  and _private_scratch() is None)
+        previous = getattr(_private, "tool_detail", None)
+        if wanted and previous is not None:
+            return func(*args, **kwargs)
+        # A nested call with any other label must not inherit detail.
+        _private.tool_detail = _detail_scrubber() if wanted else None
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _private.tool_detail = previous
+    return wrapper
+
+
+@_with_tool_detail
 def think(prompt: str, *, label: str,
           model: str | None = None, cwd: Path | str | None = None,
           timeout: int | None = None, idle_timeout: int | None = None,
