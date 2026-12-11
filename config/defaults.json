@@ -10,6 +10,8 @@
   "telegram": {
     "_comment": "narration: messages sends what the model says between tool calls as its own Telegram message, in order (the final answer still arrives last, once). transcript keeps it all inside the single edited progress block. command_menu is what Telegram autocompletes: short offers /new, /stop and /private, full offers every command. All of them work when typed either way.",
     "narration": "messages",
+    "_api_base_comment": "api_base: where Bot API calls go. Unset is Telegram. Point it at a compatible server (the native app gateway, e.g. http://127.0.0.1:8472) and every message, button, file and topic goes there instead; Herald then adds herald_* parameters (Markdown source, message kind, turn) that Telegram never receives. Root approvals keep their own Telegram bot.",
+    "api_base": null,
     "_thinking_comment": "thinking: what to do with a Claude thinking block that arrives with text in it (most are empty). messages sends it as its own message, as narration is; transcript keeps it in the edited progress block; off drops it.",
     "thinking": "messages",
     "_log_days_comment": "log_days: how long the record of what was sent to and received from Telegram is kept (`herald telegram log`). 0 keeps it forever. Private topics are logged without their text.",

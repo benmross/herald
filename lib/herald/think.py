@@ -2911,12 +2911,14 @@ def respawn_background(short_id: str) -> str:
 
 def _with_tool_detail(func):
     """Turn on "tool_detail" progress for one `think` call whose label starts
-    with `_TOOL_DETAIL_PREFIX`, for the duration of that call and on its
+    with `_TOOL_DETAIL_PREFIX` or that passes `tool_detail=True` (the bridge,
+    when a native gateway serves the Bot API), for the duration of that call and on its
     thread (the stream handlers run there). Private sessions never get it."""
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         label = kwargs.get("label") or ""
-        wanted = (isinstance(label, str) and label.startswith(_TOOL_DETAIL_PREFIX)
+        requested = bool(kwargs.pop("tool_detail", False))
+        wanted = ((requested or (isinstance(label, str) and label.startswith(_TOOL_DETAIL_PREFIX)))
                   and kwargs.get("on_progress") is not None and not kwargs.get("private")
                   and _private_scratch() is None)
         previous = getattr(_private, "tool_detail", None)

@@ -15,6 +15,39 @@ import urllib.request
 
 from . import config
 
+TELEGRAM = "https://api.telegram.org"
+EXTENSION_PREFIX = "herald_"
+
+
+def base() -> str:
+    """Where Bot API calls go. `telegram.api_base` points every caller (the
+    bridge, notify, file downloads) at a compatible server such as the native
+    app gateway; unset, it is Telegram."""
+    value = config.get("telegram.api_base") or TELEGRAM
+    return str(value).rstrip("/")
+
+
+def native() -> bool:
+    """True when the Bot API is served by something other than Telegram, which
+    accepts the `herald_*` extension parameters (Markdown source, message kind,
+    turn id) that Telegram itself must never be sent."""
+    return base() != TELEGRAM
+
+
+def method_url(token: str, method: str) -> str:
+    return f"{base()}/bot{token}/{method}"
+
+
+def file_url(token: str, file_path: str) -> str:
+    return f"{base()}/file/bot{token}/{file_path}"
+
+
+def outgoing(params: dict) -> dict:
+    """Drop extension parameters unless the server understands them."""
+    if native():
+        return params
+    return {k: v for k, v in params.items() if not k.startswith(EXTENSION_PREFIX)}
+
 
 def transient(response) -> bool:
     return response is None or response.get("error_code") == 429 or response.get("error_code", 0) >= 500
@@ -44,8 +77,8 @@ class Client:
         if not token:
             return {"ok": False, "error_code": 401, "description": "Bot token unavailable"}
         request = urllib.request.Request(
-            f"https://api.telegram.org/bot{token}/{method}",
-            data=json.dumps(params).encode(), method="POST",
+            method_url(token, method),
+            data=json.dumps(outgoing(params)).encode(), method="POST",
             headers={"Content-Type": "application/json"})
         # Polling already has its own retry loop. Typing is disposable and
         # must not compete with replies during a flood-control cooldown.

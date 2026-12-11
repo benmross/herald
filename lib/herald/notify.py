@@ -104,11 +104,12 @@ def telegram(text: str, *, record: bool = True,
         extra = {"message_thread_id": thread_id} if thread_id else {}
         resp = _telegram_api("sendMessage", chat_id=chat_id,
                              text=tgtext.to_html(part), parse_mode="HTML",
-                             link_preview_options={"is_disabled": True}, **extra)
+                             link_preview_options={"is_disabled": True},
+                             herald_kind="notice", herald_markdown=part, **extra)
         if tgapi.formatting_error(resp):
             resp = _telegram_api("sendMessage", chat_id=chat_id, text=part,
                                  link_preview_options={"is_disabled": True},
-                                 **extra)
+                                 herald_kind="notice", **extra)
         ok = ok and bool(resp and resp.get("ok"))
 
     if record:
@@ -228,7 +229,9 @@ def _telegram_upload(method: str, field: str, filename: str, blob: bytes,
         return None
     boundary = f"----herald{uuid.uuid4().hex}"
     parts: list[bytes] = []
-    for key, value in params.items():
+    if tgapi.native():
+        params.setdefault("herald_kind", "notice")
+    for key, value in tgapi.outgoing(params).items():
         if value is None:
             continue
         parts.append(
@@ -243,7 +246,7 @@ def _telegram_upload(method: str, field: str, filename: str, blob: bytes,
     body = b"".join(parts)
 
     req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/{method}", data=body, method="POST",
+        tgapi.method_url(token, method), data=body, method="POST",
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
     from . import tglog  # noqa: PLC0415
     response = None
@@ -399,7 +402,7 @@ def ask(approval_id: int, text: str, *, yes: str = "Yes, do it",
     resp = _telegram_api(
         "sendMessage", chat_id=chat_id,
         text=text if plain else tgtext.to_html(text[:tgtext.LIMIT]),
-        link_preview_options={"is_disabled": True},
+        link_preview_options={"is_disabled": True}, herald_kind="request",
         reply_markup={"inline_keyboard": [[
             {"text": yes, "callback_data": f"approve:{approval_id}"},
             {"text": no, "callback_data": f"deny:{approval_id}"},
@@ -429,7 +432,7 @@ def buttons(text: str, rows: list[list[tuple[str, str]]], *,
     resp = _telegram_api(
         "sendMessage", chat_id=chat_id,
         text=tgtext.to_html(text[:tgtext.LIMIT]), parse_mode="HTML",
-        link_preview_options={"is_disabled": True},
+        link_preview_options={"is_disabled": True}, herald_kind="request",
         reply_markup={"inline_keyboard": [
             [{"text": label, "callback_data": data} for label, data in row]
             for row in rows]}, **extra)

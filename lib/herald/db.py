@@ -331,6 +331,23 @@ CREATE TABLE IF NOT EXISTS telegram_log (
     private INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_telegram_log_ts ON telegram_log (ts);
+-- Each tool call of a turn, in full, for a native client that shows what ran.
+-- Written by the bridge only when telegram.api_base is a native gateway, never
+-- for a private topic. Input and output are redacted and truncated by think.py.
+CREATE TABLE IF NOT EXISTS native_tools (
+    chat_id INTEGER NOT NULL,
+    thread_id INTEGER,
+    turn TEXT NOT NULL,
+    tool_id TEXT NOT NULL,
+    name TEXT,
+    input TEXT,
+    output TEXT,
+    state TEXT,
+    started REAL,
+    ms INTEGER,
+    PRIMARY KEY (turn, tool_id)
+);
+CREATE INDEX IF NOT EXISTS idx_native_tools_started ON native_tools (started);
 CREATE INDEX IF NOT EXISTS idx_telegram_log_message ON telegram_log (chat_id, message_id);
 
 -- Every write Herald makes outside its own ledger: a calendar event, a task,
