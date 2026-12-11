@@ -82,7 +82,16 @@ def make(con, ts: dict, progress: str = "", request: str = "", *, warning=False,
     engine = ts["engine"]
     now = time.time()
     from . import claude_accounts
-    if engine == "claude" and claude_accounts.enabled():
+    from . import codex_accounts
+    if engine == 'codex' and codex_accounts.enabled():
+        try:
+            windows = codex_accounts.snapshot(ts.get('session_id'))['windows']
+            resets = [w['resets_at'] for w in windows if w['resets_at'] and w['resets_at'] > now
+                      and w['used_percent'] >= limitresume.FULL_PERCENT]
+            reset = max(resets) if resets else None
+        except (codex_accounts.AccountError, OSError, ValueError):
+            reset = None
+    elif engine == "claude" and claude_accounts.enabled():
         try:
             windows = claude_accounts.snapshot(ts.get("session_id"), ts.get("model") or config.get("engines.claude.model"))["windows"]
             resets = [w["resets_at"] for w in windows if w["resets_at"] and w["resets_at"] > now

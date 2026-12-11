@@ -99,6 +99,14 @@ def _spawn(engine: str, cmd: list[str], **kwargs) -> subprocess.Popen:
     if trace:
         trace.emit("command", {"argv": cmd, "cwd": kwargs.get("cwd")})
     env = config.agent_env()
+    if engine == 'codex' and getattr(_private, 'codex_home', None):
+        env['CODEX_HOME'] = _private.codex_home
+        from . import codex_accounts
+        env['CODEX_SQLITE_HOME'] = (env.get('CODEX_SQLITE_HOME')
+                                  or codex_accounts.configured()[0]['home'])
+        if _private.codex_home != codex_accounts.configured()[0]['home']:
+            cmd = [cmd[0], '-c', 'cli_auth_credentials_store="file"', *cmd[1:]]
+        env.pop('CODEX_ACCESS_TOKEN', None)
     if engine == "claude" and cmd[0] == config.get("engines.claude.accounts.cmd", "cswap"):
         # cswap's active-default fast path preserves its environment. An
         # inherited token must not override the account we selected.
@@ -160,7 +168,7 @@ def _stop_worker(proc) -> None:
 
 
 @contextlib.contextmanager
-def _catalog_process(cmd: list[str], timeout: int = 20):
+def _catalog_process(cmd: list[str], timeout: int = 20, *, env: dict | None = None):
     """Metadata from a first-party CLI, without a user prompt or model turn.
 
     Keep stderr private: startup/auth diagnostics can contain account data.
@@ -169,7 +177,7 @@ def _catalog_process(cmd: list[str], timeout: int = 20):
     with tempfile.TemporaryDirectory(prefix="herald-models-") as folder:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-                                env=config.agent_env(), cwd=folder, start_new_session=True)
+                                env=env if env is not None else config.agent_env(), cwd=folder, start_new_session=True)
         lines = queue.Queue()
 
         def read():
@@ -220,6 +228,67 @@ def _catalog_process(cmd: list[str], timeout: int = 20):
             reader.join(timeout=3)
             proc.stdin.close()
             proc.stdout.close()
+
+
+def codex_account_metadata(home: str) -> dict:
+    """Public login identity and limits, without reading credentials or inference."""
+    env = config.agent_env()
+    env['CODEX_HOME'] = home
+    env.pop('CODEX_ACCESS_TOKEN', None)
+    cmd = [config.engine_settings('codex').get('cmd') or 'codex']
+    from . import codex_accounts
+    profiles = codex_accounts.configured()
+    if profiles and home != profiles[0]['home']:
+        cmd += ['-c', 'cli_auth_credentials_store="file"']
+    cmd += ['app-server']
+    with _catalog_process(cmd, env=env) as ask:
+        response = ask([{'id': 1, 'method': 'initialize', 'params': {
+            'clientInfo': {'name': 'herald-accounts', 'version': '1'}}}], lambda v: v.get('id') == 1)
+        if 'error' in response:
+            raise RuntimeError('Codex account initialization failed')
+        response = ask([{'method': 'initialized'}, {'id': 2, 'method': 'account/read',
+                       'params': {'refreshToken': True}}], lambda v: v.get('id') == 2)
+        account = (response.get('result') or {}).get('account') or {}
+        if 'error' in response or account.get('type') != 'chatgpt':
+            raise RuntimeError('Codex profile is not signed in to ChatGPT')
+        response = ask([{'id': 3, 'method': 'account/rateLimits/read'}], lambda v: v.get('id') == 3)
+        if 'error' in response:
+            raise RuntimeError('Codex could not read subscription limits')
+        return {'account': {k: account.get(k) for k in ('type', 'email', 'planType')},
+                'limits': response.get('result') or {}}
+
+
+def codex_account_login(home: str, *, notify_device: bool = False) -> int:
+    """Native browser/device sign-in. Tokens never pass through Herald."""
+    env = config.agent_env()
+    env['CODEX_HOME'] = home
+    env.pop('CODEX_ACCESS_TOKEN', None)
+    cmd = [config.engine_settings('codex').get('cmd') or 'codex',
+           'login', '--device-auth', '-c', 'cli_auth_credentials_store="file"']
+    if not notify_device:
+        return subprocess.call(cmd, env=env)
+    from . import notify
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1)
+    sent = False
+    try:
+        for line in proc.stdout:
+            plain = re.sub(r'\x1b\[[0-9;]*m', '', line)
+            code = re.search(r'\b[A-Z0-9]{4,8}-[A-Z0-9]{4,8}\b', plain)
+            if code and not sent:
+                message = ('Sign in to your second ChatGPT account at https://auth.openai.com/codex/device '
+                           'and enter this one-time code: ' + code[0]
+                           + '. Use the account with your other Plus benefit. This code expires shortly.')
+                sent = notify.telegram(message, record=False,
+                    thread_id=notify._resolve(notify._own_topic_thread()))
+                if not sent:
+                    raise RuntimeError('Could not deliver the Codex sign-in instructions')
+        return proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+        proc.stdout.close()
 
 
 def _usage_prompt_ready(screen: str) -> bool:
@@ -2645,7 +2714,8 @@ def think(prompt: str, *, label: str,
           codex_transport: str = "exec",
           private: Path | str | None = None, lean: bool = False,
           claude_account: str | None = None,
-          claude_account_preference: dict | None = None) -> Result:
+          claude_account_preference: dict | None = None,
+          codex_account_preference: dict | None = None) -> Result:
     """Run one metered agent invocation.
 
     `label` is what shows up in the runs table — use `cycle:dawn`,
@@ -2693,6 +2763,11 @@ def think(prompt: str, *, label: str,
     over on top of half-finished files -- on the same engine, since a
     session id means nothing to the other one.
     """
+    if codex_account_preference is not None and (
+            resolve_engine(engine) != 'codex' or lean or private is not None
+            or _private_scratch() is not None):
+        return Result(ok=False, engine=resolve_engine(engine), model=model,
+                      error='A Codex account preference requires a non-private Codex conversation')
     if claude_account_preference is not None and (
             resolve_engine(engine) != "claude" or lean or private is not None
             or _private_scratch() is not None):
@@ -2787,14 +2862,36 @@ def think(prompt: str, *, label: str,
                 return (1, {"is_error": True, "result": "Kiro launch failed: " + str(exc),
                             "session_id": resume_id}, None, "", "", False)
         if engine == "codex":
+            from . import codex_accounts
             runner = _run_codex_app_server if codex_transport == "app-server" else _run_codex
-            return runner(
-                text, model=model, effort=codex_effort(effort), cwd=cwd,
-                timeout=timeout, idle_timeout=idle_timeout,
-                append_system_prompt=append_system_prompt, json_schema=json_schema,
-                resume=resume_id, permission_mode=permission_mode, add_dirs=add_dirs,
-                on_progress=on_progress, cancel_key=cancel_key, timing=timing,
-                **({"lean": True} if lean else {}))
+            old_home = getattr(_private, 'codex_home', None)
+            try:
+                account = (codex_accounts.select(resume_id, codex_account_preference)
+                           if not lean and _private_scratch() is None else None)
+                if account:
+                    _private.codex_home = account['home']
+                    timing['codex_account'] = codex_accounts.identity(account)
+                def account_progress(event):
+                    if account and event.kind == 'session':
+                        codex_accounts.bind(event.text, account)
+                    if on_progress:
+                        on_progress(event)
+                result = runner(
+                    text, model=model, effort=codex_effort(effort), cwd=cwd,
+                    timeout=timeout, idle_timeout=idle_timeout,
+                    append_system_prompt=append_system_prompt, json_schema=json_schema,
+                    resume=resume_id, permission_mode=permission_mode, add_dirs=add_dirs,
+                    on_progress=account_progress if account else on_progress,
+                    cancel_key=cancel_key, timing=timing,
+                    **({"lean": True} if lean else {}))
+                if account and isinstance(result[1], dict) and result[1].get('session_id'):
+                    codex_accounts.bind(result[1]['session_id'], account)
+                return result
+            except (codex_accounts.AccountError, OSError, ValueError) as exc:
+                return (1, {'is_error': True, 'result': 'Codex account selection failed: ' + str(exc),
+                            'session_id': resume_id}, None, '', '', False)
+            finally:
+                _private.codex_home = old_home
         return _run_claude(
             text, model=model, effort=claude_effort(effort), cwd=cwd,
             timeout=timeout, idle_timeout=idle_timeout, allowed_tools=allowed_tools,

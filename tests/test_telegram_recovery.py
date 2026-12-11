@@ -248,7 +248,10 @@ class Recovery(unittest.TestCase):
             self.assertEqual(tgsessions.lookup(con, -42, 11)['session_id'], 'native-original')
 
     def test_worker_isolation_is_bounded_and_tied_to_bridge_lifetime(self):
+        original_get = think.config.get
         with mock.patch.dict(os.environ, {'HERALD_WORKER_PARENT': 'herald-telegram.service'}), \
+                mock.patch.object(think.config, 'get', side_effect=lambda k, d=None:
+                    {'engines.worker_memory_high': '2G', 'engines.worker_memory_max': '3G'}.get(k, original_get(k, d))), \
                 mock.patch.object(think.shutil, 'which', side_effect=lambda c: '/usr/bin/' + c), \
                 mock.patch.object(think, '_scope_oom_policy', return_value=['--property=OOMPolicy=kill']), \
                 mock.patch.object(think.subprocess, 'Popen') as spawn:

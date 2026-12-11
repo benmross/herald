@@ -69,6 +69,10 @@ def _eligible(con, engine, now):
 def before_turn(con, engine: str) -> tuple[str, float] | None:
     """(Provider to move to, when the limit lifts), or None to stay."""
     from . import claude_accounts
+    from . import codex_accounts
+    if engine == 'codex' and codex_accounts.enabled():
+        # A provider aggregate may refer to another conversation's login.
+        return None
     if engine == "claude" and claude_accounts.enabled():
         # The old snapshot measures the default login, which may not own this
         # conversation. Let the selected account run; a real quota failure

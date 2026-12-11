@@ -834,7 +834,9 @@ def load(root: str, home: str) -> Settings:
         allow_hosts=[h for h in raw.get("allow_hosts") or [] if isinstance(h, str)]
         + ssh_hosts() + tailnet_hosts(home),
         protected_paths=exp(raw.get("protected_paths")),
-        secret_paths=exp(raw.get("secret_paths")),
+        # Additional native Codex logins remain secret even if an install's
+        # personal secret_paths list replaces the shipped defaults.
+        secret_paths=exp(raw.get("secret_paths")) + [os.path.join(home, 'codex-accounts')],
         self_paths=exp(raw.get("self_paths")),
         allowed=granted(home),
     )

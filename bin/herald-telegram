@@ -63,6 +63,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 from herald import activity, approvalflow, approvals, config, db, obligations, questions, sessioninfo, study, tgcommands, tglocation, tgsessions, tgtext, think  # noqa: E402
 from herald import handoff, limitchoice, limitresume, private as private_mod, routing, tgapi, tglog, tgoutbox, tgtopics, tgturns, topicstatus, usage  # noqa: E402
 from herald import claude_accounts as accounts_mod  # noqa: E402
+from herald import codex_accounts  # noqa: E402
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from cycles import _snapshot  # noqa: E402
@@ -169,7 +170,7 @@ FULL_MENU = (*MENU,
              ("update", "Update Herald to the latest release"),
              ("obligations", "What you owe and this week's deadlines"),
              ("usage", "Subscription usage and reset times"),
-             ("account", "Show or switch this conversation's Claude account"),
+             ("account", "Show or switch this conversation's account"),
              ("accounts", "Same as /account"),
              ("models", "Choose model and thinking level"),
              ("effort", "Thinking level"),
@@ -1766,6 +1767,7 @@ def handle(update: dict, state: dict) -> None:
         ts["model"] = model
         if switched:
             ts.pop("claude_account_preference", None)
+            ts.pop("codex_account_preference", None)
         ts["pinned"] = True
         if switched:
             # The other engine cannot read this one's transcript, so the
@@ -1948,6 +1950,7 @@ def handle(update: dict, state: dict) -> None:
         if getattr(event, 'kind', None) == 'session':
             ts['session_id'] = event.text
             ts.pop('claude_account_preference', None)
+            ts.pop('codex_account_preference', None)
             if journal_root:
                 tgturns.session(journal_root, event.text, dict(ts, engine=engine, model=model,
                     effort=effort if effort is not None else config.get(f'engines.{engine}.effort')), chat_id,
@@ -2000,7 +2003,9 @@ def handle(update: dict, state: dict) -> None:
                     on_progress=lambda event: save_progress(event, working), cancel_key=key,
                     private=pv["scratch"] if pv else None,
                     **({'claude_account_preference': ts['claude_account_preference']}
-                       if engine == 'claude' and pv is None and ts.get('claude_account_preference') else {}))
+                       if engine == 'claude' and pv is None and ts.get('claude_account_preference') else {}),
+                    **({'codex_account_preference': ts['codex_account_preference']}
+                       if engine == 'codex' and pv is None and ts.get('codex_account_preference') else {}))
             finally:
                 if lease:
                     from herald import claude_accounts
@@ -2059,6 +2064,7 @@ def handle(update: dict, state: dict) -> None:
             ts["session_id"] = result.session_id or ts.get("session_id")
             if ts.get('session_id'):
                 ts.pop('claude_account_preference', None)
+                ts.pop('codex_account_preference', None)
             ts["turns"] = 1 if reason else ts.get("turns", 0) + 1
             ts.pop(limitresume.ATTEMPTS, None)
         elif result.cancelled:
@@ -2124,10 +2130,46 @@ _inflight_lock = threading.Lock()
 _inflight: set[int] = set()
 
 
+def _handle_codex_account(state, key, ts, chat_id, thread_id, wanted):
+    try:
+        rows = codex_accounts.accounts()
+        session = ts.get('session_id')
+        owner = codex_accounts.binding(session) if session else ts.get('codex_account_preference')
+        if not wanted:
+            lines = ['Codex accounts for this conversation:']
+            for row in rows:
+                current = owner == codex_accounts.identity(row)
+                pct = codex_accounts.pressure(row)
+                quota = f'{pct:g}% used in its fullest window' if pct is not None else row.get('error') or 'usage unavailable'
+                lines.append(f"{row['number']}. {row['name']} ({row.get('email') or 'waiting for sign-in'})"
+                             f"{' (current)' if current else ''}: {quota}")
+            lines.append('Use /account second (or its number or email) to choose. The model, thinking level and conversation stay the same.')
+            send(chat_id, '\n'.join(lines), thread_id, markup=False)
+            return
+        row = codex_accounts.target(rows, wanted)
+        changed = owner != codex_accounts.identity(row)
+        if session and changed:
+            codex_accounts.switch(session, owner, row)
+        elif not session:
+            ts['codex_account_preference'] = codex_accounts.identity(row)
+        limitresume.cancel(ts)
+        ts['last_ts'] = time.time()
+        _checkpoint(state)
+        send(chat_id, ('Selected Codex account ' if changed else 'Already using Codex account ') + row['name']
+             + '. Same model and thinking level. '
+             + ('The conversation continues on this account.' if session else 'Your next message starts on this account.'),
+             thread_id, markup=False)
+    except (codex_accounts.AccountError, OSError, RuntimeError, ValueError) as exc:
+        send(chat_id, 'Could not choose a Codex account: ' + str(exc), thread_id, markup=False)
+
+
 def _handle_account(state, key, ts, chat_id, thread_id, wanted, *, private=False):
     """Called under the topic lock, between model turns; never starts a model."""
     if private:
-        send(chat_id, 'Use /private off before choosing a Claude account.', thread_id)
+        send(chat_id, 'Use /private off before choosing an account.', thread_id)
+        return
+    if topicstatus.resolved(ts)[0] == 'codex' and codex_accounts.enabled():
+        _handle_codex_account(state, key, ts, chat_id, thread_id, wanted)
         return
     if topicstatus.resolved(ts)[0] != 'claude':
         send(chat_id, 'This topic uses another provider. Use /claude first, then /account.', thread_id)

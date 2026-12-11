@@ -219,8 +219,12 @@ def refresh(con, engine: str) -> dict:
         except BlockingIOError:
             raise UsageError(f"{engine} usage check is already running; retry shortly") from None
         try:
-            raw = think.subscription_usage(engine)
-            windows = {"claude": parse_claude, "codex": parse_codex, "kiro": parse_kiro}[engine](raw)
+            from . import codex_accounts
+            if engine == 'codex' and codex_accounts.enabled():
+                windows = codex_accounts.snapshot()['windows']
+            else:
+                raw = think.subscription_usage(engine)
+                windows = {"claude": parse_claude, "codex": parse_codex, "kiro": parse_kiro}[engine](raw)
             now = dt.datetime.now(config.tz()).timestamp()
             if any(w["resets_at"] is not None and w["resets_at"] <= now for w in windows):
                 raise UsageError(f"{engine} returned expired quota windows; no fresh reading saved")
@@ -394,6 +398,17 @@ def report(con, engines=None, *, force: bool = False, cached_only: bool = False)
                     failed |= account_failed
                 except (claude_accounts.AccountError, OSError, ValueError) as exc:
                     lines.append(f"claude: ERROR: {exc}")
+                    failed = True
+                continue
+        if engine == 'codex':
+            from . import codex_accounts
+            if codex_accounts.enabled():
+                try:
+                    text, account_failed = codex_accounts.report(cached_only=cached_only)
+                    lines.append(text)
+                    failed |= account_failed
+                except (codex_accounts.AccountError, OSError, ValueError) as exc:
+                    lines.append(f'codex: ERROR: {exc}')
                     failed = True
                 continue
         snapshot = _saved(con, "snapshot", engine)

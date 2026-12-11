@@ -362,6 +362,52 @@ the collector can open an idle window up to an hour after the target.
 
 ## Subscription usage
 
+### Multiple Codex subscriptions
+
+Keep the existing CLI login and add a second subscription in its own directory:
+
+```bash
+herald codex-account add second
+herald codex-account login second
+herald usage codex --refresh
+```
+
+The login command displays OpenAI's device sign-in link and a one-time code.
+In that ChatGPT account's Settings > Security, enable device-code sign-in
+before continuing. Sign in with the other ChatGPT account. To send the code to the
+current Telegram topic, use `herald codex-account login second --notify`.
+The login process must remain running until sign-in finishes. On Linux, keep
+it running beyond the turn with a user service:
+
+```bash
+systemd-run --user --collect --unit=herald-codex-login-second \
+  --setenv=HERALD_TELEGRAM_TOPIC -- "$(command -v herald)" codex-account login second --notify
+```
+
+If the code expires, run login again. Signing into an account that is already
+connected is rejected.
+
+Adding the profile enables `engines.codex.accounts.enabled`. The original
+login becomes `primary`.
+The additional login lives under `$HERALD_HOME/codex-accounts/second`.
+Both logins share Herald's configuration and conversation history, so either one
+can resume a conversation.
+
+In a Codex topic, `/account` lists account names and quotas. `/account second`
+selects that login while keeping the model, thinking level and conversation.
+New conversations choose an account with verified subscription capacity.
+Follow-ups prefer the previous account. To allow a quota-exhausted conversation
+to continue on another account at the next turn boundary, enable:
+
+```bash
+herald config set engines.codex.accounts.switching_enabled true
+```
+
+An active turn never switches accounts or providers. If an account runs out of
+quota during a turn, Herald pauses and offers to continue. Private sessions use the
+default login. `herald codex-account list --cached`
+reads saved public account metadata without contacting OpenAI.
+
 ### Multiple Claude subscriptions
 
 If you have added multiple subscription logins with

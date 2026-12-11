@@ -494,6 +494,18 @@ native interruption and terminates the process group if it does not finish.
 Unattended approval requests are declined. Commentary, final replies, tool
 progress, usage and phase timing feed the existing Telegram display and ledger.
 
+Codex can optionally use multiple subscription logins through
+`lib/herald/codex_accounts.py`. Each login has a separate native credential
+directory; public identity and quotas come from app-server metadata calls in
+`think.py`, never from auth-file reads. Profiles share native transcripts,
+thread locks and SQLite state so an account change can preserve the thread.
+Fresh work balances available accounts. Resumes prefer the last-used account;
+an explicit `/account` choice or opt-in quota switching can change it between
+turns without changing the model. Account selection is thread-local during
+launch, so concurrent topics cannot replace each other's login. The original
+CLI login, private sessions and single-account installs retain their existing
+behavior. Setup and usage commands are described in the operations guide.
+
 ## The ledger
 
 `ledger/` is the whole memory, and it lives in `$HERALD_HOME`.

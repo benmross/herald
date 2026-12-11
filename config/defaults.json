@@ -40,6 +40,12 @@
     "codex": {
       "_comment": "Model and effort null use the Codex CLI configuration. Sandbox and approval policy are native CLI settings; Herald guard hooks apply to all providers.",
       "cmd": "codex",
+      "accounts": {
+        "_comment": "Opt-in isolated native CLI logins with shared transcripts. Use herald codex-account add NAME and login NAME. Fresh conversations choose verified capacity. Existing threads prefer the last account; switching_enabled permits moving at quota between turns on the same model. /account can explicitly choose another login. Credentials are never read or copied by Herald.",
+        "enabled": false,
+        "switching_enabled": false,
+        "profiles": []
+      },
       "model": null,
       "effort": null,
       "sandbox": "danger-full-access",
@@ -238,6 +244,7 @@
       "~/.local/share/kiro-cli",
       "~/.config/google-agent",
       "$HERALD_HOME/secrets.json",
+      "$HERALD_HOME/codex-accounts",
       "$HERALD_HOME/browser/profile"
     ],
     "self_paths": [

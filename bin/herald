@@ -1098,6 +1098,38 @@ def cmd_constitution(args) -> int:
     return 0
 
 
+def cmd_codex_account(args) -> int:
+    """Manage isolated native subscription logins, never auth-file contents."""
+    from herald import codex_accounts
+    try:
+        if args.op == 'add':
+            row = codex_accounts.prepare(args.name)
+            print('Created Codex profile ' + row['name'] + '. Sign in with herald codex-account login ' + row['name'])
+            return 0
+        if args.op == 'login':
+            rows = [r for r in codex_accounts.configured() if r['name'] == args.name]
+            if len(rows) != 1:
+                raise codex_accounts.AccountError('Unknown Codex profile; add it first')
+            if rows[0].get('email'):
+                raise codex_accounts.AccountError('This profile is already enrolled; use a new profile for another login')
+            code = think_mod.codex_account_login(rows[0]['home'], notify_device=args.notify)
+            if code:
+                if args.notify:
+                    notify.tell('', 'The second Codex sign-in did not finish. Its existing account is unchanged; ask me to restart the sign-in when ready.')
+                return code
+            row = codex_accounts.finish_login(args.name)
+            print('Connected Codex account ' + row['name'] + ': ' + row['email'])
+            if args.notify:
+                notify.tell('', 'Your second Codex account is connected. New Codex work can use either subscription; /account lists them.')
+            return 0
+        text, failed = codex_accounts.report(cached_only=args.cached)
+        print(text)
+        return int(failed)
+    except (codex_accounts.AccountError, OSError, RuntimeError, ValueError) as exc:
+        print('Codex account setup: ' + str(exc), file=sys.stderr)
+        return 1
+
+
 def cmd_config(args) -> int:
     """Read or write one setting.
 
@@ -3010,6 +3042,18 @@ def main() -> int:
     mode.add_argument("--refresh", action="store_true", help="read fresh limits through the CLI")
     mode.add_argument("--cached", action="store_true", help="only read saved statistics")
     quota.set_defaults(fn=cmd_usage)
+
+    ac = sub.add_parser('codex-account', help='add, sign in and inspect isolated Codex subscription accounts')
+    ac_sub = ac.add_subparsers(dest='op', required=True)
+    listing = ac_sub.add_parser('list', help='show each account and its native subscription usage')
+    listing.add_argument('--cached', action='store_true', help='read saved public metadata only')
+    listing.set_defaults(fn=cmd_codex_account)
+    for op in ('add', 'login'):
+        action = ac_sub.add_parser(op, help='prepare an isolated account' if op == 'add' else 'sign in with the native CLI device-code flow and enroll this account')
+        action.add_argument('name', help='profile name, such as second')
+        if op == 'login':
+            action.add_argument('--notify', action='store_true', help='send the native one-time sign-in code to this Telegram topic without logging it')
+        action.set_defaults(fn=cmd_codex_account)
 
     ask = sub.add_parser("ask", help="ask a question or request consent in your Telegram topic")
     content = ask.add_mutually_exclusive_group(required=True)
