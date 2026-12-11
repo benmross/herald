@@ -495,7 +495,7 @@ Unattended approval requests are declined. Commentary, final replies, tool
 progress, usage and phase timing feed the existing Telegram display and ledger.
 Telegram sends Codex commentary separately from the editable list of steps.
 Both account adapters pass delivery acknowledgments back to the engine.
-Codex command descriptions come from local parsing without a second model call.
+Codex steps show the command preview. Claude steps use the supplied description when available.
 
 Optional settings separate workloads. `engines.cycle_engine` selects the
 provider for cycles without an explicit engine. In a forum's General topic,

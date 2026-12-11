@@ -1456,77 +1456,27 @@ def _nullable(prop: dict) -> dict:
     return prop
 
 
-def _command_description(command: str) -> str:
-    """Describe common actions without displaying arguments, SQL or scripts."""
-    try:
-        words = shlex.split(command)
-        if len(words) >= 3 and words[0].split("/")[-1] in ("sh", "bash", "zsh") and words[1] in ("-c", "-lc"):
-            command = words[2]
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        words = []
-        for word in lexer:
-            if word in (";", "&&", "||", "|", "&"):
-                if words and words[0] != "cd":
-                    break
-                words = []
-            elif words or not re.match(r"^[A-Za-z_]\w*=", word):
-                words.append(word)
-    except ValueError:
-        return "Run a shell script"
-    if not words:
-        return "Run a shell command"
-    tool = words[0].split("/")[-1]
-    args = words[1:]
-    if tool == "git" and args[:1] == ["-C"]:
-        args = args[2:]
-    action = args[0] if args else ""
-    if tool == "git":
-        return {"status": "Check repository status", "diff": "Review changes",
-                "log": "Read commit history", "show": "Inspect a commit",
-                "add": "Stage changes", "commit": "Commit changes", "push": "Push commits",
-                "fetch": "Fetch repository updates"}.get(action, "Run Git")
-    if tool == "herald":
-        return {"db": "Query the ledger", "search": "Search the ledger",
-                "context": "Read topic notes", "usage": "Check subscription usage",
-                "browse": "Browse the web", "exa": "Look up web sources",
-                "telegram": "Inspect Telegram activity", "test": "Run Herald tests",
-                "check": "Check Herald", "collect": "Refresh sources",
-                "config": "Update settings" if args[1:2] == ["set"] else "Read settings",
-                "restart": "Request a service restart", "notify": "Send a notification",
-                "devices": "Manage device claims"}.get(action, "Run a Herald command")
-    if tool.startswith("python"):
-        return "Run tests" if args[:2] in (["-m", "unittest"], ["-m", "pytest"]) else "Run a Python script"
-    if tool in ("cat", "head", "tail", "less", "sed"):
-        if tool == "sed" and any(a.startswith("-i") for a in args):
-            return "Edit a file"
-        name = args[-1].split("/")[-1] if args else ""
-        return "Read " + name if re.fullmatch(r"[\w.-]{1,60}", name) else "Read file contents"
-    if tool in ("rg", "grep", "find", "fd"):
-        return "Search files"
-    if re.fullmatch(r"[\w.+-]{1,40}", tool):
-        return {"ls": "List files", "pwd": "Check the working directory",
-                "ssh": "Run a remote command", "pytest": "Run tests",
-                "apply_patch": "Edit files", "curl": "Fetch web content",
-                "mkdir": "Create a directory", "echo": "Print text",
-                "date": "Check the time"}.get(tool, "Run " + tool)
-    return "Run a shell command"
-
-
 def _codex_item_summary(item: dict) -> tuple[str, str]:
-    """Keep the tool name for timing and show the action on Telegram."""
+    """(tool name, one-line summary) for a Codex stream item, in the same
+    shape `_tool_summary` gives a Claude tool_use block, so the progress
+    display and the run_phases table read the same for both engines."""
     kind = item.get("type") or "tool"
     if kind == "command_execution":
-        return "Bash", _command_description(str(item.get("command") or ""))
+        cmd = str(item.get("command") or "")
+        # Codex wraps every command as `/bin/bash -lc '<cmd>'`; the wrapper
+        # is noise in a progress line.
+        if cmd.startswith("/bin/bash -lc "):
+            cmd = cmd[len("/bin/bash -lc "):].strip("'")
+        name, val = "Bash", cmd
     elif kind == "file_change":
         paths = [c.get("path", "") for c in item.get("changes") or []
                  if isinstance(c, dict)]
-        name, val = "Edit", ", ".join(Path(p).name for p in paths if p)
+        name, val = "Edit", ", ".join(p for p in paths if p)
     elif kind == "mcp_tool_call":
         name = f"mcp__{item.get('server', '')}__{item.get('tool', '')}"
-        return name, "Use " + str(item.get("tool") or "a connected tool").replace("_", " ")
+        val = json.dumps(item.get("arguments") or {}) if item.get("arguments") else ""
     elif kind == "web_search":
-        return "WebSearch", "Search the web"
+        name, val = "WebSearch", str(item.get("query") or "")
     else:
         name, val = kind, ""
     if len(val) > 60:

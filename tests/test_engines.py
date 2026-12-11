@@ -71,7 +71,7 @@ class CodexStreamTests(unittest.TestCase):
         kinds = [p.kind for p in seen]
         self.assertEqual(kinds, ["session", "text", "tool", "tool_done", "text"])
         self.assertEqual(seen[0].text, THREAD['thread_id'])
-        self.assertEqual(seen[2].text, "Print text")
+        self.assertEqual(seen[2].text, "Bash: echo probe-ok && pwd")
         self.assertEqual(seen[2].tool, "item_1")
         self.assertEqual((seen[3].tool, seen[3].text), ("item_1", "ok"))
         tools = [p for p in state["phases"] if p["kind"] == "tool"]
@@ -80,15 +80,13 @@ class CodexStreamTests(unittest.TestCase):
         # The final message is the answer, not the narration before the tool.
         self.assertEqual(json.loads(state["payload"]["result"])["n"], 7)
 
-    def test_command_labels_and_failed_steps(self):
-        for command, label in [
-            ('/bin/bash -lc "herald db select"', 'Query the ledger'),
-            ("cd repo && git status -sb", "Check repository status"),
-            ("PYTHONPATH=lib venv/bin/python -m unittest tests", "Run tests"),
-            ("cat docs/architecture.md", "Read architecture.md"),
-            ("python3 - <<'PY'\nprint(42)\nPY", "Run a Python script"),
-        ]:
-            self.assertEqual(think._command_description(command), label)
+    def test_command_previews_keep_arguments_and_limit_length(self):
+        for command in ("cd repo && git status -sb", "rg -n pattern " + "x" * 70):
+            name, preview = think._codex_item_summary({"type": "command_execution", "command": command})
+            self.assertEqual(name, "Bash")
+            self.assertEqual(preview, "Bash: " + (command if len(command) <= 60 else command[:57] + "..."))
+
+    def test_failed_steps(self):
         for failure in ({"exitCode": 1}, {"exit_code": 2}, {"status": "failed"}):
             seen = []
             item = {"id": "test", "type": "command_execution", "command": "git status"}
