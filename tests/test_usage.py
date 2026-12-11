@@ -43,6 +43,14 @@ class Parsers(unittest.TestCase):
         self.assertEqual(session['resets_at'], int(NOW.replace(hour=22, minute=20).timestamp()))
         self.assertEqual(week['resets_at'], int(NOW.replace(day=23, hour=11, minute=0).timestamp()))
 
+    def test_reset_with_elapsed_window_progress(self):
+        for elapsed in ("1h 30m", "2h", "5m"):
+            screen = SCREEN.replace("10:20pm (UTC)", f"10:20pm (UTC) · {elapsed} of 5h")
+            screen = screen.replace("11am (UTC)", "11am (UTC) · day 1 of 7")
+            self.assertEqual(usage.parse_claude(screen, NOW), usage.parse_claude(SCREEN, NOW))
+        with self.assertRaises(usage.UsageParseError):
+            usage.parse_claude(screen.replace("day 1 of 7", "unknown"), NOW)
+
     def test_session_not_started_between_windows(self):
         for idle in ("   0% used\n", ""):
             screen = SCREEN.replace("   ██████                                             12% used\n   Resets 10:20pm (UTC)\n", idle)

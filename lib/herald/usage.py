@@ -48,7 +48,9 @@ def _excerpt(block: str) -> str:
 
 def _reset(text: str, now: dt.datetime) -> int:
     """Known CLI reset formats only. Refuse ambiguous or changed formats."""
-    text = text.strip()
+    # Claude may append elapsed window progress after the reset timezone.
+    text = re.sub(r"\s+·\s+(?:(?:\d+h(?: \d+m)?|\d+m) of 5h|day [1-7] of 7)$",
+                  "", text.strip())
     zone = re.search(r"\s*\(([^)]+)\)$", text)
     if zone:
         try:
