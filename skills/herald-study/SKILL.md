@@ -1,14 +1,14 @@
 ---
 name: herald-study
-description: Teach and quiz the user on any subject through Telegram quizzes that run without a model call per answer. Use when they ask to be quizzed, tested, drilled or reviewed on a course or topic, want practice before an exam or quiz, send practice material and ask for questions from it, or when a message begins "[The quiz engine wrote this message" (a finished quiz to assess, or one answer to check). Also use before offering a quiz. Never start one they did not ask for; offering is fine.
+description: Teach and quiz the user on any subject through quizzes (on Telegram or in the app) that run without a model call per answer. Use when they ask to be quizzed, tested, drilled or reviewed on a course or topic, want practice before an exam or quiz, send practice material and ask for questions from it, or when a message begins "[The quiz engine wrote this message" (a finished quiz to assess, or one answer to check). Also use before offering a quiz. Never start one they did not ask for; offering is fine.
 ---
 
 # Quizzes
 
 A quiz is one JSON set, written once by a session and delivered by the
-Telegram bridge. Taps and typed answers in that topic are checked by
+conversation core to the topic's surface. Taps and typed answers in that topic are checked by
 `lib/herald/study.py` against what the set already holds, so answering costs no
-model round trip. When the set ends, the bridge sends this topic's session the
+model round trip. When the set ends, the core sends this topic's session the
 transcript in one turn to assess. Read the module's docstring for the design.
 
 **Offer, do not start.** The user can always ask for a quiz. Offering one
