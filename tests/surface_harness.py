@@ -196,6 +196,29 @@ class FakeSurface(Surface):
         return [out.markdown for _, out in self.sent]
 
 
+def reset_core(test, state: dict | None = None):
+    """Give the conversation core a clean slate for one test (it is a module,
+    so what one test leaves in it would otherwise reach the next): no private
+    sessions, recovered turns, locks, held albums or split pastes."""
+    from herald.conversation import core
+    for name in ("_private", "_running_turns", "_topic_locks", "_albums", "_splits",
+                 "_topic_name_retry"):
+        getattr(core, name).clear()
+    for name in ("_ingress_private", "_recovered_ids"):
+        getattr(core, name).clear()
+    core._running[:] = []
+    previous = core.state
+    core.state = state
+
+    def restore():
+        for name in ("_private", "_running_turns", "_topic_locks", "_albums", "_splits",
+                     "_topic_name_retry", "_ingress_private", "_recovered_ids"):
+            getattr(core, name).clear()
+        core.state = previous
+    test.addCleanup(restore)
+    return core
+
+
 def tgtext_html(markdown: str) -> str:
     """What the Telegram surface sends for a Markdown body."""
     from herald import tgtext
