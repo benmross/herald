@@ -165,6 +165,25 @@ class ATurn(Fixture):
         self.assertEqual(self.fake.events[-1].data["state"], "failed")
 
 
+class Ingest(Fixture):
+    def test_an_arrival_is_announced_then_handled(self):
+        class Inline:
+            """Dispatch on this thread, so nothing outlives the test's database."""
+            def __init__(self, target, args=(), daemon=None, **kw):
+                self.target, self.args = target, args
+
+            def start(self):
+                self.target(*self.args)
+
+        inbound = harness.message("/help", surface="fake", chat="fake", thread=5, mid=41, general=False)
+        with mock.patch.object(core.threading, "Thread", Inline), \
+             mock.patch.object(core, "_maybe_restart", lambda: None):
+            self.assertTrue(core.ingest(inbound))
+        received = [e for e in self.fake.events if e.type == "input.received"]
+        self.assertEqual((received[0].data, received[0].turn), ({"message": [41]}, None))
+        self.assertTrue(self.fake.sent, "/help is answered without a turn")
+
+
 class Steering(Fixture):
     def test_a_steered_message_is_a_state_not_a_reply(self):
         live = core.Working(ADDRESS, surface=self.fake, turn="turn-1")

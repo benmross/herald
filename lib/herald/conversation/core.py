@@ -2065,7 +2065,7 @@ def ingest(inbound: Inbound) -> bool:
     if inbound.owner and inbound.kind == "message" and inbound.message_ids:
         live = _live_turns.get(inbound.key)
         emit(inbound.address, "input.received", live.turn if live else None,
-             message=list(inbound.message_ids), turn=live.turn if live else None)
+             message=list(inbound.message_ids))
     threading.Thread(target=_dispatch, args=(inbound, state), daemon=True).start()
     return True
 

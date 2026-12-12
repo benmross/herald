@@ -388,7 +388,7 @@ class Capabilities:
 #:   thinking          seconds, tokens, text
 #:   agent.started     id, description
 #:   agent.finished    id, state (done|stopped|ended), report
-#:   input.received    message (id), turn (the running turn or None)
+#:   input.received    message (ids); the event's turn is the running turn, or None
 #:   input.steered     message (id), step (steps the turn had taken), after (what it was doing)
 #:   request           message (id), kind (question|approval|choice), prompt, options [{text, data}]
 #:   request.resolved  message (id), data, answer
