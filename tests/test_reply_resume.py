@@ -34,7 +34,7 @@ from herald.conversation import core  # noqa: E402
 class ReplyResume(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tg = core
+        cls.tg = harness.Conversation()
 
     def setUp(self):
         harness.reset_core(self)

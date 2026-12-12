@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from herald import codex_accounts as ca, config, think
+import surface_harness as harness
 
 
 def reading(row, pct=10):
@@ -205,6 +206,6 @@ class TelegramCodexAccounts(unittest.TestCase):
     def test_private_selection_and_listing_do_not_touch_bindings(self):
         import test_reply_resume as reply
         with mock.patch.object(ca,'binding') as binding:
-            self.tg._handle_account(self.state,reply.KEY,self.ts,reply.CHAT,reply.TOPIC,'second',private=True)
+            self.tg._handle_account(self.state,reply.KEY,self.ts,harness.Address('telegram',reply.CHAT,reply.TOPIC),'second',private=True)
             binding.assert_not_called()
         self.assertIn('/private off',self.sent[-1])

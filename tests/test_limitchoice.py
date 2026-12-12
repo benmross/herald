@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 from herald import limitchoice
+import surface_harness as harness
 import test_reply_resume as reply
 
 KEY, CHAT, TOPIC = reply.KEY, reply.CHAT, reply.TOPIC
@@ -95,7 +96,7 @@ class Choices(unittest.TestCase):
               "message": {"message_id": mid or record["message_id"], "text": "Limit card",
                           "chat": {"id": CHAT}, "message_thread_id": TOPIC}}
         with mock.patch.object(self.tg, "_checkpoint"):
-            self.tg._handle_limit_callback({"callback_query": cq}, self.state)
+            self.tg._handle_limit_callback(harness.inbound({"callback_query": cq}), self.state)
         return cq
 
     def test_switch_continues_saved_work_on_other_default_in_both_directions(self):
@@ -132,7 +133,7 @@ class Choices(unittest.TestCase):
                 mock.patch.object(self.tg.think, "resolve_engine", side_effect=lambda e: e):
             self.tg._run_limit_resume(self.state, KEY, record)
             self.tg._run_limit_resume(self.state, KEY, record)
-            self.tg._handle_limit_callback({"callback_query": cq}, self.state)
+            self.tg._handle_limit_callback(harness.inbound({"callback_query": cq}), self.state)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.calls[-1]["resume"], "stopped")
         self.assertEqual(self.calls[-1]["engine"], "claude")
@@ -205,7 +206,7 @@ class Choices(unittest.TestCase):
         cq = self.tap("stop")
         self.assertNotIn(self.tg.limitresume.KEY, ts)
         with mock.patch.object(self.tg, "handle") as run:
-            self.tg._handle_limit_callback({"callback_query": cq}, self.state)
+            self.tg._handle_limit_callback(harness.inbound({"callback_query": cq}), self.state)
         run.assert_not_called()
         self.limited()
         self.say("something else")

@@ -196,6 +196,43 @@ class FakeSurface(Surface):
         return [out.markdown for _, out in self.sent]
 
 
+class Conversation:
+    """The conversation package seen as one namespace, as the bridge module
+    used to be: reading a name finds it in core, limits, pickers, working,
+    commands or prompts; patching it (mock.patch.object) replaces it in every
+    one of those modules that holds that same object, so a patch reaches the
+    callers in each, and stopping the patch restores them all."""
+
+    __slots__ = ("_modules",)
+
+    def __init__(self):
+        from herald.conversation import commands, core, limits, pickers, prompts, working
+        object.__setattr__(self, "_modules", (core, limits, pickers, working, commands, prompts))
+
+    @property
+    def __dict__(self):
+        merged = {}
+        for module in reversed(self._modules):
+            merged.update(module.__dict__)
+        return merged
+
+    def __getattr__(self, name):
+        for module in self._modules:
+            if name in module.__dict__:
+                return module.__dict__[name]
+        raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        holders = [m for m in self._modules if name in m.__dict__]
+        if not holders:
+            setattr(self._modules[0], name, value)
+            return
+        current = holders[0].__dict__[name]
+        for module in holders:
+            if module.__dict__[name] is current:
+                setattr(module, name, value)
+
+
 def reset_core(test, state: dict | None = None):
     """Give the conversation core a clean slate for one test (it is a module,
     so what one test leaves in it would otherwise reach the next): no private

@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 import test_reply_resume as reply
+import surface_harness as harness
 from herald import claude_accounts, limitchoice, limitresume
 
 KEY,CHAT,TOPIC=reply.KEY,reply.CHAT,reply.TOPIC
@@ -51,7 +52,7 @@ class AccountChoices(unittest.TestCase):
         cq={'id':'tap','from':{'id':42},'data':f"limit:{record['token']}:{action}",
             'message':{'message_id':record['message_id'],'text':record['text'],
                        'chat':{'id':CHAT},'message_thread_id':TOPIC}}
-        self.tg._handle_limit_callback({'callback_query':cq},self.state)
+        self.tg._handle_limit_callback(harness.inbound({'callback_query':cq}),self.state)
 
     def run_due(self):
         record=self.state['threads'][KEY][limitresume.KEY]
@@ -162,8 +163,8 @@ class AccountChoices(unittest.TestCase):
         ts=self.limited();card=ts[limitchoice.KEY]
         def replied(*a,**k):
             with mock.patch.object(self.tg,'_handle_usage'):
-                self.tg._dispatch({'update_id':900,'message':{'message_id':900,'chat':{'id':CHAT},
-                    'message_thread_id':TOPIC,'from':{'id':42},'text':'/usage'}},self.state)
+                self.tg._dispatch(harness.inbound({'update_id':900,'message':{'message_id':900,'chat':{'id':CHAT},
+                    'message_thread_id':TOPIC,'from':{'id':42},'text':'/usage'}}),self.state)
             return self.inspection
         with mock.patch.object(limitchoice,'account_plan',side_effect=replied), \
              mock.patch.object(self.tg.time,'time',return_value=card['default_at']+1):
@@ -187,13 +188,13 @@ class AccountChoices(unittest.TestCase):
 
     def test_the_user_gets_a_full_minute_after_slow_card_delivery(self):
         clock=[time.time()]
-        original_api=self.tg.api
+        original_api=self.surface.api
         def slow(method,**kwargs):
             if method=='sendMessage' and 'This task is paused.' in kwargs.get('text',''):
                 clock[0]+=25
             return original_api(method,**kwargs)
         with mock.patch.object(self.tg.time,'time',side_effect=lambda:clock[0]), \
-             mock.patch.object(self.tg,'api',side_effect=slow):
+             mock.patch.object(self.surface,'api',side_effect=slow):
             ts=self.limited()
         self.assertAlmostEqual(ts[limitchoice.KEY]['default_at'],clock[0]+60)
 

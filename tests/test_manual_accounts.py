@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 import test_reply_resume as reply
+import surface_harness as harness
 from test_claude_accounts import account
 from herald import claude_accounts as ca, config, think
 
@@ -104,7 +105,7 @@ class ManualAccounts(unittest.TestCase):
             ca.select(None, 'opus', preferred=preference)
 
     def test_private_other_provider_disabled_routing_and_strangers_cannot_move(self):
-        self.tg._handle_account(self.state, reply.KEY, self.ts, reply.CHAT, reply.TOPIC, '2', private=True)
+        self.tg._handle_account(self.state, reply.KEY, self.ts, harness.Address('telegram', reply.CHAT, reply.TOPIC), '2', private=True)
         self.assertIn('/private off', self.sent[-1])
         self.ts['engine'] = 'codex'
         self.say('/account 2')
@@ -113,8 +114,8 @@ class ManualAccounts(unittest.TestCase):
         with mock.patch.object(ca, 'enabled', return_value=False):
             self.say('/account 2')
         self.assertIn('not enabled', self.sent[-1])
-        self.tg.handle({'message': {'chat': {'id': reply.CHAT}, 'from': {'id': 99},
-                                   'message_thread_id': reply.TOPIC, 'text': '/account 2'}}, self.state)
+        self.tg.handle(harness.inbound({'message': {'chat': {'id': reply.CHAT}, 'from': {'id': 99},
+                                   'message_thread_id': reply.TOPIC, 'text': '/account 2'}}), self.state)
         self.assertEqual(ca.binding('native'), ca.identity(self.rows[0]))
 
     def test_launcher_uses_preference_and_binds_native_session(self):
