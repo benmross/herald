@@ -1,34 +1,34 @@
 """The App API: HTTPS on the tailnet for the iPhone and Mac apps.
 
-Every request carries a device token (`Authorization: Bearer`). Only listed
-source addresses are served at all (`surfaces.app.devices`, address -> device
-name), and the first token a device presents pins its SHA-256 digest in
-chat.db; a different token from that address is refused from then on. A
-browser request (any `Origin` header) is refused, so a page on the tailnet
-cannot ride a cookie or a cached token.
+Every request carries a device token (`Authorization: Bearer`) whose SHA-256
+is pinned in chat.db (pairing.py). With `surfaces.app.devices` set (address ->
+device name), only those addresses are served at all and each pins the first
+token it presents; without it, any tailnet address may connect and a device
+pairs with a one-time code (`herald app pair`, `POST /v1/pair`). A browser
+request (any `Origin` header) is refused, so a page on the tailnet cannot ride
+a cookie or a cached token.
 
-The endpoints and JSON shapes are those of docs/NATIVE.md in the app's
-repository, so app 3.0 needs no change. New: `GET /v1/events` returns a
-conversation's turn events, and the stream carries them as `turn_event`
-(clients ignore types they do not know).
+The endpoints and JSON shapes of app 3.0 are unchanged. Added for the timeline
+client (docs/app.md): turn events (`GET /v1/events`, stream `turn_event`),
+pairing, `GET /v1/context`, `/v1/usage`, `/v1/models`, `POST /v1/session`,
+the inbox (`GET /v1/inbox`, `PATCH /v1/inbox/<id>`, stream `inbox`), and
+queued sends (`queue: true`, `DELETE /v1/queue/<id>`, stream `queue`).
+Clients ignore stream types they do not know.
 
 Never log message text, tokens or secrets; failures are logged by type only.
 """
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import os
 import re
-import sqlite3
 import ssl
 import sys
-import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import pairing
 from .store import MEMORY_UPLOAD, NotFound, api_chat
 
 MAX_DISK_UPLOAD = 1024 ** 3
@@ -41,30 +41,12 @@ def log(*parts):
 
 # ------------------------------------------------------------- device access
 def chat_db(root: Path):
-    c = sqlite3.connect(str(root / "chat.db"), timeout=10)
-    c.execute("CREATE TABLE IF NOT EXISTS devices(name PRIMARY KEY, digest)")
-    return c
-
-
-_auth_lock = threading.Lock()
+    return pairing.connect(root)
 
 
 def authorize(root: Path, ip: str, token: str, devices: dict):
-    """The device name for this source address and token, or None. The first
-    token a device presents pins its digest."""
-    device = (devices or {}).get(ip)
-    if not device or not re.fullmatch("[a-f0-9]{64}", token or ""):
-        return None
-    digest = hashlib.sha256(token.encode()).hexdigest()
-    with _auth_lock:
-        c = chat_db(root)
-        try:
-            with c:
-                c.execute("INSERT OR IGNORE INTO devices VALUES (?,?)", (device, digest))
-                pinned = c.execute("SELECT digest FROM devices WHERE name=?", (device,)).fetchone()[0]
-        finally:
-            c.close()
-    return device if hmac.compare_digest(pinned, digest) else None
+    """The device name for this source address and token, or None."""
+    return pairing.authorize(root, ip, token, devices)
 
 
 def stream_file(handler, meta, data, path, *, disposition=True):
@@ -159,12 +141,35 @@ class AppHandler(BaseHTTPRequestHandler):
     def do_PATCH(self):
         self.dispatch("PATCH")
 
+    def do_DELETE(self):
+        self.dispatch("DELETE")
+
+    def pair(self):
+        """POST /v1/pair {code, name, token}: no Authorization header."""
+        if "Origin" in self.headers:
+            self.close_connection = True
+            return self.reply(403, {"error": "forbidden"})
+        body = self.body()
+        sf = self.surface
+        try:
+            device = pairing.redeem(sf.root, str(body.get("code") or ""), str(body.get("token") or ""),
+                                    body.get("name") or None)
+        except pairing.PairError as exc:
+            log("pairing refused", exc.status)
+            return self.reply(exc.status, {"error": str(exc),
+                                           **({"retry_after": exc.retry_after} if exc.retry_after else {})})
+        log("paired a device")
+        return self.reply(200, {"device": device, "bootstrap": sf.bootstrap(device)})
+
     def dispatch(self, verb: str):
         drained = False
         try:
             self.connection.settimeout(120)
             url = urllib.parse.urlsplit(self.path)
             query = urllib.parse.parse_qs(url.query)
+            if verb == "POST" and url.path.rstrip("/") == "/v1/pair":
+                drained = True
+                return self.pair()
             device = self.device(query)
             if not device:
                 self.close_connection = True
@@ -177,7 +182,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 return self.stream(int((query.get("since") or ["0"])[-1] or 0))
             if verb == "GET" and path.startswith("/v1/file/"):
                 return self.file(path[len("/v1/file/"):])
-            body = self.body() if verb in ("POST", "PATCH") else {}
+            body = self.body() if verb in ("POST", "PATCH", "DELETE") else {}
             drained = True
             self.reply(200, self.route(verb, path, query, body, device))
         except (NotFound, KeyError):
@@ -214,9 +219,29 @@ class AppHandler(BaseHTTPRequestHandler):
             files = body.get("files") or []
             if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
                 raise ValueError("files")
+            if body.get("queue"):
+                return sf.send_or_queue(int(body.get("thread") or 0), str(body.get("text") or ""),
+                                        reply_to=body.get("reply_to"), files=files)
             sent = sf.receive(int(body.get("thread") or 0), str(body.get("text") or ""),
                               reply_to=body.get("reply_to"), files=files)
             return {"message": sent[0], "messages": sent}
+        if verb == "DELETE" and path.startswith("/v1/queue/"):
+            return {"ok": True, "removed": sf.unqueue(int(path.rsplit("/", 1)[1]))}
+        if verb == "GET" and path == "/v1/context":
+            return sf.context(int(q("thread", "0") or 0))
+        if verb == "GET" and path == "/v1/usage":
+            return sf.usage(cached=q("cached", "") in ("1", "true", "yes"))
+        if verb == "GET" and path == "/v1/models":
+            return sf.models()
+        if verb == "POST" and path == "/v1/session":
+            return sf.session_control(int(body.get("thread") or 0), body)
+        if verb == "GET" and path == "/v1/inbox":
+            before = q("before")
+            return {"items": s.inbox(int(before) if before not in (None, "") else None,
+                                     int(q("limit", "50") or 50)),
+                    "needs_you": s.needs_you()}
+        if verb == "PATCH" and path.startswith("/v1/inbox/"):
+            return {"item": s.patch_inbox(int(path.rsplit("/", 1)[1]), str(body.get("state") or ""))}
         if verb == "POST" and path == "/v1/tap":
             sf.receive_tap(int(body["message_id"]), str(body["data"]))
             return {"ok": True}
@@ -326,7 +351,11 @@ class AppServer(ThreadingHTTPServer):
     context = None
     allowed = None          # callable -> {ip: device}
 
+    admits = None           # callable ip -> bool (the surface's rule)
+
     def verify_request(self, request, address):
+        if self.admits is not None:
+            return bool(self.admits(address[0]))
         return address[0] in (self.allowed() if self.allowed else {})
 
     def get_request(self):

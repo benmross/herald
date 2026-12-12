@@ -45,7 +45,7 @@ from ... import config, tgtext
 from ..base import Surface
 from ..model import (Address, AgentProgress, Attachment, Callback, Capabilities, Inbound, Location,
                      MessageRef, Outbound, Progress, ReplyTo, SurfaceError, TurnEvent)
-from . import apns, server
+from . import apns, pairing, server
 from .store import GENERAL, NotFound, Store, html_to_plain
 
 NAME = "app"
@@ -71,6 +71,23 @@ def _buttons(rows):
     out = [[{"text": b.text, **({"url": b.url} if b.url else {"callback_data": b.data})} for b in row]
            for row in rows]
     return [r for r in out if r] or None
+
+
+def _request_kind(out: Outbound) -> str:
+    datas = [b.data or "" for row in out.buttons or [] for b in row]
+    return ("approval" if any(d.startswith(("approve:", "deny:")) for d in datas) else
+            "question" if any(d.startswith("question:") for d in datas) else "choice")
+
+
+def _inbox(out: Outbound):
+    """(kind, title) when a message belongs in the inbox: anything delivered
+    unprompted (surfaces.deliver and notify mark it), and every question or
+    approval, wherever it was asked. None for a conversation's own messages."""
+    if out.kind == "request" and out.buttons and _request_kind(out) in ("approval", "question"):
+        return ("request", None)
+    if out.extra.get("inbox"):
+        return ("request" if out.kind == "request" and out.buttons else "notice", None)
+    return None
 
 
 def render(out: Outbound) -> tuple[str, str, str | None]:
@@ -146,11 +163,16 @@ class AppSurface(Surface):
         return (pathlib.Path(os.path.expanduser(str(setting("tls_cert") or run / "server.crt"))),
                 pathlib.Path(os.path.expanduser(str(setting("tls_key") or run / "server.key"))))
 
+    def admits(self, ip: str) -> bool:
+        """Whether a connection from `ip` gets a TLS handshake at all. With
+        `devices` set, only those addresses (as before pairing codes). Without
+        it, any tailnet address: a device then needs a token paired by code."""
+        devices = self.devices()
+        return ip in devices if devices else pairing.tailnet(ip)
+
     def ready(self) -> str | None:
         if not setting("host"):
-            return "surfaces.app.host is not set (the tailnet address to serve on)"
-        if not self.devices():
-            return "surfaces.app.devices is empty (address -> device name of each paired device)"
+            return "surfaces.app.host is not set (the tailnet address to serve on; `herald app setup`)"
         if setting("tls", True):
             cert, key = self._tls_paths()
             if not (cert.is_file() and key.is_file()):
@@ -361,7 +383,7 @@ class AppSurface(Surface):
             private = self._sync_private(address) if self.serving else False
             m = store.bot_send(self._thread(address), text_html=text_html, plain=plain, markdown=markdown,
                                kind=out.kind, turn=out.turn, buttons=_buttons(out.buttons),
-                               reply_to=out.reply_to, private=private)
+                               reply_to=out.reply_to, private=private, inbox=_inbox(out))
         except NotFound as exc:
             raise SurfaceError("no such conversation in the app") from exc
         except ValueError as exc:
@@ -374,9 +396,7 @@ class AppSurface(Surface):
     def _request_event(self, store, address: Address, message_id, out: Outbound, private: bool) -> None:
         """Something that needs the person, for the timeline's request cards
         (the core emits request.resolved when it is answered)."""
-        datas = [b.data or "" for row in out.buttons for b in row]
-        kind = ("approval" if any(d.startswith(("approve:", "deny:")) for d in datas) else
-                "question" if any(d.startswith("question:") for d in datas) else "choice")
+        kind = _request_kind(out)
         try:
             store.turn_event(self._thread(address), {
                 "type": "request", "turn": out.turn, "at": time.time(),
@@ -439,15 +459,36 @@ class AppSurface(Surface):
                 raise SurfaceError("A private conversation's files are held by the running app surface only.")
             meta = store.save_file(data, path.name, mime, private=private,
                                    kind={"photo": "photo", "video": "video"}.get(kind, "document"))
+            inbox = ("file", path.name) if out is not None and out.extra.get("inbox") else None
             m = store.bot_send(self._thread(address), text_html=html.escape(caption or "", quote=False),
-                               plain=caption or "", markdown=None,
+                               plain=caption or "", markdown=caption or None,
                                kind=out.kind if out and out.kind != "system" else "notice",
                                turn=out.turn if out else None, buttons=_buttons(out.buttons if out else None),
-                               files=[meta["file_id"]], private=private)
+                               files=[meta["file_id"]], private=private, inbox=inbox)
         except NotFound as exc:
             raise SurfaceError("no such conversation in the app") from exc
         self._log("out", "send_file", address, m["id"], caption, extra={"file": path.name})
+        if self.serving:
+            self._file_event(address, path, meta, private)
         return [MessageRef(address, m["id"])]
+
+    def _file_event(self, address: Address, path, meta: dict, private: bool) -> None:
+        """A file sent into a conversation is one of its outputs, and part of
+        the turn running there, if any."""
+        turn = None
+        try:
+            from ...conversation import core as core_mod
+            live = core_mod._live_turns.get(address.key)
+            turn = live.turn if live is not None else None
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.store.turn_event(self._thread(address), {
+                "type": "files", "turn": turn, "at": time.time(),
+                "data": {"path": str(path), "action": "sent", "file_id": meta["file_id"],
+                         "name": meta["name"]}}, private=private)
+        except Exception as exc:  # noqa: BLE001 -- the file itself landed
+            print(f"app: file event not stored ({type(exc).__name__})", file=sys.stderr)
 
     def typing(self, address: Address) -> None:
         if self.serving:
@@ -518,6 +559,10 @@ class AppSurface(Surface):
     def turn_done(self, address: Address, turn: str, state: str) -> None:
         if self.serving and turn:
             self.store.turn_finished(self._thread(address), turn, state)
+            # Messages queued behind this turn go now (from a thread of their
+            # own: the turn's thread still holds the conversation's lock).
+            threading.Thread(target=self._flush_when_free, args=(self._thread(address),),
+                             name="app-queue", daemon=True).start()
 
     def tool_detail(self, address: Address, turn: str, detail: str) -> None:
         if self.serving:
@@ -640,9 +685,122 @@ class AppSurface(Surface):
         m, qid = self.store.tap(message_id, data)
         address = self._address(m["thread"])
         ref = MessageRef(address, m["id"])
+        label = next((b.get("text") for row in m.get("buttons") or [] for b in row
+                      if b.get("callback_data") == data), None)
         self._hand(Inbound(kind="callback", address=address, owner=True, ref=ref,
-                           callback=Callback(qid, data, ref, m.get("plain") or "", {}),
+                           callback=Callback(qid, data, ref, m.get("plain") or "", {"label": label}),
                            uid=f"app-tap:{qid}"))
+        self.store.inbox_done(m["id"])
+
+    # -- the context panel, session controls and queued sends ----------------------
+    def _need_core(self):
+        if self.core is None:
+            raise server.Refused()
+        return self.core
+
+    def context(self, thread: int) -> dict:
+        """GET /v1/context: the session (from the core) and what this
+        conversation's turn events say about its requests, outputs, plan and
+        agents (from the store)."""
+        store = self.store
+        if not store.topic(thread):
+            raise NotFound(thread)
+        address = self._address(thread)
+        info = dict(self._need_core().context(address))
+        events = store.recent_turn_events(thread, ("files", "todos", "agent.started", "agent.finished",
+                                                   "request", "request.resolved"))
+        resolved = {e["data"].get("message") for e in events if e["event"] == "request.resolved"}
+        requests = []
+        for e in events:
+            if e["event"] != "request" or e["data"].get("message") in resolved:
+                continue
+            m = store.message(e["data"].get("message") or 0)
+            if m and m.get("buttons") and not m.get("deleted"):
+                requests.append({**e["data"], "turn": e["turn"], "at": e["at"]})
+        outputs = [{"path": e["data"].get("path"), "action": e["data"].get("action"), "turn": e["turn"],
+                    "at": e["at"], **({"file_id": e["data"]["file_id"]} if e["data"].get("file_id") else {})}
+                   for e in events if e["event"] == "files"]
+        todos = info.pop("todos", None)
+        if todos is None:
+            last = [e for e in events if e["event"] == "todos" and not e["data"].get("agent")]
+            todos = last[-1]["data"].get("items") or [] if last else []
+        last_turn = (info.get("running") or {}).get("turn") or next(
+            (e["turn"] for e in reversed(events) if e["event"].startswith("agent.")), None)
+        agents: dict = {}
+        for e in events:
+            if not e["event"].startswith("agent.") or e["turn"] != last_turn:
+                continue
+            a = agents.setdefault(e["data"].get("id"), {"id": e["data"].get("id"), "description": "",
+                                                        "state": "running"})
+            if e["event"] == "agent.started":
+                a["description"] = e["data"].get("description") or a["description"]
+            else:
+                a["state"] = e["data"].get("state") or "done"
+        return {**info, "requests": requests, "outputs": outputs[-200:], "todos": todos,
+                "agents": list(agents.values()), "queued": store.queued(thread),
+                "private": bool(info.get("private")) or store.is_private(thread)}
+
+    def usage(self, *, cached: bool = False) -> dict:
+        return self._need_core().usage(cached=cached)
+
+    def models(self) -> dict:
+        return self._need_core().models()
+
+    def session_control(self, thread: int, body: dict) -> dict:
+        if not self.store.topic(thread):
+            raise NotFound(thread)
+        address = self._address(thread)
+        if self.store.topic(thread).get("bot"):
+            raise ValueError("That conversation belongs to another bot.")
+        result = self._need_core().control(address, {k: body.get(k) for k in
+                                                      ("engine", "model", "effort", "account", "new", "resume")})
+        context = self.context(thread)
+        return {"context": context, **({"pending": True} if result.get("pending") else {})}
+
+    def _turn_running(self, thread: int) -> bool:
+        core = self.core
+        if core is None or not hasattr(core, "running"):
+            return False
+        try:
+            return bool(core.running(self._address(thread).key))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def send_or_queue(self, thread: int, text: str, *, reply_to=None, files=()) -> dict:
+        """POST /v1/send with queue: held while a turn runs, else sent now."""
+        if self._turn_running(thread):
+            item = self.store.queue_add(thread, text, reply_to=reply_to, files=files)
+            if not self._turn_running(thread):
+                # The turn ended while this was being queued.
+                self._flush_queue(thread)
+            return {"queued": item}
+        sent = self.receive(thread, text, reply_to=reply_to, files=files)
+        return {"message": sent[0], "messages": sent}
+
+    def unqueue(self, item_id: int) -> dict:
+        return self.store.queue_remove(item_id)
+
+    _queue_lock = threading.Lock()
+
+    def _flush_when_free(self, thread: int, wait: float = 10.0) -> None:
+        deadline = time.monotonic() + wait
+        while self._turn_running(thread) and time.monotonic() < deadline and not self._stop.is_set():
+            time.sleep(0.05)
+        self._flush_queue(thread)
+
+    def _flush_queue(self, thread: int) -> int:
+        """Send what was queued in a conversation, oldest first, each as its
+        own message, once no turn runs there."""
+        with self._queue_lock:
+            if self._turn_running(thread):
+                return 0
+            items = self.store.queue_take(thread)
+            for item in items:
+                try:
+                    self.receive(thread, item["text"], reply_to=item.get("reply_to"), files=item.get("files") or ())
+                except Exception as exc:  # noqa: BLE001 -- the next one may still go
+                    print(f"app: a queued message was not sent ({type(exc).__name__})", file=sys.stderr, flush=True)
+            return len(items)
 
     def _log(self, direction, method, address, message_id, text, extra=None) -> None:
         try:
@@ -661,7 +819,8 @@ class AppSurface(Surface):
                 continue
             try:
                 self.pushes.append({"thread": alert.get("thread"), "message_id": (alert.get("info") or {}).get("message_id")})
-                apns.deliver(self.store.push_token("phone"), alert)
+                for token in self.store.push_tokens() or [None]:
+                    apns.deliver(token, alert)
             except Exception as exc:  # noqa: BLE001
                 print("app: push failed", type(exc).__name__, file=sys.stderr, flush=True)
 
@@ -670,6 +829,8 @@ class AppSurface(Surface):
         while not self._stop.is_set():
             try:
                 self.store.announce_pending()
+                for thread in self.store.queued_threads():
+                    self._flush_queue(thread)
                 if time.monotonic() - swept > 30:
                     swept = time.monotonic()
                     self.store.sweep(float(config.get("telegram.log_days", 30) or 0))
@@ -718,6 +879,7 @@ class AppSurface(Surface):
     def make_server(self, host: str, port: int, *, tls: bool = True):
         http = server.AppServer((host, port), server.handler_for(self))
         http.allowed = self.devices
+        http.admits = self.admits
         if tls:
             cert, key = self._tls_paths()
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

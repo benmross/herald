@@ -383,6 +383,40 @@ def collect(con) -> dict:
     return counts
 
 
+def reading(engine: str, *, cached_only: bool = False) -> dict:
+    """One engine's subscription windows as data, from the reading `report`
+    prints: refreshed through the CLI when stale (unless `cached_only`).
+    {engine, account, sampled_at, stale, windows: [{name, used_pct, resets_at}], error?}"""
+    out = {"engine": engine, "account": None, "sampled_at": None, "stale": False, "windows": []}
+    with db.session() as con:
+        snapshot = _saved(con, "snapshot", engine)
+        status = _saved(con, "status", engine)
+        now = dt.datetime.now(config.tz()).timestamp()
+        if not cached_only and (not snapshot or not status or not status.get("ok")
+                                or now - snapshot["sampled_at"] > 300):
+            try:
+                snapshot = refresh(con, engine)
+            except UsageError as exc:
+                out["error"] = str(exc)
+            status = _saved(con, "status", engine)
+    if status and not status.get("ok"):
+        out["error"] = status.get("error") or "usage check failed"
+    if not snapshot:
+        out.setdefault("error", "no usage reading available")
+        return out
+    now = dt.datetime.now(config.tz()).timestamp()
+    out["sampled_at"] = snapshot["sampled_at"]
+    out["account"] = snapshot.get("account")
+    out["stale"] = (now - snapshot["sampled_at"] > float(config.get("usage.max_age_minutes", 45)) * 60
+                    or any(w["resets_at"] is not None and w["resets_at"] <= now for w in snapshot["windows"]))
+    for window in snapshot["windows"]:
+        item = {"name": window["label"], "used_pct": window["used_percent"], "resets_at": window["resets_at"]}
+        if "credits_total" in window:
+            item.update(credits_used=window["credits_used"], credits_total=window["credits_total"])
+        out["windows"].append(item)
+    return out
+
+
 def report(con, engines=None, *, force: bool = False, cached_only: bool = False) -> tuple[str, bool]:
     lines, failed = [], False
     for engine in engines or config.enabled_engines():

@@ -278,6 +278,20 @@ def _sync_topic_name(ts: dict, key: str, address: Address | None = None) -> None
 # Sending
 # --------------------------------------------------------------------------
 
+# Session controls from a surface's own UI (the app's model, effort and
+# session pickers) run the same code as the typed commands, on the calling
+# thread. While they do, what those commands would say in the conversation
+# becomes a `notice` turn event instead (see conversation/control.py).
+_controls = threading.local()
+
+
+def _controlled(address: Address) -> str | None:
+    """The notice kind a control in progress on this thread records for
+    `address`, or None when the core should send messages as usual."""
+    keys = getattr(_controls, "keys", None)
+    return keys.get(address.key) if keys else None
+
+
 def emit(address: Address, type_: str, turn: str | None = None, **data) -> None:
     """One event of the turn event stream (surfaces.model.EVENTS), for a
     surface that renders turns as timelines. Never raises."""
@@ -313,6 +327,10 @@ def send(address: Address, text: str, *, markup: bool = True, durable: bool = Fa
     limit, account, provider, resume) also emits it as a `notice` event, which
     a timeline surface shows as a divider.
     """
+    control = _controlled(address)
+    if control:
+        emit(address, "notice", None, kind=notice or control, text=_plain(text) if not markup else text)
+        return []
     if notice:
         emit(address, "notice", None, kind=notice, text=_plain(text) if not markup else text)
     surface = surface_of(address)
@@ -377,6 +395,8 @@ def send_code(address: Address, text: str) -> list:
 
 def send_buttons(address: Address, text: str, rows, *, kind: str = "request") -> list:
     """A plain-text message with buttons (pickers, limit cards). [] if it failed."""
+    if _controlled(address):
+        return []   # a control chose already; no picker to answer
     try:
         refs = surface_of(address).send(address, Outbound(markdown=text, plain=True, buttons=rows, kind=kind))
     except SurfaceError:
@@ -386,6 +406,8 @@ def send_buttons(address: Address, text: str, rows, *, kind: str = "request") ->
 
 def replace(ref: MessageRef, text: str, rows=None) -> bool:
     """Update a picker or card the core sent, replacing its buttons."""
+    if _controlled(ref.address):
+        return False
     try:
         return surface_of(ref.address).edit(ref, Outbound(markdown=text, plain=True, buttons=rows or []))
     except SurfaceError:
@@ -2375,3 +2397,23 @@ class Core:
 
     def is_private(self, key: str) -> bool:
         return is_private(key)
+
+    def running(self, key: str) -> bool:
+        """A turn is running in this conversation, or waiting on its lock."""
+        return key in _live_turns or _lock_for(key).locked()
+
+    def context(self, address: Address) -> dict:
+        from . import control
+        return control.session_info(address)
+
+    def control(self, address: Address, changes: dict) -> dict:
+        from . import control
+        return control.apply(address, changes)
+
+    def models(self) -> dict:
+        from . import control
+        return control.models()
+
+    def usage(self, *, cached: bool = False) -> dict:
+        from . import control
+        return control.usage(cached=cached)

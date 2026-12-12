@@ -183,7 +183,10 @@ def deliver(out: Outbound, purpose: str = "updates", *, address: Address | None 
             file=None, caption: str = "", file_kind: str = "document") -> list[MessageRef]:
     """Send something nobody asked for: to `address` when given (a turn's own
     conversation), else to the primary surface's place for `purpose`, then
-    each fallback in turn. Returns the refs of whichever landed, [] if none."""
+    each fallback in turn. Returns the refs of whichever landed, [] if none.
+    It is marked for a surface's inbox (`out.extra["inbox"]`): the app files
+    it there as well as in the conversation; other surfaces ignore the mark."""
+    out.extra = {**(out.extra or {}), "inbox": purpose or True}
     order = _order(address.surface if address else None)
     for name in order:
         try:

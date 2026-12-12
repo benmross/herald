@@ -77,7 +77,16 @@ CREATE TABLE IF NOT EXISTS turn_events(seq INTEGER PRIMARY KEY, thread INTEGER N
 CREATE INDEX IF NOT EXISTS turn_events_turn ON turn_events(thread, turn, seq);
 CREATE TABLE IF NOT EXISTS announce(id INTEGER PRIMARY KEY, message INTEGER NOT NULL, op TEXT NOT NULL,
     old_kind TEXT, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS inbox(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, title TEXT,
+    markdown TEXT, buttons TEXT, files TEXT, at REAL NOT NULL, state TEXT NOT NULL DEFAULT 'new',
+    thread INTEGER, message_id INTEGER UNIQUE, updated REAL);
+CREATE INDEX IF NOT EXISTS inbox_at ON inbox(id DESC);
+CREATE TABLE IF NOT EXISTS queued(id INTEGER PRIMARY KEY AUTOINCREMENT, thread INTEGER NOT NULL, text TEXT,
+    reply_to INTEGER, files TEXT, created REAL NOT NULL);
 """
+INBOX_KINDS = ("notice", "request", "file")
+INBOX_STATES = ("new", "seen", "done")
+MEM_QUEUE_BASE = 10 ** 12
 
 
 class NotFound(KeyError):
@@ -173,6 +182,15 @@ def should_notify(kind, topic_mode, defaults, *, edit=False, old_kind=None) -> b
     return bool(defaults.get(kind, False))
 
 
+def _title(markdown: str) -> str:
+    """An inbox card's title: the first line, without Markdown decoration."""
+    for line in (markdown or "").splitlines():
+        line = re.sub(r"^[#>\s]+|[*_`]+", "", line).strip()
+        if line:
+            return preview(line, 120)
+    return ""
+
+
 def api_chat(chat) -> int:
     """The chat id as the app reads it (an integer; 0 for a non-Telegram chat)."""
     try:
@@ -205,6 +223,8 @@ class Store:
         self.callbacks: dict[str, tuple[int, int, float]] = {}
         self.turns: dict[tuple[int, str], float] = {}
         self.turn_done: dict[str, str] = {}
+        self.mem_queue: dict[int, dict] = {}      # queued sends of private conversations
+        self._mem_queue_id = MEM_QUEUE_BASE
         self.recent: collections.deque = collections.deque(maxlen=RECENT)
         self.bulk = False
         self.seq = 0
@@ -306,6 +326,8 @@ class Store:
                     self.dropping_files[f] = time.time() + 120
                 self._event({"type": "delete", "thread": thread, "id": m["id"]}, persist=True)
             self.mem_turn_events = [e for e in self.mem_turn_events if e["thread"] != thread]
+            for qid in [q for q, r in self.mem_queue.items() if r["thread"] == thread]:
+                del self.mem_queue[qid]
         self._topic_event(thread)
 
     def end_all_private(self):
@@ -815,8 +837,10 @@ class Store:
 
     # ------------------------------------------------------------- bot output
     def bot_send(self, thread: int, *, text_html: str, plain: str, markdown: str | None, kind: str,
-                 turn: str | None = None, buttons=None, reply_to=None, files=(), private: bool = False) -> dict:
-        """One message from Herald. Returns the stored message."""
+                 turn: str | None = None, buttons=None, reply_to=None, files=(), private: bool = False,
+                 inbox: tuple | None = None) -> dict:
+        """One message from Herald. Returns the stored message. `inbox`
+        (kind, title) also files it in the inbox, unless it is private."""
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
@@ -837,6 +861,9 @@ class Store:
                                       kind=kind if kind in KINDS else "notice", turn=turn or None,
                                       buttons=buttons or None, reply_to=int(reply_to) if reply_to else None,
                                       files=list(files) or None), private=private)
+                item = None
+                if inbox and not private:
+                    item = self._inbox_insert(m, *inbox)
                 if self.passive:
                     self.db.execute("INSERT INTO announce(message, op, created) VALUES(?,?,?)",
                                     (m["id"], "send", time.time()))
@@ -847,6 +874,8 @@ class Store:
             if self.passive:
                 return m
             self._event({"type": "message", "message": self.app_message(m)}, persist=not private)
+            if item:
+                self._event({"type": "inbox", "item": item}, persist=True)
             if m["turn"]:
                 self.turns[(thread, m["turn"])] = time.time()
             alert = self._alert_for(m, private, edit=False)
@@ -901,6 +930,8 @@ class Store:
                 return True
             self._save(m, changed)
             self._event({"type": "edit", "message": self.app_message(m)}, persist=not private)
+            if not private:
+                self._inbox_follow(m)
             if m["turn"]:
                 self.turns[(m["thread"], m["turn"])] = time.time()
             alert = self._alert_for(m, private, edit=True, old_kind=old_kind)
@@ -944,6 +975,12 @@ class Store:
                 self._topic_event(m["thread"])
                 edit = row["op"] == "edit"
                 self._event({"type": "edit" if edit else "message", "message": self.app_message(m)}, persist=True)
+                if edit:
+                    self._inbox_follow(m)
+                else:
+                    item = self._inbox_by_message(m["id"])
+                    if item:
+                        self._event({"type": "inbox", "item": item}, persist=True)
                 alert = self._alert_for(m, False, edit=edit, old_kind=row["old_kind"])
                 if alert:
                     alerts.append(alert)
@@ -1031,6 +1068,187 @@ class Store:
                     and (not turn or e["turn"] == turn)]
             return sorted(out, key=lambda e: e["seq"])[:limit]
 
+    # ------------------------------------------------------------------ inbox
+    @staticmethod
+    def _inbox_json(row) -> dict:
+        out = {"id": row["id"], "kind": row["kind"], "title": row["title"] or "",
+               "markdown": row["markdown"] or "", "at": row["at"], "state": row["state"]}
+        buttons = _load(row["buttons"])
+        if buttons:
+            out["buttons"] = [[{"text": b["text"], **({"data": b["callback_data"]} if "callback_data" in b else {}),
+                                **({"url": b["url"]} if "url" in b else {})} for b in r] for r in buttons]
+        if row["thread"] is not None:
+            out["thread"] = row["thread"]
+        if row["message_id"] is not None:
+            out["message_id"] = row["message_id"]
+        return out
+
+    def _inbox_files(self, row, out: dict) -> dict:
+        files = _load(row["files"])
+        if files:
+            out["files"] = [self._file_json(f) for f in files]
+        return out
+
+    def _inbox_item(self, row) -> dict:
+        return self._inbox_files(row, self._inbox_json(row))
+
+    def _inbox_insert(self, m: dict, kind: str, title: str | None) -> dict:
+        kind = kind if kind in INBOX_KINDS else "notice"
+        markdown = m.get("markdown") or m.get("plain") or ""
+        title = (title or _title(markdown) or (self._files_preview(m.get("files")) if m.get("files") else "")
+                 or "Update")[:200]
+        self.db.execute("INSERT OR IGNORE INTO inbox(kind, title, markdown, buttons, files, at, state, thread, "
+                        "message_id, updated) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (kind, title, markdown, _json(m.get("buttons")), _json(m.get("files")), m["date"], "new",
+                         m["thread"], m["id"], m["date"]))
+        return self._inbox_by_message(m["id"])
+
+    def _inbox_by_message(self, message_id: int) -> dict | None:
+        row = self.db.execute("SELECT * FROM inbox WHERE message_id=?", (message_id,)).fetchone()
+        return self._inbox_item(row) if row else None
+
+    def _inbox_follow(self, m: dict) -> None:
+        """A message in the inbox changed: the item shows its new text and
+        buttons, and a request whose buttons are gone has been answered."""
+        row = self.db.execute("SELECT * FROM inbox WHERE message_id=?", (m["id"],)).fetchone()
+        if not row:
+            return
+        state = row["state"]
+        if row["kind"] == "request" and not m.get("buttons"):
+            state = "done"
+        markdown = "" if m.get("deleted") else (m.get("markdown") or m.get("plain") or "")
+        self.db.execute("UPDATE inbox SET markdown=?, buttons=?, state=?, updated=? WHERE id=?",
+                        (markdown, _json(m.get("buttons")), state, time.time(), row["id"]))
+        self._event({"type": "inbox", "item": self._inbox_by_message(m["id"])}, persist=True)
+
+    def inbox(self, before=None, limit: int = 50) -> list[dict]:
+        limit = max(1, min(int(limit or 50), 200))
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM inbox WHERE id<? ORDER BY id DESC LIMIT ?",
+                                   (int(before) if before not in (None, "") else 2 ** 62, limit)).fetchall()
+            return [self._inbox_item(r) for r in rows]
+
+    def patch_inbox(self, item_id: int, state: str) -> dict:
+        if state not in INBOX_STATES:
+            raise ValueError("state")
+        with self.lock:
+            row = self.db.execute("SELECT * FROM inbox WHERE id=?", (int(item_id),)).fetchone()
+            if not row:
+                raise NotFound(item_id)
+            self.db.execute("UPDATE inbox SET state=?, updated=? WHERE id=?", (state, time.time(), row["id"]))
+            item = self._inbox_item(self.db.execute("SELECT * FROM inbox WHERE id=?", (row["id"],)).fetchone())
+            self._event({"type": "inbox", "item": item}, persist=True)
+            return item
+
+    def inbox_done(self, message_id: int) -> None:
+        """A request in the inbox was answered (tapped)."""
+        with self.lock:
+            row = self.db.execute("SELECT * FROM inbox WHERE message_id=? AND kind='request' AND state!='done'",
+                                  (int(message_id),)).fetchone()
+            if row:
+                self.db.execute("UPDATE inbox SET state='done', updated=? WHERE id=?", (time.time(), row["id"]))
+                self._event({"type": "inbox", "item": self._inbox_by_message(message_id)}, persist=True)
+
+    def needs_you(self) -> int:
+        with self.lock:
+            return self.db.execute("SELECT count(*) FROM inbox WHERE kind='request' AND state!='done'").fetchone()[0]
+
+    # ----------------------------------------------------------------- queue
+    @staticmethod
+    def _queue_json(row) -> dict:
+        out = {"id": row["id"], "thread": row["thread"], "text": row["text"] or "", "at": row["created"]}
+        if row.get("reply_to"):
+            out["reply_to"] = row["reply_to"]
+        files = row["files"] if isinstance(row["files"], list) else _load(row["files"])
+        if files:
+            out["files"] = files
+        return out
+
+    def queue_add(self, thread: int, text: str, *, reply_to=None, files=()) -> dict:
+        """Hold a message until the conversation's running turn ends. Files are
+        claimed now, so an upload cannot expire while it waits."""
+        text = (text or "").strip("\n")
+        files = list(files or [])
+        if len(text) > 100000 or len(files) > 10 or not (text.strip() or files):
+            raise ValueError("message")
+        with self.lock:
+            topic = self.db.execute("SELECT bot FROM topics WHERE thread=?", (thread,)).fetchone()
+            if not topic:
+                raise NotFound(thread)
+            if topic["bot"] != MAIN:
+                raise ValueError("That conversation belongs to another bot and takes no messages.")
+            if reply_to is not None:
+                ref = self._row(int(reply_to))
+                if not ref or ref["thread"] != thread:
+                    raise ValueError("reply_to")
+            private = self.is_private(thread)
+            for f in files:
+                self._claim_upload(f, private)
+            now = time.time()
+            if private:
+                self._mem_queue_id += 1
+                row = {"id": self._mem_queue_id, "thread": thread, "text": text,
+                       "reply_to": int(reply_to) if reply_to else None, "files": files, "created": now}
+                self.mem_queue[row["id"]] = row
+            else:
+                qid = self.db.execute("INSERT INTO queued(thread, text, reply_to, files, created) VALUES (?,?,?,?,?)",
+                                      (thread, text, int(reply_to) if reply_to else None, _json(files), now)).lastrowid
+                row = dict(self.db.execute("SELECT * FROM queued WHERE id=?", (qid,)).fetchone())
+            self._queue_event(thread)
+            return self._queue_json(row)
+
+    def queued(self, thread: int | None = None) -> list[dict]:
+        with self.lock:
+            rows = [dict(r) for r in (self.db.execute("SELECT * FROM queued ORDER BY id").fetchall())]
+            rows += sorted(self.mem_queue.values(), key=lambda r: r["id"])
+            return [self._queue_json(r) for r in rows if thread is None or r["thread"] == thread]
+
+    def queue_remove(self, item_id: int) -> dict:
+        with self.lock:
+            row = self.mem_queue.pop(int(item_id), None)
+            if row is None:
+                found = self.db.execute("SELECT * FROM queued WHERE id=?", (int(item_id),)).fetchone()
+                if not found:
+                    raise NotFound(item_id)
+                row = dict(found)
+                self.db.execute("DELETE FROM queued WHERE id=?", (row["id"],))
+            self._queue_event(row["thread"])
+            return self._queue_json(row)
+
+    def queue_take(self, thread: int) -> list[dict]:
+        """Every message waiting in a conversation, oldest first, removed."""
+        with self.lock:
+            items = self.queued(thread)
+            if not items:
+                return []
+            for item in items:
+                if self.mem_queue.pop(item["id"], None) is None:
+                    self.db.execute("DELETE FROM queued WHERE id=?", (item["id"],))
+            self._queue_event(thread)
+            return items
+
+    def queued_threads(self) -> list[int]:
+        with self.lock:
+            threads = {r[0] for r in self.db.execute("SELECT DISTINCT thread FROM queued")}
+            return sorted(threads | {r["thread"] for r in self.mem_queue.values()})
+
+    def _queue_event(self, thread: int) -> None:
+        self._event({"type": "queue", "thread": thread, "queued": self.queued(thread)},
+                    persist=not self.is_private(thread))
+
+    def recent_turn_events(self, thread: int, types, limit: int = 3000) -> list[dict]:
+        """A conversation's latest turn events of some types, oldest first
+        (for the context panel)."""
+        types = list(types)
+        marks = ",".join("?" * len(types))
+        with self.lock:
+            rows = self.db.execute(f"SELECT * FROM turn_events WHERE thread=? AND type IN ({marks}) "
+                                   "ORDER BY seq DESC LIMIT ?", (thread, *types, limit)).fetchall()
+            out = [{"seq": r["seq"], "turn": r["turn"], "event": r["type"], "data": _load(r["data"]) or {},
+                    "at": r["at"]} for r in rows]
+            out += [e for e in self.mem_turn_events if e["thread"] == thread and e["event"] in types]
+            return sorted(out, key=lambda e: e["seq"])[-limit:]
+
     # --------------------------------------------------------- notifications
     def settings(self) -> dict:
         with self.lock:
@@ -1069,6 +1287,10 @@ class Store:
             raise ValueError("token")
         with self.lock:
             self.db.execute("INSERT OR REPLACE INTO push_tokens VALUES(?,?,?)", (device, token, time.time()))
+
+    def push_tokens(self) -> list[str]:
+        with self.lock:
+            return [r[0] for r in self.db.execute("SELECT token FROM push_tokens WHERE token IS NOT NULL ORDER BY device")]
 
     def push_token(self, device: str = "phone") -> str | None:
         with self.lock:

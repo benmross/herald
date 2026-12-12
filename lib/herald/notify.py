@@ -186,6 +186,9 @@ def send_file(path, *, caption: str | None = None, to=None, kind: str = "auto",
         kind = ("video" if suffix in (".mp4", ".mov", ".webm", ".mkv") else
                 "photo" if suffix in (".jpg", ".jpeg", ".png", ".gif", ".webp") else "document")
     address = target(to) if to is not None else (live_address() if live else None)
+    # A file a turn sends into its own conversation is part of that turn; any
+    # other is unprompted, and the app also files it in its inbox.
+    out = Outbound(kind="notice", extra={} if (to is None and address is not None) else {"inbox": "updates"})
     blob = None
     if kind == "document" and not verbatim and path.suffix.lower() in (".md", ".markdown"):
         from . import tgmarkdown
@@ -199,10 +202,12 @@ def send_file(path, *, caption: str | None = None, to=None, kind: str = "auto",
             dest = address if address and address.surface == name else surface.unprompted_address("updates")
             if dest is None:
                 continue
-            if blob is not None:
-                refs = surface.send_file(dest, path, caption=caption or "", kind=kind, blob=blob)
-            else:
-                refs = surface.send_file(dest, path, caption=caption or "", kind=kind)
+            extra = {"blob": blob} if blob is not None else {}
+            try:
+                refs = surface.send_file(dest, path, caption=caption or "", kind=kind, out=out, **extra)
+            except TypeError:
+                # An extension's surface written before send_file took `out`.
+                refs = surface.send_file(dest, path, caption=caption or "", kind=kind, **extra)
             if refs:
                 ok = True
                 break
