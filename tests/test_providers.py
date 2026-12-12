@@ -19,6 +19,10 @@ from herald import config, db, think
 from setup import engine, home, preflight, providers, services
 
 
+sys.path.insert(0, str(ROOT / 'tests'))
+import surface_harness as harness  # noqa: E402
+
+
 def load(path, name):
     loader = importlib.machinery.SourceFileLoader(name, str(path))
     spec = importlib.util.spec_from_loader(name, loader)
@@ -28,6 +32,13 @@ def load(path, name):
 
 
 class Providers(unittest.TestCase):
+    def conversation(self):
+        """The conversation core, with Telegram recorded and the network guarded."""
+        harness.guard_network(self)
+        harness.reset_core(self)
+        harness.surfaces.register(harness.RecordingTelegram())
+        return harness.Conversation()
+
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
@@ -166,7 +177,7 @@ class Providers(unittest.TestCase):
         self.assertNotIn('--model', run.call_args.args[1])
 
     def test_telegram_catalog_only_asks_enabled_provider(self):
-        tg = load(ROOT / 'bin' / 'herald-telegram', 'tg_providers_catalog')
+        tg = self.conversation()
         for provider in config.ENGINE_NAMES:
             self.choose({'claude':'Claude only','codex':'Codex only','kiro':'Kiro only'}[provider])
             with mock.patch.object(think, 'available_models', return_value=[]) as catalog:
@@ -175,7 +186,7 @@ class Providers(unittest.TestCase):
             catalog.assert_called_once_with(provider)
 
     def test_telegram_new_topics_use_the_user_default_for_either_provider(self):
-        tg = load(ROOT / 'bin' / 'herald-telegram', 'tg_providers_default')
+        tg = self.conversation()
         from contextlib import nullcontext
         from types import SimpleNamespace
         msg = {'chat': {'id': 7, 'type': 'private'}, 'from': {'id': 42},
@@ -196,13 +207,13 @@ class Providers(unittest.TestCase):
                         ok=True, cancelled=False, text='answer', session_id='session', cost_usd=None)) as call, \
                     mock.patch('builtins.print'):
                 state = {'threads': {}}
-                tg.handle({'message': msg}, state)
+                tg.handle(harness.inbound({'message': msg}), state)
                 self.assertEqual(call.call_args.kwargs['engine'], provider)
                 self.assertIsNone(call.call_args.kwargs['model'])
                 self.assertEqual(state['threads']['7:main']['engine'], provider)
                 # A disabled provider command must leave the pointer intact.
                 msg['text'] = '/codex' if provider == 'claude' else '/claude'
-                tg.handle({'message': msg}, state)
+                tg.handle(harness.inbound({'message': msg}), state)
                 self.assertEqual(state['threads']['7:main']['engine'], provider)
                 self.assertEqual(call.call_count, 1)
                 msg['text'] = 'hello'

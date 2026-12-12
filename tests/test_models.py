@@ -78,12 +78,23 @@ class CatalogTests(unittest.TestCase):
 class TelegramModels(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        loader=importlib.machinery.SourceFileLoader('tg_models_test',str(ROOT/'bin/herald-telegram'))
-        spec=importlib.util.spec_from_loader(loader.name,loader)
-        cls.tg=importlib.util.module_from_spec(spec);loader.exec_module(cls.tg)
+        sys.path.insert(0,str(ROOT/'tests'))
+        import surface_harness
+        cls.harness=surface_harness
+        cls.tg=surface_harness.Conversation()
         cls.catalog_helper=staticmethod(cls.tg._model_catalog)
 
+    def I(self,update):
+        """An Update dict as the core receives it, judged now."""
+        return self.harness.inbound(update)
+
+    def ref(self,message_id=5):
+        from herald.surfaces import Address,MessageRef
+        return MessageRef(Address('telegram',-100,9),message_id)
+
     def setUp(self):
+        self.harness.reset_core(self)
+        self.surface=self.harness.telegram(self)
         self.key='-100:9'
         self.state={'offset':0,'threads':{self.key:{'engine':'claude','model':'opus','session_id':'kept','turns':4,'last_ts':time.time()}}}
         self.sent=[]; self.calls=[]
@@ -91,7 +102,7 @@ class TelegramModels(unittest.TestCase):
         def api(method,**kw):
             self.calls.append((method,kw));return {'ok':True,'result':{'message_id':77}}
         for p in (patch.object(self.tg.config,'secret',return_value=42),
-                  patch.object(self.tg,'api',side_effect=api),
+                  patch.object(self.surface,'api',side_effect=api),
                   patch.object(self.tg,'send',side_effect=lambda chat,text,*a,**k:self.sent.append(text)),
                   patch.object(self.tg,'_model_catalog',return_value=(ROWS,[])),
                   patch.object(self.tg.config,'get',side_effect=self.config_get)):
@@ -105,7 +116,7 @@ class TelegramModels(unittest.TestCase):
         return self.real_get(key,default)
 
     def menu(self):
-        self.tg._handle_models({'message':self.msg},self.state)
+        self.tg._handle_models(self.I({'message':self.msg}),self.state)
         token=next(iter(self.state['model_menus']))
         return {'callback_query':{'id':'tap','from':{'id':42},'data':f'model:{token}:1',
                  'message':self.msg | {'message_id':77}}}
@@ -120,7 +131,7 @@ class TelegramModels(unittest.TestCase):
         self.assertTrue(all(len(b['callback_data'].encode())<=64 for row in buttons for b in row))
 
     def test_same_engine_tap_preserves_context(self):
-        self.tg._handle_model_callback(self.menu(),self.state)
+        self.tg._handle_model_callback(self.I(self.menu()),self.state)
         ts=self.state['threads'][self.key]
         self.assertEqual(ts['model'],'haiku');self.assertEqual(ts['session_id'],'kept');self.assertEqual(ts['turns'],4)
 
@@ -129,9 +140,9 @@ class TelegramModels(unittest.TestCase):
         def api(method, **kw):
             self.calls.append((method, kw))
             return {'ok': True, 'result': {'message_id': len(self.calls) + 100}}
-        with patch.object(self.tg, 'api', side_effect=api), \
+        with patch.object(self.surface, 'api', side_effect=api), \
                 patch.object(self.tg, '_model_catalog', return_value=(rows, [])):
-            self.tg._handle_models({'message': self.msg}, self.state)
+            self.tg._handle_models(self.I({'message': self.msg}), self.state)
         return list(self.state['model_menus'].items())[-3:]
 
     def page_tap(self, page):
@@ -148,7 +159,7 @@ class TelegramModels(unittest.TestCase):
                 pages = self.paged_menu()
                 restored = json.loads(json.dumps(self.state))
                 calls = len(self.calls)
-                self.tg._handle_model_callback(self.page_tap(pages[selected]), restored)
+                self.tg._handle_model_callback(self.I(self.page_tap(pages[selected])), restored)
                 deleted = [kw['message_id'] for method, kw in self.calls[calls:]
                            if method == 'deleteMessage']
                 self.assertCountEqual(deleted, [m['message_id'] for i, (_, m) in enumerate(pages)
@@ -156,14 +167,14 @@ class TelegramModels(unittest.TestCase):
                 self.assertTrue(all(m['selected'] for m in restored['model_menus'].values()))
                 restored = json.loads(json.dumps(restored))
                 chosen = restored['threads'][self.key]['model']
-                self.tg._handle_model_callback(self.page_tap(pages[(selected + 1) % 3]), restored)
+                self.tg._handle_model_callback(self.I(self.page_tap(pages[(selected + 1) % 3])), restored)
                 self.assertEqual(restored['threads'][self.key]['model'], chosen)
 
     def test_separate_picker_and_other_topic_are_left_open(self):
         earlier = self.paged_menu()
         pages = self.paged_menu()
         self.state['model_menus']['other-topic'] = dict(pages[0][1], key='-100:10')
-        self.tg._handle_model_callback(self.page_tap(pages[0]), self.state)
+        self.tg._handle_model_callback(self.I(self.page_tap(pages[0])), self.state)
         self.assertTrue(all(not self.state['model_menus'][t].get('selected') for t, _ in earlier))
         self.assertFalse(self.state['model_menus']['other-topic'].get('selected'))
 
@@ -171,7 +182,7 @@ class TelegramModels(unittest.TestCase):
         pages = self.paged_menu()
         for _, menu in pages:
             menu.pop('group')
-        self.tg._handle_model_callback(self.page_tap(pages[0]), self.state)
+        self.tg._handle_model_callback(self.I(self.page_tap(pages[0])), self.state)
         self.assertTrue(all(m['selected'] for _, m in pages))
         self.assertEqual(sum(method == 'deleteMessage' for method, kw in self.calls), 2)
 
@@ -181,8 +192,8 @@ class TelegramModels(unittest.TestCase):
         def api(method, **kw):
             self.calls.append((method, kw))
             return {'ok': method != 'deleteMessage', 'result': {'message_id': 77}}
-        with patch.object(self.tg, 'api', side_effect=api):
-            self.tg._handle_model_callback(self.page_tap(pages[0]), self.state)
+        with patch.object(self.surface, 'api', side_effect=api):
+            self.tg._handle_model_callback(self.I(self.page_tap(pages[0])), self.state)
         stripped = [kw for method, kw in self.calls[calls:] if method == 'editMessageReplyMarkup']
         self.assertCountEqual([kw['message_id'] for kw in stripped],
                               [m['message_id'] for _, m in pages[1:]])
@@ -192,7 +203,7 @@ class TelegramModels(unittest.TestCase):
         import json
         update=self.menu()
         restored=json.loads(json.dumps(self.state))
-        self.tg._handle_model_callback(update,restored)
+        self.tg._handle_model_callback(self.I(update),restored)
         self.assertEqual(restored['threads'][self.key]['model'],'haiku')
         self.assertEqual(restored['threads'][self.key]['session_id'],'kept')
 
@@ -200,16 +211,16 @@ class TelegramModels(unittest.TestCase):
         update=self.menu()
         token=update['callback_query']['data'].split(':')[1]
         update['callback_query']['data']=f'model:{token}:999'
-        self.tg._handle_model_callback(update,self.state)
+        self.tg._handle_model_callback(self.I(update),self.state)
         self.assertEqual(self.state['threads'][self.key]['model'],'opus')
         update['callback_query']['data']=f'model:{token}:1'
         self.state['model_menus'][token]['created']=time.time()-86401
-        self.tg._handle_model_callback(update,self.state)
+        self.tg._handle_model_callback(self.I(update),self.state)
         self.assertEqual(self.state['threads'][self.key]['model'],'opus')
 
     def test_cross_engine_tap_clears_context(self):
         update=self.menu();update['callback_query']['data']=update['callback_query']['data'].rsplit(':',1)[0]+':2'
-        self.tg._handle_model_callback(update,self.state)
+        self.tg._handle_model_callback(self.I(update),self.state)
         ts=self.state['threads'][self.key]
         self.assertEqual(ts['engine'],'codex');self.assertIsNone(ts['session_id']);self.assertEqual(ts['turns'],0)
 
@@ -221,19 +232,19 @@ class TelegramModels(unittest.TestCase):
             if change=='sender':update['callback_query']['from']['id']=7
             if change=='topic':update['callback_query']['message']['message_thread_id']=10
             if change=='message':update['callback_query']['message']['message_id']=88
-            self.tg._handle_model_callback(update,self.state)
+            self.tg._handle_model_callback(self.I(update),self.state)
             self.assertEqual(self.state['threads'][self.key]['model'],'opus')
 
     def test_typed_selection_uses_the_catalog_and_preserves_context(self):
         self.msg['text']='/models claude/haiku'
-        self.tg._handle_models({'message':self.msg},self.state)
+        self.tg._handle_models(self.I({'message':self.msg}),self.state)
         self.assertEqual(self.state['threads'][self.key]['model'],'haiku')
         self.assertEqual(self.state['threads'][self.key]['session_id'],'kept')
 
     def test_callback_waits_for_the_current_turn(self):
         update=self.menu();lock=self.tg._lock_for(self.key)
         lock.acquire()
-        worker=threading.Thread(target=self.tg._handle_model_callback,args=(update,self.state))
+        worker=threading.Thread(target=self.tg._handle_model_callback,args=(self.I(update),self.state))
         worker.start()
         try:
             worker.join(.02)
@@ -257,7 +268,7 @@ class TelegramModels(unittest.TestCase):
         with patch.object(self.tg.think, 'available_models', return_value=[choice]), \
                 patch.object(self.tg.config, 'enabled_engines', return_value=('kiro',)), \
                 patch.object(self.tg.config, 'get', side_effect=setting):
-            self.tg._choose_model(self.state, self.key, self.msg,
+            self.tg._choose_model(self.state, self.key, self.ref(),
                 {**choice, 'efforts': [], 'capabilities_version': 0})
         ts = self.state['threads'][self.key]
         self.assertEqual(ts['effort_caps']['efforts'], ['high', 'max'])
@@ -266,13 +277,13 @@ class TelegramModels(unittest.TestCase):
         ts['effort'] = 'ultra'
         with patch.object(self.tg.config, 'enabled_engines', return_value=('kiro',)), \
                 patch.object(self.tg.config, 'get', side_effect=setting):
-            self.tg._choose_model(self.state, self.key, self.msg, choice)
+            self.tg._choose_model(self.state, self.key, self.ref(), choice)
         self.assertIsNone(ts.get('effort'))
 
     def effort_menu(self, index=2):
         update=self.menu()
         update['callback_query']['data']=update['callback_query']['data'].rsplit(':',1)[0]+f':{index}'
-        self.tg._handle_model_callback(update,self.state)
+        self.tg._handle_model_callback(self.I(update),self.state)
         token=next(iter(self.state['effort_menus']))
         return {'callback_query':{'id':'effort-tap','from':{'id':42},'data':f'effort:{token}:4',
                  'message':self.msg | {'message_id':77}}}
@@ -281,7 +292,7 @@ class TelegramModels(unittest.TestCase):
         update=self.effort_menu()
         ts=self.state['threads'][self.key]
         ts['session_id']='codex-session';ts['turns']=3
-        self.tg._handle_effort_callback(update,self.state)
+        self.tg._handle_effort_callback(self.I(update),self.state)
         self.assertEqual(ts['effort'],'ultra')
         self.assertEqual(ts['session_id'],'codex-session');self.assertEqual(ts['turns'],3)
         buttons=next(kw['reply_markup']['inline_keyboard']
@@ -292,18 +303,18 @@ class TelegramModels(unittest.TestCase):
 
     def test_typed_model_selection_also_opens_effort_picker(self):
         self.msg['text']='/models codex/gpt-probe'
-        self.tg._handle_models({'message':self.msg},self.state)
+        self.tg._handle_models(self.I({'message':self.msg}),self.state)
         menu=next(iter(self.state['effort_menus'].values()))
         self.assertEqual(menu['choices'],['auto','low','high','max','ultra'])
 
     def test_switching_clears_unsupported_effort_and_retains_supported_effort(self):
         ts=self.state['threads'][self.key];ts['effort']='ultra'
-        self.tg._choose_model(self.state,self.key,self.msg,ROWS[0])
+        self.tg._choose_model(self.state,self.key,self.ref(),ROWS[0])
         self.assertEqual(ts['effort'],'auto')
         ts['effort']='high'
-        self.tg._choose_model(self.state,self.key,self.msg,ROWS[0])
+        self.tg._choose_model(self.state,self.key,self.ref(),ROWS[0])
         self.assertEqual(ts['effort'],'high')
-        self.tg._choose_model(self.state,self.key,self.msg,ROWS[1])
+        self.tg._choose_model(self.state,self.key,self.ref(),ROWS[1])
         self.assertEqual(ts['effort'],'auto')
         self.assertIn('no adjustable thinking',' '.join(self.sent))
 
@@ -313,7 +324,7 @@ class TelegramModels(unittest.TestCase):
         restored=json.loads(json.dumps(self.state))
         restored['threads'][self.key]['effort']='ultra'
         update['callback_query']['data']=update['callback_query']['data'].rsplit(':',1)[0]+':0'
-        self.tg._handle_effort_callback(update,restored)
+        self.tg._handle_effort_callback(self.I(update),restored)
         self.assertEqual(restored['threads'][self.key]['effort'],'auto')
 
     def test_effort_picker_rejects_forged_expired_and_stale_model_taps(self):
@@ -332,13 +343,13 @@ class TelegramModels(unittest.TestCase):
             if change=='index':update['callback_query']['data']=f'effort:{token}:999'
             if change=='model':ts['model']='another'
             if change=='expiry':self.state['effort_menus'][token]['created']=time.time()-86401
-            self.tg._handle_effort_callback(update,self.state)
+            self.tg._handle_effort_callback(self.I(update),self.state)
             self.assertEqual(ts['effort'],'auto',change)
 
     def test_effort_callback_waits_for_current_turn(self):
         update=self.effort_menu();lock=self.tg._lock_for(self.key)
         lock.acquire()
-        worker=threading.Thread(target=self.tg._handle_effort_callback,args=(update,self.state))
+        worker=threading.Thread(target=self.tg._handle_effort_callback,args=(self.I(update),self.state))
         worker.start()
         try:
             worker.join(.02)
@@ -354,27 +365,27 @@ class TelegramModels(unittest.TestCase):
         self.state['model_menus'][token]['choices']=[{k:v for k,v in r.items() if k!='efforts'} for r in ROWS]
         update['callback_query']['data']=f'model:{token}:0'
         with patch.object(self.tg.think,'available_models',return_value=ROWS[:2]):
-            self.tg._handle_model_callback(update,self.state)
+            self.tg._handle_model_callback(self.I(update),self.state)
         self.assertEqual(next(iter(self.state['effort_menus'].values()))['choices'],
                          ['auto','low','medium','high','max'])
 
     def test_effort_command_reopens_picker_and_refuses_unsupported_level(self):
         self.effort_menu()
         self.msg['text']='/effort'
-        self.tg.handle({'message':self.msg},self.state)
+        self.tg.handle(self.I({'message':self.msg}),self.state)
         self.assertEqual(len(self.state['effort_menus']),2)
         self.msg['text']='/effort xhigh'
-        self.tg.handle({'message':self.msg},self.state)
+        self.tg.handle(self.I({'message':self.msg}),self.state)
         self.assertEqual(self.state['threads'][self.key]['effort'],'auto')
         self.msg['text']='/effort max'
-        self.tg.handle({'message':self.msg},self.state)
+        self.tg.handle(self.I({'message':self.msg}),self.state)
         self.assertEqual(self.state['threads'][self.key]['effort'],'max')
 
     def test_switching_engine_uses_the_new_engines_configured_level(self):
         self.effort_menu()
         self.state['threads'][self.key]['effort']='ultra'
         self.msg['text']='/opus'
-        self.tg.handle({'message':self.msg},self.state)
+        self.tg.handle(self.I({'message':self.msg}),self.state)
         self.assertIsNone(self.state['threads'][self.key]['effort'])
         self.assertIn('earlier choice of ultra',self.sent[-1])
         self.assertNotIn('effort_caps',self.state['threads'][self.key])
@@ -383,7 +394,7 @@ class TelegramModels(unittest.TestCase):
         update=self.menu()
         update['callback_query']['data']=update['callback_query']['data'].rsplit(':',1)[0]+':2'
         sends=len(self.sent);calls=len(self.calls)
-        self.tg._handle_model_callback(update,self.state)
+        self.tg._handle_model_callback(self.I(update),self.state)
         model_calls=self.calls[calls:]
         self.assertEqual(len(self.sent),sends)
         self.assertFalse(any(method=='sendMessage' for method,kw in model_calls))
@@ -395,7 +406,7 @@ class TelegramModels(unittest.TestCase):
         self.assertEqual(self.state['effort_menus'][token]['message_id'],77)
         update['callback_query']['data']=f'effort:{token}:3'
         calls=len(self.calls)
-        self.tg._handle_effort_callback(update,self.state)
+        self.tg._handle_effort_callback(self.I(update),self.state)
         effort_calls=self.calls[calls:]
         self.assertEqual(len(self.sent),sends)
         self.assertFalse(any(method=='sendMessage' for method,kw in effort_calls))
@@ -406,7 +417,7 @@ class TelegramModels(unittest.TestCase):
 
     def test_model_without_effort_updates_original_and_removes_all_buttons(self):
         update=self.menu();sends=len(self.sent);calls=len(self.calls)
-        self.tg._handle_model_callback(update,self.state)
+        self.tg._handle_model_callback(self.I(update),self.state)
         self.assertEqual(len(self.sent),sends)
         edit=next(kw for method,kw in self.calls[calls:] if method=='editMessageText')
         self.assertIn('Claude Haiku · Thinking: not adjustable',edit['text']);self.assertIn('no adjustable',edit['text'])
@@ -419,12 +430,12 @@ class TelegramModels(unittest.TestCase):
         model_token=next(iter(self.state['model_menus']))
         replay={'callback_query':{'id':'replay','from':{'id':42},'data':f'model:{model_token}:1',
                 'message':self.msg | {'message_id':77}}}
-        self.tg._handle_model_callback(replay,self.state)
+        self.tg._handle_model_callback(self.I(replay),self.state)
         self.assertEqual(self.state['threads'][self.key]['model'],'gpt-probe')
-        self.tg._handle_effort_callback(update,self.state)
+        self.tg._handle_effort_callback(self.I(update),self.state)
         restored=json.loads(json.dumps(self.state))
         update['callback_query']['data']=update['callback_query']['data'].rsplit(':',1)[0]+':1'
-        self.tg._handle_effort_callback(update,restored)
+        self.tg._handle_effort_callback(self.I(update),restored)
         self.assertEqual(restored['threads'][self.key]['effort'],'ultra')
 
 

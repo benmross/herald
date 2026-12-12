@@ -50,15 +50,13 @@ class Taps(unittest.TestCase):
 
 
 class BridgeTap(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        import contextlib  # noqa: F401
-        import importlib.machinery
-        import importlib.util
-        loader = importlib.machinery.SourceFileLoader("tg_taps", str(ROOT / "bin" / "herald-telegram"))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        cls.tg = importlib.util.module_from_spec(spec)
-        loader.exec_module(cls.tg)
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / "tests"))
+        import surface_harness as harness
+        self.harness = harness
+        self.tg = harness.Conversation()
+        harness.reset_core(self)
+        self.surface = harness.telegram(self)
 
     def tap(self, user=7):
         import contextlib
@@ -68,19 +66,21 @@ class BridgeTap(unittest.TestCase):
                                           "buttons": [[("A", "x:good:1")]]})
         update = {"callback_query": {"id": "q", "from": {"id": user}, "data": "x:good:1",
                                      "message": {"message_id": 5, "chat": {"id": -1}}}}
-        with mock.patch.object(self.tg, "api", side_effect=lambda m, **k: calls.append((m, k))), \
+        with mock.patch.object(self.surface, "api", side_effect=lambda m, **k: calls.append((m, k))), \
                 mock.patch.object(self.tg.config, "secret", return_value=7), \
                 mock.patch.object(self.tg.tgcommands, "tap_handlers",
                                   return_value={"good": tgcommands.Tap("good", handler)}), \
                 mock.patch.object(self.tg.db, "session",
                                   return_value=contextlib.nullcontext(con)):
-            self.tg._handle_extension_tap(update, "-1:2")
+            self.tg._handle_extension_tap(self.harness.inbound(update), "-1:2")
         return handler, calls
 
     def test_owner_tap_runs_and_redraws(self):
         handler, calls = self.tap()
         handler.assert_called_once()
         self.assertEqual(handler.call_args.args[1], "1")
+        # Extensions still receive the tapped message in Telegram's shape.
+        self.assertEqual(handler.call_args.args[2], {"message_id": 5, "chat": {"id": -1}, "text": ""})
         self.assertEqual([m for m, _ in calls], ["answerCallbackQuery", "editMessageText"])
         self.assertEqual(calls[1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "x:good:1")
 

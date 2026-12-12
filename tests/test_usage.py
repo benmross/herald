@@ -368,10 +368,14 @@ class TelegramUsage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root = pathlib.Path(__file__).resolve().parents[1]
-        loader = importlib.machinery.SourceFileLoader('tg_usage_test', str(root / 'bin/herald-telegram'))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        cls.tg = importlib.util.module_from_spec(spec)
-        loader.exec_module(cls.tg)
+        sys.path.insert(0, str(root / 'tests'))
+        import surface_harness
+        cls.harness = surface_harness
+        cls.tg = surface_harness.Conversation()
+
+    def setUp(self):
+        self.harness.reset_core(self)
+        self.harness.telegram(self)
 
     def test_private_usage_reads_cache_and_does_not_launch_or_change_session(self):
         msg = {'text': '/usage', 'from': {'id': 42}, 'chat': {'id': -100}, 'message_thread_id': 9}
@@ -381,7 +385,7 @@ class TelegramUsage(unittest.TestCase):
              patch.object(self.tg.db, 'session'), \
              patch.object(self.tg.usage, 'report', return_value=('cached usage', False)) as report, \
              patch.object(self.tg, 'send'):
-            self.tg._handle_usage({'message': msg}, '-100:9', state)
+            self.tg._handle_usage(self.harness.inbound({'message': msg}), '-100:9', state)
         self.assertTrue(report.call_args.kwargs['cached_only'])
         self.assertEqual(state['threads']['-100:9']['session_id'], 'preserved')
         self.assertEqual(self.tg.command_word('/usage@bot codex'), '/usage')
@@ -390,10 +394,10 @@ class TelegramUsage(unittest.TestCase):
         msg = {'text': '/usage unknown', 'from': {'id': 42}, 'chat': {'id': -100}}
         with patch.object(self.tg.config, 'secret', return_value=42), \
              patch.object(self.tg.usage, 'report') as report, patch.object(self.tg, 'send'):
-            self.tg._handle_usage({'message': msg}, '-100:0', {})
+            self.tg._handle_usage(self.harness.inbound({'message': msg}), '-100:0', {})
             msg['from']['id'] = 43
             msg['text'] = '/usage'
-            self.tg._handle_usage({'message': msg}, '-100:0', {})
+            self.tg._handle_usage(self.harness.inbound({'message': msg}), '-100:0', {})
         report.assert_not_called()
 
 

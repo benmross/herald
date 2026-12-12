@@ -24,10 +24,7 @@ def feed(state, update):
 
 class KiroTests(unittest.TestCase):
     def test_telegram_policy_launches_with_only_supported_native_tools(self):
-        loader = importlib.machinery.SourceFileLoader('tg_kiro_test', str(ROOT / 'bin/herald-telegram'))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        telegram = importlib.util.module_from_spec(spec)
-        loader.exec_module(telegram)
+        from herald.conversation import commands as telegram
         with tempfile.TemporaryDirectory() as td, \
                 mock.patch.object(kiro.Path, 'home', return_value=pathlib.Path(td)), \
                 mock.patch.object(kiro, 'verify_workspace'), \
