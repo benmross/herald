@@ -80,11 +80,9 @@ def _request_kind(out: Outbound) -> str:
 
 
 def _inbox(out: Outbound):
-    """(kind, title) when a message belongs in the inbox: anything delivered
-    unprompted (surfaces.deliver and notify mark it), and every question or
-    approval, wherever it was asked. None for a conversation's own messages."""
-    if out.kind == "request" and out.buttons and _request_kind(out) in ("approval", "question"):
-        return ("request", None)
+    """(kind, title) when a message belongs in the inbox: a scheduled run's
+    output that surfaces.deliver marked. Questions, approvals and files asked
+    or sent in a conversation stay there."""
     if out.extra.get("inbox"):
         return ("request" if out.kind == "request" and out.buttons else "notice", None)
     return None

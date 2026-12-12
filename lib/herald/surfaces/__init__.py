@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import sys
 import threading
 
@@ -184,9 +185,15 @@ def deliver(out: Outbound, purpose: str = "updates", *, address: Address | None 
     """Send something nobody asked for: to `address` when given (a turn's own
     conversation), else to the primary surface's place for `purpose`, then
     each fallback in turn. Returns the refs of whichever landed, [] if none.
-    It is marked for a surface's inbox (`out.extra["inbox"]`): the app files
-    it there as well as in the conversation; other surfaces ignore the mark."""
-    out.extra = {**(out.extra or {}), "inbox": purpose or True}
+    Only a scheduled run's output (`herald cycle` sets HERALD_CYCLE for the
+    run and everything it starts) that is not addressed to a conversation is
+    marked for a surface's inbox (`out.extra["inbox"]`); the app files it
+    there as well as in the Updates conversation. A conversation's own files,
+    questions and approvals stay in that conversation: the inbox is for the
+    final output of scheduled runs, such as scout and the digest."""
+    cycle = os.environ.get("HERALD_CYCLE")
+    if address is None and cycle:
+        out.extra = {**(out.extra or {}), "inbox": cycle}
     order = _order(address.surface if address else None)
     for name in order:
         try:

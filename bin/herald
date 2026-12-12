@@ -1411,6 +1411,9 @@ def cmd_cycle(args) -> int:
     # thing in the prompt, and this is the half that does not depend on the
     # session believing it.
     env["HERALD_UNATTENDED"] = "1"
+    # Marks what this run delivers as a scheduled run's output, which the app
+    # files in its inbox (surfaces.deliver).
+    env["HERALD_CYCLE"] = args.name
     rc = subprocess.run([config.python(), str(available[args.name])],
                         cwd=str(config.ROOT), env=env).returncode
     # A cycle rewrites state/ and appends to journal/. Committed here, in the

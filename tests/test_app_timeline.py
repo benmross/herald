@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import pathlib
 import sqlite3
 import sys
@@ -271,7 +272,22 @@ class Usage(WithCore):
 
 
 class Inbox(WithCore):
-    def test_unprompted_messages_and_questions_form_the_inbox(self):
+    def setUp(self):
+        super().setUp()
+        # The inbox holds a scheduled run's output; `herald cycle` sets this.
+        patcher = mock.patch.dict(os.environ, {"HERALD_CYCLE": "dawn"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_outside_a_scheduled_run_nothing_reaches_the_inbox(self):
+        from herald import notify
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERALD_CYCLE", None)
+            self.assertEqual(notify.tell("Note", "From a session."), "app")
+            self.assertTrue(notify.ask_approval(7, "Post it?"))
+        self.assertEqual(self.app("GET", "/v1/inbox")[1]["items"], [])
+
+    def test_a_scheduled_runs_messages_form_the_inbox(self):
         from herald import notify
         q = self.stream(0)
         self.assertEqual(notify.tell("Morning digest", "Two things today."), "app")
@@ -281,19 +297,11 @@ class Inbox(WithCore):
         # Still a message in the Updates topic for older clients.
         self.assertEqual(item["thread"], self.store.updates_thread)
         self.assertTrue(self.app("GET", f"/v1/messages?thread={item['thread']}")[1]["messages"])
-        self.assertTrue(notify.ask_approval(9, "Post it?"))
+        notify.tell("Scout", "One new opening.")
         status, body = self.app("GET", "/v1/inbox")
         self.assertEqual(status, 200)
         items = body["items"]
-        self.assertEqual([i["kind"] for i in items], ["request", "notice"], "newest first")
-        self.assertEqual(body["needs_you"], 1)
-        request = items[0]
-        self.assertEqual([b["data"] for b in request["buttons"][0]], ["approve:9", "deny:9"])
-        self.assertEqual(self.app("POST", "/v1/tap", {"message_id": request["message_id"],
-                                                     "data": "approve:9"})[0], 200)
-        done = self.app("GET", "/v1/inbox")[1]
-        self.assertEqual(done["items"][0]["state"], "done")
-        self.assertEqual(done["needs_you"], 0)
+        self.assertEqual([i["title"] for i in items], ["Scout", "Morning digest"], "newest first")
         status, body = self.app("PATCH", f"/v1/inbox/{items[1]['id']}", {"state": "seen"})
         self.assertEqual((status, body["item"]["state"]), (200, "seen"))
         self.assertEqual(self.app("PATCH", f"/v1/inbox/{items[1]['id']}", {"state": "gone"})[0], 400)
