@@ -239,7 +239,7 @@ def reset_core(test, state: dict | None = None):
     sessions, recovered turns, locks, held albums or split pastes."""
     from herald.conversation import core
     for name in ("_private", "_running_turns", "_topic_locks", "_albums", "_splits",
-                 "_topic_name_retry"):
+                 "_topic_name_retry", "_live_turns"):
         getattr(core, name).clear()
     for name in ("_ingress_private", "_recovered_ids"):
         getattr(core, name).clear()
@@ -249,7 +249,7 @@ def reset_core(test, state: dict | None = None):
 
     def restore():
         for name in ("_private", "_running_turns", "_topic_locks", "_albums", "_splits",
-                     "_topic_name_retry", "_ingress_private", "_recovered_ids"):
+                     "_topic_name_retry", "_ingress_private", "_recovered_ids", "_live_turns"):
             getattr(core, name).clear()
         core.state = previous
     test.addCleanup(restore)
