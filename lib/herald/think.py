@@ -40,7 +40,6 @@ import queue
 import re
 import shlex
 import shutil
-import select
 import signal
 import subprocess
 import sys
@@ -2345,13 +2344,29 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
         _write_user_message(prompt)
 
         def _drain_stderr() -> None:
-            for line in proc.stderr:
-                if debug_trace:
-                    debug_trace.emit("stderr", line)
-                err_lines.append(line)
+            with proc.stderr:
+                for line in proc.stderr:
+                    if debug_trace:
+                        debug_trace.emit("stderr", line)
+                    err_lines.append(line)
 
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
         stderr_thread.start()
+
+        # TextIOWrapper can buffer several events from one pipe read. Polling
+        # the underlying descriptor after readline() then strands an interim
+        # answer until another event (often the agent finishing) arrives.
+        lines = queue.SimpleQueue()
+
+        def _drain_stdout() -> None:
+            try:
+                with proc.stdout:
+                    for line in proc.stdout:
+                        lines.put(line)
+            finally:
+                lines.put("")
+
+        threading.Thread(target=_drain_stdout, daemon=True).start()
 
         # Two deadlines, not one. `timeout` used to be a plain wall-clock cap
         # on the entire run, which killed a session for *taking long* rather
@@ -2404,10 +2419,10 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
             # Poll in short slices rather than blocking for the full timeout,
             # so a steer queued between reads doesn't sit until the next
             # stdout line happens to arrive.
-            ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 0.5))
-            if not ready:
+            try:
+                line = lines.get(timeout=min(remaining, 0.1 if steerable else 0.5))
+            except queue.Empty:
                 continue
-            line = proc.stdout.readline()
             if line == "":
                 break  # EOF: the engine closed stdout, so it's done writing
             idle_deadline = time.monotonic() + idle_timeout
@@ -2793,6 +2808,13 @@ def herald_profile_args(where: str = "background") -> list[str]:
     run_dir = Path(config.HOME) / "run"
     run_dir.mkdir(parents=True, exist_ok=True)
     path = run_dir / "claude-session-profile.json"
+    if where == "telegram":
+        # Both chat surfaces use this profile. A foreground Agent blocks
+        # Claude from reading another user message until the tool returns.
+        path = run_dir / "claude-chat-profile.json"
+        command = shlex.join(["python3", str(Path(config.ROOT) / "tools" / "background_agent.py")])
+        settings["hooks"] = {"PreToolUse": [{"matcher": "^(Agent|Task)$", "hooks": [
+            {"type": "command", "command": command, "timeout": 5}]}]}
     text = json.dumps(settings, indent=2) + "\n"
     if not path.exists() or path.read_text() != text:
         tmp = path.with_suffix(".tmp")

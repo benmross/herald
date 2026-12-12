@@ -1095,7 +1095,13 @@ def handle(inbound: Inbound, state: dict) -> None:
 
     def attempt(working, fresh: bool, resume_id: str | None):
         nonlocal journal_root
-        prompt, system_card = session_input(lead, body, ts, fresh)
+        interactive = (
+            "\nWhen delegating, keep the main session available for new messages. "
+            "Use background agents and interruptible waits. Answer follow-ups as they arrive, "
+            "then continue the original work and collect outstanding results. "
+            "If an answer depends on a pending result, say what is still pending.\n"
+        )
+        prompt, system_card = session_input(lead + interactive, body, ts, fresh)
         if pv is None:
             tgturns.supersede_paused(key)
             journal_root = tgturns.begin(inbound, key, dict(ts, engine=engine, model=model,
