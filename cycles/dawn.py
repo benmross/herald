@@ -297,8 +297,8 @@ def main() -> int:
     engine = f"{result.engine}/{result.model}"
     cost = f"${result.cost_usd:.4f}" if result.cost_usd is not None else "?"
     print(f"{CYCLE}: {headline}  [{engine} {cost} {result.duration_ms}ms → {where}]")
-    if where != "telegram":
-        print(f"  digest went to {where}", file=sys.stderr)
+    if where == "nowhere":
+        print("  the digest reached no surface", file=sys.stderr)
     return 0
 
 

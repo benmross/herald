@@ -345,9 +345,16 @@ def _own_topic_thread(chat_id=None):
     return _thread_of(address)
 
 
+def live_key() -> str | None:
+    """The live conversation's topic key (JSON-safe, accepted as `to=`/`thread_id=`), or None."""
+    address = live_address()
+    return address.key if address else None
+
+
 def _live_topic_thread():
-    """The live conversation as a place to send to (an Address), or None."""
-    return live_address()
+    """The live conversation as a place to send to, or None. It is the topic
+    key, so a caller that stores it (secret requests do) can keep it as JSON."""
+    return live_key()
 
 
 def _resolve(topic):

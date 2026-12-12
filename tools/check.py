@@ -257,6 +257,29 @@ def main() -> int:
             "think() builds an engine command itself; launching belongs in "
             "_run_claude/_run_codex, and a failure must not start the other engine.")
 
+    print("\n\033[1msurfaces\033[0m")
+    # A surface named in surfaces.enabled that does not load leaves the
+    # daemon talking through fewer surfaces than configured, or none; a
+    # primary outside enabled sends every digest and approval nowhere.
+    from herald import surfaces  # noqa: PLC0415
+    on = surfaces.enabled()
+    c.check("at least one surface is enabled", bool(on), "surfaces.enabled is empty")
+    for name in on:
+        problem = surfaces.resolves(name)
+        c.check(f"surface {name} resolves", problem is None, problem or "")
+    primary = surfaces.primary()
+    c.check(f"primary surface {primary} is enabled", primary in on,
+            f"surfaces.primary is {primary}, which is not in surfaces.enabled {on}")
+    for name in surfaces.fallback():
+        problem = surfaces.resolves(name)
+        c.check(f"fallback surface {name} resolves", problem is None, problem or "")
+    # The conversation core may name no platform: Bot API calls belong in the
+    # Telegram adapter (and tgapi, its transport).
+    platform = [str(p.relative_to(ROOT)) for p in sorted((ROOT / "lib" / "herald" / "conversation").glob("*.py"))
+                if re.search(r"\btgapi\b|sendMessage|editMessageText", p.read_text())]
+    c.check("the conversation core speaks only the surface interface", not platform,
+            f"{', '.join(platform)} calls Telegram directly; move it into lib/herald/surfaces/telegram.py")
+
     print("\n\033[1mcollectors\033[0m")
     known = set(capabilities.registry())
     collector_files = sorted((ROOT / "collectors").glob("*.py"))

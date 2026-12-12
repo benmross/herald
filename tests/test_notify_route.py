@@ -77,11 +77,17 @@ class LiveTopicChat(unittest.TestCase):
 
     def address(self, own):
         with mock.patch.dict("os.environ", {"HERALD_TOPIC": own, "HERALD_TELEGRAM_TOPIC": own}):
-            return notify._live_topic_thread()
+            return notify.live_address()
 
     def test_a_turn_in_the_send_chat_keeps_its_thread(self):
         self.assertEqual(self.address("-100111:2"), Address("telegram", -100111, 2))
         self.assertEqual(self.address("-100111:main"), Address("telegram", -100111, None))
+
+    def test_the_live_place_is_a_key_a_caller_can_store(self):
+        """Secret requests keep it in a JSON file and send to it later."""
+        with mock.patch.dict("os.environ", {"HERALD_TOPIC": "-100111:2"}):
+            self.assertEqual(notify._live_topic_thread(), "-100111:2")
+            self.assertEqual(notify.target(notify.live_key()), Address("telegram", -100111, 2))
 
     def test_a_turn_in_another_chat_falls_back(self):
         self.assertIsNone(self.address("-100222:2"))

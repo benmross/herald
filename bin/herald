@@ -506,17 +506,18 @@ def cmd_fact(args) -> int:
     return 0
 
 
-def _quiz_topic(explicit: str | None) -> tuple[int, int | None] | None:
-    """Where a quiz goes: `--topic chat:thread`, else the Telegram topic whose
-    turn is running right now -- the one that asked for it."""
-    key = explicit
+def _quiz_topic(explicit: str | None):
+    """Where a quiz goes: `--topic chat:thread`, else the conversation whose
+    turn asked for it, else the one turn running right now."""
+    from herald import notify  # noqa: PLC0415
+    from herald.surfaces.model import split_key  # noqa: PLC0415
+    key = explicit or notify.own_key()
     if not key:
         live = [t["key"] for t in activity.active() if t.get("service") == "telegram"]
         if len(live) != 1:
             return None
         key = live[0]
-    chat, _, thread = key.partition(":")
-    return int(chat), (int(thread) if thread and thread != "main" else None)
+    return split_key(key)
 
 
 def cmd_quiz(args) -> int:
@@ -533,7 +534,7 @@ def cmd_quiz(args) -> int:
     topic = _quiz_topic(args.topic)
     if topic is None:
         print("which topic? pass --topic <chat_id>:<thread_id|main> (no single "
-              "Telegram turn is running to infer it from)", file=sys.stderr)
+              "conversation turn is running to infer it from)", file=sys.stderr)
         return 1
     chat, thread = topic
     with db.session() as con:
@@ -555,7 +556,7 @@ def cmd_quiz(args) -> int:
         except (OSError, json.JSONDecodeError, study.SetError) as e:
             print(f"not started: {e}", file=sys.stderr)
             return 1
-        study.start(notify._telegram_api, con, sid)
+        study.start(con, sid)
     print(f"quiz #{sid} started in {chat}:{thread or 'main'}, "
           f"{len(spec['items'])} items")
     return 0
@@ -1813,7 +1814,7 @@ def cmd_act(args) -> int:
 
 
 def cmd_telegram(args) -> int:
-    """What was actually sent to Telegram and received from it.
+    """What was actually sent to each surface and received from it.
 
     `herald telegram log` reads lib/herald/tglog.py's table: every message,
     edit, file and button answer Herald sent, with Telegram's reply to it, and
@@ -1824,8 +1825,8 @@ def cmd_telegram(args) -> int:
     thread = args.thread
     chat = args.chat
     if args.topic:
-        left, _, right = args.topic.partition(":")
-        chat, thread = int(left), right or "main"
+        left, _, right = args.topic.rpartition(":")
+        chat, thread = (int(left) if left.lstrip("-").isdigit() else left), right or "main"
     if thread is not None and thread != "main":
         thread = int(thread)
     try:
@@ -1833,7 +1834,7 @@ def cmd_telegram(args) -> int:
                            until_ts=tglog.since(args.until) if args.until else None,
                            chat_id=chat, thread_id=thread, message_id=args.message,
                            direction={"sent": "out", "received": "in"}.get(args.direction),
-                           grep=args.grep, limit=args.limit)
+                           grep=args.grep, limit=args.limit, surface=args.surface)
     except ValueError as exc:
         print(f"could not read a time: {exc}", file=sys.stderr)
         return 2
@@ -1851,7 +1852,8 @@ def cmd_telegram(args) -> int:
         extra = json.loads(r["extra"]) if r["extra"] else {}
         notes = "".join(f" [{k}: {', '.join(map(str, v)) if isinstance(v, list) else v}]"
                         for k, v in extra.items() if k in ("file", "buttons", "media"))
-        print(f"{r['ts'][:23].replace('T', ' ')} {arrow} {r['method']}{mid} {where}{outcome}{notes}")
+        label = "" if r.get("surface", "telegram") == "telegram" else f"[{r['surface']}] "
+        print(f"{r['ts'][:23].replace('T', ' ')} {label}{arrow} {r['method']}{mid} {where}{outcome}{notes}")
         if r["private"]:
             print("    (private session: text not recorded)")
         elif r["text"]:
@@ -2257,7 +2259,7 @@ def cmd_secret(args) -> int:
     try:
         req, url = secretintake.request(
             args.path, why=args.why or "", as_json=args.json, minutes=args.minutes,
-            actor=args.actor, thread_id=notify._live_topic_thread())
+            actor=args.actor, thread_id=notify.live_key())
     except (ValueError, LookupError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -2269,7 +2271,7 @@ def cmd_secret(args) -> int:
         print(f"request {req['id']}: a link for {req['path']} is on the user's phone")
     else:
         # Nowhere to push, so this is someone at a terminal: the link is theirs.
-        print(f"request {req['id']}: Telegram did not take it. Open:\n  {url}")
+        print(f"request {req['id']}: no surface took it. Open:\n  {url}")
     if args.wait:
         state = secretintake.wait(req["id"])
         print(state)
@@ -2423,7 +2425,7 @@ def cmd_browse(args) -> int:
             f"A browser tab is waiting for you ({loc['url'][:80]}).\n{url}\n\n"
             f"Why: {args.why}\n\nWhat you type there goes straight to the "
             f"browser; no model sees it. Works for {args.minutes} minutes. Tap Done when you have finished.",
-            thread_id=notify._live_topic_thread())
+            thread_id=notify.live_key())
         print(f"tab {loc['tab']} is with the user until they tap Done; "
               + ("the link is on their phone" if sent else f"open: {url}")
               + f". `herald browse returned {loc['tab']} --wait 600` waits for them. Other tabs still work.")
@@ -3148,7 +3150,7 @@ def main() -> int:
 
     tg = sub.add_parser("telegram", help="what was sent to and received from Telegram")
     tg_sub = tg.add_subparsers(dest="op", required=True)
-    tl = tg_sub.add_parser("log", help="messages, edits and files sent, with Telegram's answer, and updates received")
+    tl = tg_sub.add_parser("log", help="messages, edits and files sent to each surface, with its answer, and what arrived")
     tl.add_argument("--since", help="90m, 6h, 2d or an ISO time")
     tl.add_argument("--until", help="same forms as --since")
     tl.add_argument("--topic", help="chat:thread, as in the bridge's log, e.g. -100123:1006 or -100123:main")
@@ -3160,6 +3162,7 @@ def main() -> int:
     tl.add_argument("--limit", type=int, default=50, help="newest N matching rows (default 50)")
     tl.add_argument("--full", action="store_true", help="whole texts, not the first 400 characters")
     tl.add_argument("--json", action="store_true")
+    tl.add_argument("--surface", help="only this surface's rows (telegram, app, ...)")
     tg.set_defaults(fn=cmd_telegram)
 
     sf = sub.add_parser("safety", help="Herald's own safety rules, the same on every engine")

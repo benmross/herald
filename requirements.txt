@@ -4,3 +4,6 @@ google-auth-oauthlib>=1.4
 icalendar>=6.0
 requests>=2.32
 python-dateutil>=2.9
+# The app surface's notifications (APNs over HTTP/2, ES256 provider tokens).
+httpx[http2]>=0.28
+PyJWT[crypto]>=2.8

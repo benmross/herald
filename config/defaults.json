@@ -10,7 +10,7 @@
   "telegram": {
     "_comment": "narration: messages sends what the model says between tool calls as its own Telegram message, in order (the final answer still arrives last, once). transcript keeps it all inside the single edited progress block. command_menu is what Telegram autocompletes: short offers /new, /stop and /private, full offers every command. All of them work when typed either way.",
     "narration": "messages",
-    "_api_base_comment": "api_base: where Bot API calls go. Unset is Telegram. Point it at a compatible server (the native app gateway, e.g. http://127.0.0.1:8472) and every message, button, file and topic goes there instead; Herald then adds herald_* parameters (Markdown source, message kind, turn) that Telegram never receives. Root approvals keep their own Telegram bot.",
+    "_api_base_comment": "api_base: where Bot API calls go. Unset is Telegram. Point it at a compatible Bot API server and every message, button, file and topic goes there instead. The Herald app no longer needs this: it is its own surface (surfaces.app).",
     "api_base": null,
     "_thinking_comment": "thinking: what to do with a Claude thinking block that arrives with text in it (most are empty). messages sends it as its own message, as narration is; transcript keeps it in the edited progress block; off drops it.",
     "thinking": "messages",
@@ -240,6 +240,8 @@
     "protected_paths": [],
     "_protected_paths_comment": "Paths whose existing files may not be deleted, moved or overwritten. Adding new files under them is fine. ~ and $HERALD_HOME are expanded.",
     "secret_paths": [
+      "~/.local/share/herald/apple-chat/chat.db",
+      "$HERALD_HOME/run/apple-chat",
       "~/.ssh",
       "~/.aws",
       "~/.netrc",
@@ -284,6 +286,28 @@
     "capture": true
   },
   "surfaces": {
+    "_comment": "Where you talk to Herald (docs/surfaces.md). enabled lists the conversation surfaces the herald-telegram daemon runs (telegram, app, or one an extension provides). primary is where unprompted messages go: digests, alerts, questions, approvals and files from `herald notify`; null means the first enabled one. fallback lists surfaces tried in order when the primary cannot deliver.",
+    "enabled": ["telegram"],
+    "primary": null,
+    "fallback": [],
+    "telegram": {
+      "_comment": "Telegram's own settings stay under the top-level telegram key. lifeline: while Telegram is not enabled but its bot token exists, the daemon still answers the bot with where Herald runs now, and /telegram from you switches back. null turns it on only if Telegram was used before; false turns it off.",
+      "lifeline": null
+    },
+    "app": {
+      "_comment": "The Herald app (docs/app.md): an HTTPS API on your tailnet for the iPhone and Mac apps. host is the address to serve on (the server's Tailscale IP) and port its port. devices maps each paired device's tailnet address to its name (phone or mac); nothing else is answered. tls_cert and tls_key null use $HERALD_HOME/run/apple-chat/server.crt and .key; cert_name, the machine's tailnet name, renews them with `tailscale cert`. tls false is for a loopback host only. data_dir null is ~/.local/share/herald/apple-chat (native.db, chat.db with device pins). chat_id null adopts the Telegram chat id, so conversations continue under their Telegram keys. apns holds the push team id, bundle id and host (sandbox or production); the key is the secret apple.apns.",
+      "host": null,
+      "port": 8471,
+      "devices": {},
+      "tls": true,
+      "tls_cert": null,
+      "tls_key": null,
+      "cert_name": null,
+      "data_dir": null,
+      "chat_id": null,
+      "import_history": true,
+      "apns": {"team": null, "bundle": null, "host": "sandbox"}
+    },
     "remote_control": {
       "enabled": false,
       "_comment": "Optional Claude Remote Control surface. Telegram, terminal conversations and cycles work with either provider without this service."

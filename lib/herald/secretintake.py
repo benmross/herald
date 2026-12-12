@@ -122,7 +122,7 @@ def check_path(path: str) -> str | None:
 
 def request(path: str, *, why: str, as_json: bool = False,
             minutes: int = DEFAULT_MINUTES, actor: str = "session",
-            thread_id: int | None = None) -> tuple[dict, str]:
+            thread_id: int | str | None = None) -> tuple[dict, str]:
     """Open a request and return (the request, the link). Sends nothing."""
     if problem := check_path(path):
         raise ValueError(problem)
