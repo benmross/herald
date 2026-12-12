@@ -15,6 +15,10 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 from herald import approvals, config, db, notify, private, questions
+from herald.conversation import core
+
+sys.path.insert(0, str(ROOT / "tests"))
+import surface_harness as harness  # noqa: E402
 
 
 def load(name, path):
@@ -27,19 +31,19 @@ def load(name, path):
 class Questions(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.bridge = load("questions_bridge_test", ROOT / "bin/herald-telegram")
+        cls.bridge = core
         cls.cli = load("questions_cli_test", ROOT / "bin/herald")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.patch(config, "DB_PATH", pathlib.Path(tmp.name) / "facts.db")
-        self.patch(config, "secret", mock.Mock(return_value=42))
-        self.patch(notify, "_telegram_chat_id", mock.Mock(return_value=-100))
-        self.patch(notify, "_updates_thread_id", mock.Mock(return_value=5))
-        self.api = self.patch(notify, "_telegram_api", mock.Mock(
-            return_value={"ok": True, "result": {"message_id": 77}}))
-        env = mock.patch.dict("os.environ", {"HERALD_TELEGRAM_TOPIC": "-100:9"})
+        self.surface = harness.telegram(self, secrets={
+            "telegram.user_id": 42, "telegram.chat_id": -100, "telegram.updates_thread_id": 5,
+            "telegram.bot_token": "x"})
+        self.api = self.surface.api = mock.Mock(
+            return_value={"ok": True, "result": {"message_id": 77}})
+        env = mock.patch.dict("os.environ", {"HERALD_TOPIC": "-100:9", "HERALD_TELEGRAM_TOPIC": "-100:9"})
         env.start()
         self.addCleanup(env.stop)
         self.message = {"message_id": 77, "chat": {"id": -100}, "message_thread_id": 9}
@@ -54,8 +58,13 @@ class Questions(unittest.TestCase):
         return questions.request("Which format?", options=["CSV", "JSON"], **kwargs)
 
     def tap(self, row, choice=0, **kwargs):
-        return questions.answer(row["id"], "", sender=kwargs.get("sender", 42),
-                                message=kwargs.get("message", self.message), choice=choice)
+        msg = kwargs.get("message", self.message)
+        return questions.answer(row["id"], "", by="telegram", owner=kwargs.get("sender", 42) == 42,
+                                chat=msg["chat"]["id"], thread=msg.get("message_thread_id"),
+                                message_id=msg.get("message_id"), choice=choice)
+
+    def env(self, topic):
+        return mock.patch.dict("os.environ", {"HERALD_TOPIC": topic, "HERALD_TELEGRAM_TOPIC": topic})
 
     def test_topic_routing_and_literal_question(self):
         self.ask()
@@ -67,12 +76,12 @@ class Questions(unittest.TestCase):
         self.assertEqual(len(sent["reply_markup"]["inline_keyboard"]), 2)
 
     def test_general_topic_is_distinct_from_updates(self):
-        with mock.patch.dict("os.environ", {"HERALD_TELEGRAM_TOPIC": "-100:main"}):
+        with self.env("-100:main"):
             self.ask()
         self.assertNotIn("message_thread_id", self.api.call_args.kwargs)
 
     def test_foreign_chat_topic_falls_back_to_updates(self):
-        with mock.patch.dict("os.environ", {"HERALD_TELEGRAM_TOPIC": "-999:9"}):
+        with self.env("-999:9"):
             self.ask()
         self.assertEqual(self.api.call_args.kwargs["message_thread_id"], 5)
 
@@ -93,15 +102,16 @@ class Questions(unittest.TestCase):
 
     def test_text_reply_answers_only_the_question_replied_to(self):
         row = questions.request("Name the page")
-        msg = {"chat": {"id": -100}, "message_thread_id": 9, "from": {"id": 42},
-               "reply_to_message": {"message_id": 77}, "text": "Overview"}
-        self.assertIsNone(questions.reply(msg | {"reply_to_message": {"message_id": 78}}))
-        self.assertEqual(questions.reply(msg)["answer"], "Overview")
+        self.assertIsNone(questions.reply(-100, 9, 78, "Overview", by="telegram", owner=True))
+        self.assertIsNone(questions.reply(-100, 9, 77, "Overview", by="telegram", owner=False))
+        self.assertEqual(questions.reply(-100, 9, 77, "Overview", by="telegram", owner=True)["answer"],
+                         "Overview")
         self.assertEqual(questions.get(row["id"])["answer"], "Overview")
 
     def test_approval_requires_a_tap_and_creates_one_consent_receipt(self):
         row = questions.request("Post this exact reply to the specified issue.", approval=True)
-        self.assertIsNone(questions.answer(row["id"], "yes", sender=42, message=self.message))
+        self.assertIsNone(questions.answer(row["id"], "yes", by="telegram", owner=True, chat=-100,
+                                           thread=9, message_id=77))
         answered = self.tap(row)
         self.assertTrue(answered["approved"])
         self.assertEqual(approvals.get(row["approval_id"])["state"], "done")
@@ -159,10 +169,10 @@ class Questions(unittest.TestCase):
         row = self.ask()
         with mock.patch.object(questions.time, "sleep", side_effect=lambda _: self.tap(row, 1)):
             answered = questions.wait(row["id"])
-        with mock.patch.object(self.bridge, "api"), mock.patch.object(self.bridge, "send"), \
+        with mock.patch.object(self.bridge, "send"), \
                 mock.patch.object(self.bridge, "_try_steer") as steer, \
                 mock.patch.object(self.bridge, "handle") as handle:
-            self.bridge._question_answer(answered, {"update_id": 1}, {})
+            self.bridge._question_answer(answered, self.tapped(), {})
         steer.assert_not_called()
         handle.assert_not_called()
 
@@ -174,10 +184,10 @@ class Questions(unittest.TestCase):
             con.execute("UPDATE questions SET waiter='999999999:1' WHERE id=?", (row["id"],))
         answered = self.tap(questions.get(row["id"]))
         self.assertFalse(questions.waiter_alive(answered["waiter"]))
-        with mock.patch.object(self.bridge, "api"), mock.patch.object(self.bridge, "send"), \
+        with mock.patch.object(self.bridge, "send"), \
                 mock.patch.object(self.bridge, "_try_steer", return_value=False), \
                 mock.patch.object(self.bridge, "handle") as handle:
-            self.bridge._question_answer(answered, {"update_id": 1}, {})
+            self.bridge._question_answer(answered, self.tapped(), {})
         handle.assert_called_once()
 
     def test_a_recycled_pid_is_not_the_waiter(self):
@@ -187,38 +197,42 @@ class Questions(unittest.TestCase):
 
     def test_async_answer_steers_live_topic(self):
         row = self.tap(self.ask())
-        with mock.patch.object(self.bridge, "api"), mock.patch.object(self.bridge, "send"), \
+        with mock.patch.object(self.bridge, "send"), \
                 mock.patch.object(self.bridge, "_try_steer", return_value=True) as steer, \
                 mock.patch.object(self.bridge, "handle") as handle:
-            self.bridge._question_answer(row, {"update_id": 1}, {})
-        update, key, _ = steer.call_args.args
+            self.bridge._question_answer(row, self.tapped(), {})
+        inbound, key, _ = steer.call_args.args
         self.assertEqual(key, "-100:9")
-        self.assertIn("My answer: CSV", update["message"]["text"])
+        self.assertIn("My answer: CSV", inbound.text)
         handle.assert_not_called()
 
     def test_async_answer_resumes_idle_topic(self):
         row = self.tap(self.ask())
-        with mock.patch.object(self.bridge, "api"), mock.patch.object(self.bridge, "send"), \
+        with mock.patch.object(self.bridge, "send"), \
                 mock.patch.object(self.bridge, "_try_steer", return_value=False), \
                 mock.patch.object(self.bridge, "handle") as handle:
-            self.bridge._question_answer(row, {"update_id": 1}, {})
+            self.bridge._question_answer(row, self.tapped(), {})
         handle.assert_called_once()
 
     def test_blocking_answer_does_not_start_a_second_turn(self):
         row = self.tap(self.ask(wake=False))
-        with mock.patch.object(self.bridge, "api"), mock.patch.object(self.bridge, "send"), \
+        with mock.patch.object(self.bridge, "send"), \
                 mock.patch.object(self.bridge, "_try_steer") as steer:
-            self.bridge._question_answer(row, {"update_id": 1}, {})
+            self.bridge._question_answer(row, self.tapped(), {})
         steer.assert_not_called()
 
+    def tapped(self):
+        """The tap that answered, as the core receives it."""
+        return harness.callback("question:1:0", chat=-100, thread=9, mid=77)
+
     def outside_topic(self):
-        return mock.patch.dict("os.environ", {"HERALD_TELEGRAM_TOPIC": ""})
+        return self.env("")
 
     def bridge_answer(self, row):
-        with mock.patch.object(self.bridge, "api"), mock.patch.object(self.bridge, "send") as send, \
+        with mock.patch.object(self.bridge, "send") as send, \
                 mock.patch.object(self.bridge, "_try_steer", return_value=False) as steer, \
                 mock.patch.object(self.bridge, "handle") as handle:
-            self.bridge._question_answer(row, {"update_id": 1}, {})
+            self.bridge._question_answer(row, self.tapped(), {})
         return send, steer, handle
 
     def test_approval_asked_outside_telegram_wakes_no_topic(self):
@@ -234,6 +248,7 @@ class Questions(unittest.TestCase):
         steer.assert_not_called()
         handle.assert_not_called()
         self.assertIn("Approved", send.call_args.args[1])
+        self.assertEqual(send.call_args.args[0].key, "-100:5")
         # The asking session still collects it.
         self.assertTrue(questions.result(row["id"])["approved"])
 
@@ -256,30 +271,30 @@ class Questions(unittest.TestCase):
 
     def test_explicit_own_topic_and_general_still_wake(self):
         self.assertTrue(self.ask(thread_id=9)["wake"])
-        with mock.patch.dict("os.environ", {"HERALD_TELEGRAM_TOPIC": "-100:main"}):
+        with self.env("-100:main"):
             row = self.ask()
         self.assertIsNone(row["thread_id"])
         self.assertTrue(row["wake"])
 
     def test_foreign_chat_topic_is_not_woken(self):
-        with mock.patch.dict("os.environ", {"HERALD_TELEGRAM_TOPIC": "-999:9"}):
+        with self.env("-999:9"):
             self.assertFalse(self.ask()["wake"])
 
     def test_callback_owner_check_precedes_question_lookup(self):
         update = {"callback_query": {"id": "tap", "from": {"id": 43},
                   "data": "question:1:0", "message": self.message}}
-        with mock.patch.object(self.bridge, "api") as api, \
-                mock.patch.object(questions, "answer") as answer:
-            self.bridge._handle_question_callback(update, {})
+        with mock.patch.object(questions, "answer") as answer:
+            self.bridge._handle_question_callback(self.surface.to_inbound(update), {})
         answer.assert_not_called()
-        self.assertEqual(api.call_args.kwargs["text"], "Not your Herald.")
+        self.assertEqual(self.api.call_args.args[0], "answerCallbackQuery")
+        self.assertEqual(self.api.call_args.kwargs["text"], "Not your Herald.")
 
     def test_private_topic_text_is_not_stored_as_an_answer(self):
-        update = {"message": {"chat": {"id": -100}, "message_thread_id": 9,
+        update = {"message": {"chat": {"id": -100}, "message_thread_id": 9, "from": {"id": 42},
                               "reply_to_message": {"message_id": 77}, "text": "private"}}
         with mock.patch.dict(self.bridge._private, {"-100:9": {}}), \
                 mock.patch.object(questions, "reply") as reply:
-            self.assertFalse(self.bridge._question_text(update, {}))
+            self.assertFalse(self.bridge._question_text(self.surface.to_inbound(update), {}))
         reply.assert_not_called()
 
     def test_dispatch_records_reply_before_regular_message_steering(self):
@@ -290,7 +305,7 @@ class Questions(unittest.TestCase):
                 mock.patch.object(self.bridge, "_checkpoint"), \
                 mock.patch.object(self.bridge, "_maybe_restart"), \
                 mock.patch.object(self.bridge, "_try_steer") as steer:
-            self.bridge._dispatch(update, {})
+            self.bridge._dispatch(self.surface.to_inbound(update), {})
         answered.assert_called_once()
         self.assertEqual(answered.call_args.args[0]["answer"], "JSON")
         steer.assert_not_called()

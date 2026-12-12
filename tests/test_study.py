@@ -8,6 +8,7 @@ import pathlib
 import sqlite3
 import sys
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -22,13 +23,15 @@ SET = {"title": "t", "area": "X", "items": [
 ]}
 
 
-class FakeApi:
+class FakeDelivery:
+    """Stands in for study.deliver: records (row, Outbound), reaches nobody."""
+
     def __init__(self):
         self.calls = []
 
-    def __call__(self, method, **params):
-        self.calls.append((method, params))
-        return {"ok": True}
+    def __call__(self, row, out):
+        self.calls.append((dict(row), out))
+        return True
 
 
 def fresh():
@@ -60,48 +63,59 @@ class Normalise(unittest.TestCase):
 
 class Flow(unittest.TestCase):
     def setUp(self):
-        self.con, self.api = fresh(), FakeApi()
+        self.con, self.api = fresh(), FakeDelivery()
+        patcher = mock.patch.object(study, "deliver", self.api)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.sid = study.create(self.con, SET, -100, 7)
-        study.start(self.api, self.con, self.sid)
+        study.start(self.con, self.sid)
+
+    def test_questions_go_to_the_sets_topic_with_their_buttons(self):
+        row, first = self.api.calls[0]
+        self.assertEqual((row["chat_id"], row["thread_id"]), (-100, 7))
+        self.assertIn("**t**", first.markdown)
+        _, question = self.api.calls[1]
+        self.assertEqual(question.kind, "request")
+        self.assertEqual(question.buttons[-1][-1].data, f"study:{self.sid}:x")
 
     def test_whole_set_then_review(self):
-        handled, review = study.on_text(self.api, self.con, -100, 7, "2")
+        handled, review = study.on_text(self.con, -100, 7, "2")
         self.assertTrue(handled)
         self.assertIsNone(review)
-        toast, review = study.on_callback(self.api, self.con, f"study:{self.sid}:1:c:1")
+        toast, review = study.on_callback(self.con, f"study:{self.sid}:1:c:1")
         self.assertEqual(toast, "Right")
-        handled, _ = study.on_text(self.api, self.con, -100, 7, "my proof")
+        handled, _ = study.on_text(self.con, -100, 7, "my proof")
         self.assertTrue(handled)
         # While waiting on a rating, typing is conversation, not an answer.
-        self.assertEqual(study.on_text(self.api, self.con, -100, 7, "hm?"), (False, None))
-        _, review = study.on_callback(self.api, self.con, f"study:{self.sid}:2:r:p")
+        self.assertEqual(study.on_text(self.con, -100, 7, "hm?"), (False, None))
+        _, review = study.on_callback(self.con, f"study:{self.sid}:2:r:p")
         self.assertEqual(review["kind"], "review")
         self.assertIn("my proof", review["prompt"])
         self.assertIn("Self-rating: partial", review["prompt"])
         self.assertIsNone(study.active_for(self.con, -100, 7))
 
     def test_double_tap_advances_once(self):
-        study.on_text(self.api, self.con, -100, 7, "2")
-        study.on_callback(self.api, self.con, f"study:{self.sid}:1:c:0")
-        toast, _ = study.on_callback(self.api, self.con, f"study:{self.sid}:1:c:1")
+        study.on_text(self.con, -100, 7, "2")
+        study.on_callback(self.con, f"study:{self.sid}:1:c:0")
+        toast, _ = study.on_callback(self.con, f"study:{self.sid}:1:c:1")
         self.assertEqual(toast, "Already answered")
         row = self.con.execute("SELECT pos FROM study_sets WHERE id = ?", (self.sid,)).fetchone()
         self.assertEqual(row["pos"], 2)
 
     def test_review_carries_the_summary(self):
-        _, review = study.on_callback(self.api, self.con, f"study:{self.sid}:x")
+        _, review = study.on_callback(self.con, f"study:{self.sid}:x")
         self.assertIsNone(review)  # nothing answered, nothing to review
         sid = study.create(self.con, SET, -100, 7)
-        study.on_text(self.api, self.con, -100, 7, "2")
-        _, review = study.on_callback(self.api, self.con, f"study:{sid}:x")
+        study.on_text(self.con, -100, 7, "2")
+        _, review = study.on_callback(self.con, f"study:{sid}:x")
         self.assertNotIn("None", review["prompt"].splitlines()[0])
         self.assertIn("1/1 checked", review["prompt"].splitlines()[0])
 
     def test_not_an_answer_goes_back_to_the_session(self):
-        study.on_text(self.api, self.con, -100, 7, "2")
-        study.on_callback(self.api, self.con, f"study:{self.sid}:1:c:1")
-        study.on_text(self.api, self.con, -100, 7, "done with my exam, end this")
-        toast, relay = study.on_callback(self.api, self.con, f"study:{self.sid}:2:n")
+        study.on_text(self.con, -100, 7, "2")
+        study.on_callback(self.con, f"study:{self.sid}:1:c:1")
+        study.on_text(self.con, -100, 7, "done with my exam, end this")
+        toast, relay = study.on_callback(self.con, f"study:{self.sid}:2:n")
         self.assertEqual(relay["kind"], "relay")
         self.assertIn("done with my exam", relay["prompt"])
         row = study.active_for(self.con, -100, 7)
@@ -110,10 +124,10 @@ class Flow(unittest.TestCase):
             "SELECT 1 FROM study_answers WHERE set_id = ? AND idx = 2", (self.sid,)).fetchone())
 
     def test_other_topic_is_untouched(self):
-        self.assertEqual(study.on_text(self.api, self.con, -100, 8, "2"), (False, None))
+        self.assertEqual(study.on_text(self.con, -100, 8, "2"), (False, None))
 
     def test_commands_pass_through(self):
-        self.assertEqual(study.on_text(self.api, self.con, -100, 7, "/new"), (False, None))
+        self.assertEqual(study.on_text(self.con, -100, 7, "/new"), (False, None))
 
 
 if __name__ == "__main__":

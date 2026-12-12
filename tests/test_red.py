@@ -27,6 +27,9 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from herald import db, red  # noqa: E402
 
+sys.path.insert(0, str(ROOT / "tests"))
+import surface_harness as harness  # noqa: E402
+
 DDL = """
 CREATE TABLE actions (id INTEGER PRIMARY KEY, ts TEXT NOT NULL, actor TEXT NOT NULL,
     tier TEXT NOT NULL, kind TEXT NOT NULL, target TEXT, summary TEXT NOT NULL,
@@ -305,8 +308,9 @@ class Issues(RedTier):
     def test_plain_display_neither_formats_nor_truncates_the_issue(self):
         from herald import notify
         text = red.render("github.issue", self.PAYLOAD)
-        with mock.patch.object(notify, "_telegram_chat_id", return_value=1), \
-                mock.patch.object(notify, "_telegram_api", return_value={"ok": True}) as api:
+        surface = harness.telegram(self, secrets={"telegram.chat_id": 1})
+        api = surface.api = mock.Mock(return_value={"ok": True, "result": {"message_id": 3}})
+        if True:
             self.assertTrue(notify.ask(1, text, plain=True, thread_id=9))
             self.assertEqual(api.call_args.kwargs["text"], text)
             self.assertNotIn("parse_mode", api.call_args.kwargs)
@@ -323,12 +327,14 @@ class ApprovalTopic(unittest.TestCase):
 
         def api(method, **kw):
             sent.update(kw)
-            return {"ok": True}
+            return {"ok": True, "result": {"message_id": 3}}
 
-        with mock.patch.dict("os.environ", env, clear=False), \
-                mock.patch.object(notify, "_telegram_chat_id", lambda: -100), \
-                mock.patch.object(notify, "_updates_thread_id", lambda: 5), \
-                mock.patch.object(notify, "_telegram_api", api):
+        surface = harness.telegram(self, secrets={"telegram.chat_id": -100,
+                                                  "telegram.updates_thread_id": 5})
+        surface.api = api
+        if "HERALD_TELEGRAM_TOPIC" in env:
+            env = {**env, "HERALD_TOPIC": env["HERALD_TELEGRAM_TOPIC"]}
+        with mock.patch.dict("os.environ", env, clear=False):
             self.assertTrue(notify.ask(1, "Open this pull request?"))
         return sent
 
@@ -340,6 +346,7 @@ class ApprovalTopic(unittest.TestCase):
         import os
         env = dict(os.environ)
         env.pop("HERALD_TELEGRAM_TOPIC", None)
+        env.pop("HERALD_TOPIC", None)
         with mock.patch.dict("os.environ", env, clear=True):
             self.assertEqual(self.ask({})["message_thread_id"], 5)
 

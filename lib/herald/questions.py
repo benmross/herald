@@ -116,9 +116,13 @@ def request(question: str, *, options: list[str] | None = None, approval: bool =
              approval_id, int(wake), time.time() + timeout)).lastrowid
     try:
         from . import surfaces
-        refs = surfaces.get(address.surface).send(address, Outbound(
-            markdown=text, plain=True, kind="request",
-            buttons=[[Button(option, f"{CALLBACK}:{question_id}:{i}")] for i, option in enumerate(options)]))
+        try:
+            refs = surfaces.get(address.surface).send(address, Outbound(
+                markdown=text, plain=True, kind="request",
+                buttons=[[Button(option, f"{CALLBACK}:{question_id}:{i}")] for i, option in enumerate(options)]))
+        except surfaces.SurfaceError as exc:
+            # Callers (`herald ask`) report a RuntimeError as "not delivered".
+            raise RuntimeError("could not deliver the question") from exc
         if not refs or refs[0].id is None:
             raise RuntimeError("could not deliver the question")
         with db.session() as con:

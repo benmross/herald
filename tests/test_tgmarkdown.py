@@ -14,6 +14,9 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 from herald import notify, tgmarkdown  # noqa: E402
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import surface_harness as harness  # noqa: E402
+
 
 class ViewerContent(unittest.TestCase):
     def test_deep_headings_keep_their_words(self):
@@ -91,13 +94,20 @@ class ViewerContent(unittest.TestCase):
 
 
 class Delivery(unittest.TestCase):
+    def setUp(self):
+        self.surface = harness.telegram(self, secrets={"telegram.chat_id": 123})
+
+    def upload(self):
+        """Replace the Bot API upload; args (method, field, filename, blob)."""
+        return mock.patch.object(self.surface, "upload", mock.Mock(
+            return_value={"ok": True, "result": {"message_id": 5}}))
+
     def test_uploaded_bytes_are_adapted_without_changing_the_file(self):
         original = b"### Missing heading\n- [ ] Pending\n"
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "report.MD"
             path.write_bytes(original)
-            with mock.patch.object(notify, "_telegram_chat_id", return_value=123), \
-                 mock.patch.object(notify, "_telegram_upload", return_value={"ok": True}) as upload:
+            with self.upload() as upload:
                 self.assertTrue(notify.telegram_document(path, caption="Report", thread_id=9,
                                                         record=False))
             self.assertEqual(path.read_bytes(), original)
@@ -114,8 +124,7 @@ class Delivery(unittest.TestCase):
                 with self.subTest(name=name, verbatim=verbatim):
                     path = pathlib.Path(tmp) / name
                     path.write_bytes(original)
-                    with mock.patch.object(notify, "_telegram_chat_id", return_value=123), \
-                         mock.patch.object(notify, "_telegram_upload", return_value={"ok": True}) as upload:
+                    with self.upload() as upload:
                         notify.telegram_document(path, thread_id=9, record=False, verbatim=verbatim)
                     self.assertEqual(upload.call_args.args[3], original)
 

@@ -20,6 +20,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from herald import think  # noqa: E402
+from herald.conversation import working as working_mod  # noqa: E402
+from herald.surfaces import Address  # noqa: E402
+
+sys.path.insert(0, str(ROOT / "tests"))
+import surface_harness as harness  # noqa: E402
 
 
 def _events(*messages) -> list:
@@ -90,24 +95,24 @@ class NothingIsDropped(unittest.TestCase):
 
 
 class _Bridge(unittest.TestCase):
-    """The bridge's renderer, with Telegram's API stubbed out."""
+    """A turn's progress on the Telegram surface, with its Bot API recorded."""
 
     NARRATION = "transcript"
 
     def setUp(self):
-        src = (ROOT / "bin" / "herald-telegram").read_text()
-        self.mod = types.ModuleType("tg")
-        self.mod.__dict__["__file__"] = str(ROOT / "bin" / "herald-telegram")
-        exec(compile(src.split("def main()")[0], "herald-telegram", "exec"),
-             self.mod.__dict__)
-        self.sent = []
+        self.mod = working_mod
+        self.surface = harness.telegram(self)
+        self.sent = self.surface.bot.calls
         def api(method, **kw):
             self.sent.append((method, kw))
             mid = (sum(m == "sendMessage" for m, _ in self.sent)
                    if method == "sendMessage" else kw.get("message_id", 7))
             return {"ok": True, "result": {"message_id": mid}}
-        self.mod.api = api
-        self.w = self.mod.Working(chat_id=1, narration=self.NARRATION)
+        self.set_api(api)
+        self.w = self.mod.Working(Address("telegram", 1), narration=self.NARRATION)
+
+    def set_api(self, api):
+        self.surface.api = api
 
 
 class TheTranscript(_Bridge):
@@ -350,7 +355,7 @@ class NarrationAsMessages(_Bridge):
                 self.assertLessEqual(w._display_units(params["text"]), 4096)
 
     def test_failed_interim_send_is_not_marked_as_delivered(self):
-        self.mod.api = lambda *args, **kw: {"ok": False}
+        self.set_api(lambda *args, **kw: {"ok": False})
         self.assertFalse(self.w.on_progress(think.Progress("interim", "Keep this reply.")))
         self.assertFalse(self.w.already_sent("Keep this reply."))
 
@@ -421,26 +426,22 @@ class NarrationAsMessages(_Bridge):
         self.assertEqual(len([t for t in self.texts() if "First half, held." in t]), 1)
 
     def test_the_setting_chooses_the_mode(self):
-        self.assertEqual(self.mod.Working(chat_id=1).narration, "messages")
+        self.assertEqual(self.mod.Working(Address("telegram", 1)).narration, "messages")
 
 
 class TypingIndicator(unittest.TestCase):
     """The General topic carries no thread id, but its indicator needs one."""
 
     def _typing(self, chat_id, thread_id=None, responses=()):
-        src = (ROOT / "bin" / "herald-telegram").read_text()
-        mod = types.ModuleType("tg")
-        mod.__dict__["__file__"] = str(ROOT / "bin" / "herald-telegram")
-        exec(compile(src.split("def main()")[0], "herald-telegram", "exec"),
-             mod.__dict__)
+        surface = harness.telegram(self)
         calls, replies = [], list(responses)
 
         def api(method, **params):
             calls.append((method, params.get("message_thread_id")))
             return replies.pop(0) if replies else {"ok": True}
 
-        mod.api = api
-        return mod.Working(chat_id=chat_id, thread_id=thread_id), calls
+        surface.api = api
+        return working_mod.Working(Address("telegram", chat_id, thread_id)), calls
 
     def test_general_topic_is_addressed_explicitly(self):
         w, calls = self._typing(-100)
