@@ -213,3 +213,71 @@ sent in the app stay in `native.db` for the next switch.
 Root approvals are unaffected: `herald-rootd` keeps its own Telegram bot,
 which goes back to Telegram itself once `telegram.api_base` is unset. Its
 threads from the gateway era stay in the app, read-only.
+
+## Additions for the timeline client (11 December 2026)
+
+Designed in the app repository's `docs/UX.md`. All endpoints keep the existing
+auth; old clients ignore what they do not use.
+
+### Pairing any install
+
+An address allowlist (`devices`) only fits one person's tailnet. A device can
+also pair with a one-time code, so other installs need no IP configuration:
+
+- `herald app pair [--name phone]` prints a code (eight characters,
+  valid ten minutes, single use) and a `herald://pair?url=<https base>&code=<code>`
+  link (also as a QR code in the terminal).
+- `POST /v1/pair` {code, name, token} with no Authorization header: a valid
+  code pins the token's digest under a new device name and returns
+  {device, bootstrap}. Wrong or expired codes get 403; five failures in ten
+  minutes lock pairing for ten minutes.
+- When `devices` is empty, any tailnet address may pair with a code; when it is
+  set, listed addresses still pair by first token as before.
+- `herald app devices` lists paired devices; `herald app forget <name>` removes one.
+
+### Session context
+
+`GET /v1/context?thread=` returns what the context panel shows:
+{engine, model, effort, account, session: {id, started, turns},
+context: {tokens, window}, cwd, machine, branch, running: {turn, started, step}|null,
+requests: [pending request cards], outputs: [{path, action, turn, at, file_id?}],
+todos: [{text, state}], agents: [{id, description, state}], private}.
+`GET /v1/usage` returns subscription limits as structured data
+{engines: [{engine, account, windows: [{name, used_pct, resets_at}]}]}.
+
+### Session controls (no chat messages)
+
+`POST /v1/session` {thread, model?, effort?, account?, engine?, new?: bool,
+resume?: session_id} applies the same changes as /model, /effort, /account,
+/claude, /codex, /new and /resume, and answers {context}. The change is
+recorded as a `notice` turn event (rendered as a divider), not a message.
+`GET /v1/models` lists {engine, models: [{id, label, efforts}]}.
+
+### Inbox
+
+Unprompted deliveries (digests, alerts, opportunity pushes, `herald notify`
+messages and files) and pending questions and approvals form an inbox:
+
+- `GET /v1/inbox?before=&limit=` → {items: [{id, kind: notice|request|file,
+  title, markdown, buttons?, files?, at, state: new|seen|done, thread?,
+  message_id?}]}, newest first.
+- `PATCH /v1/inbox/<id>` {state}.
+- Stream event `{"type": "inbox", item}` on new or changed items.
+- Inbox items still live in the Updates topic for clients that do not know
+  the inbox.
+
+### Sending during a turn
+
+`POST /v1/send` takes `queue: true` to hold the message until the running
+turn ends (then it is sent as usual); queued messages are listed in
+`/v1/context` as `queued` and removable with `DELETE /v1/queue/<id>`.
+Unqueued messages sent during a turn steer it, reported by `input.received`
+and `input.steered` {message_id, step} events.
+
+### Turn shape
+
+The client groups each turn's events by `turn`: text segments (merged by
+segment id), tool calls (by id, nested under an agent when `parent` is set),
+thinking, agents, requests, and `turn.ended` {state, answer segment, usage,
+context, ms}. Messages with kind `progress` and `interim` are hidden when a
+turn has events; turns from before events existed render from messages.
