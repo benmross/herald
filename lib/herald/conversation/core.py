@@ -41,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime
 
 from .. import (activity, approvalflow, approvals, config, db, handoff, limitchoice, limitresume,
@@ -102,6 +103,7 @@ _state_lock = threading.Lock()          # guards save_state() itself
 _topic_locks_guard = threading.Lock()   # guards creation of the locks below
 _topic_locks: dict[str, threading.Lock] = {}
 _topic_name_retry: dict[str, float] = {}
+_live_turns: dict[str, "Working"] = {}  # topic -> the turn running in it (event stream)
 
 #: The live state, once the daemon has loaded it.
 state: dict | None = None
@@ -297,7 +299,7 @@ def _plain(html_text: str) -> str:
 def send(address: Address, text: str, *, markup: bool = True, durable: bool = False,
          session_id: str | None = None, turn_root: str | None = None,
          turn_paused: bool = False, kind: str = "system", turn: str | None = None,
-         html: str | None = None) -> list:
+         html: str | None = None, notice: str | None = None) -> list:
     """One message, rendered by its surface from Markdown. Returns the ids of
     the messages that landed, which is how a reply to one of them later
     finds its session.
@@ -307,8 +309,12 @@ def send(address: Address, text: str, *, markup: bool = True, durable: bool = Fa
     `durable` queues each piece in the outbox first, so a reply survives an
     outage or a restart; `turn_root` consumes the turn's journal entry in
     the same commit, before any I/O, because a crash can come anywhere
-    between completion and the surface's answer.
+    between completion and the surface's answer. `notice` (model, session,
+    limit, account, provider, resume) also emits it as a `notice` event, which
+    a timeline surface shows as a divider.
     """
+    if notice:
+        emit(address, "notice", None, kind=notice, text=_plain(text) if not markup else text)
     surface = surface_of(address)
     durable = durable and not is_private(address.key)
     ids: list = []
@@ -827,7 +833,7 @@ def handle(inbound: Inbound, state: dict) -> None:
             ts["handoff_from"] = ended
             ts["handoff_after_new"] = True
         _clear_context(ts)
-        note = send(address, topicstatus.new_note(ts, had, kept=keep))
+        note = send(address, topicstatus.new_note(ts, had, kept=keep), notice="session")
         # The command and its answer are the last two messages of the
         # conversation they ended, so a reply to either one resumes it.
         _remember_turn(address, key, ended, ts, [*inbound.message_ids, *note], turns=turns)
@@ -883,7 +889,8 @@ def handle(inbound: Inbound, state: dict) -> None:
             ts["last_ts"] = time.time()
         _sync_topic_name(ts, key, address)
         send(address, topicstatus.switch_note(ts, before, had, dropped) if switched else
-             topicstatus.same_conversation_note(ts, f"Model set to {topicstatus.model_name(*topicstatus.resolved(ts)[:2])}."))
+             topicstatus.same_conversation_note(ts, f"Model set to {topicstatus.model_name(*topicstatus.resolved(ts)[:2])}."),
+             notice="model")
         print(f"[{key}] engine set to {engine}, model {model}")
         return
 
@@ -920,7 +927,7 @@ def handle(inbound: Inbound, state: dict) -> None:
             send(address, f"Not a level I know. One of: {', '.join(think.EFFORTS)}.")
             return
         ts["effort"] = level
-        send(address, _effort_note(ts))
+        send(address, _effort_note(ts), notice="model")
         print(f"[{key}] effort set to {level}")
         return
 
@@ -947,7 +954,7 @@ def handle(inbound: Inbound, state: dict) -> None:
         ts.pop("handoff_after_new", None)
         _clear_context(ts)
         notices = send(address, f"*Back in the conversation from "
-                                f"{when.strftime('%-d %b, %-I:%M %p')}.*")
+                                f"{when.strftime('%-d %b, %-I:%M %p')}.*", notice="resume")
         print(f"[{key}] resumed {target['session_id'][:8]} by reply")
 
     # Asked for by name, so neither idleness nor the turn ceiling rotates it.
@@ -1018,7 +1025,8 @@ def handle(inbound: Inbound, state: dict) -> None:
             engine, until = move
             lifted = config.clock(datetime.fromtimestamp(until, tz=config.tz()))
             notices += send(address, f"{ts['engine'].capitalize()} is at its limit until "
-                                     f"{lifted}, so I'm continuing on {engine.capitalize()}.")
+                                     f"{lifted}, so I'm continuing on {engine.capitalize()}.",
+                            notice="provider")
             _move_to(ts, engine, key, "at limit before the turn")
             reason, resume = "moved provider", None
     if pv is None:
@@ -1114,9 +1122,14 @@ def handle(inbound: Inbound, state: dict) -> None:
                     from .. import claude_accounts
                     claude_accounts.release(lease)
 
+    turn_id = uuid.uuid4().hex[:16]
     with activity.Turn("telegram", key):
         posted: list = [*inbound.message_ids, *notices]
-        with Working(address, surface=surface, private=pv is not None) as working:
+        with Working(address, surface=surface, private=pv is not None, turn=turn_id) as working:
+            _live_turns[key] = working
+            working.emit("turn.started", by=list(inbound.message_ids), engine=engine, model=model,
+                         effort=effort if effort is not None else config.get(f'engines.{engine}.effort'),
+                         account=ts.get("claude_account_preference") or ts.get("codex_account_preference"))
             result = attempt(working, bool(reason), resume)
             took = working.elapsed
             working.settle(result.text if result.ok else "",
@@ -1135,7 +1148,8 @@ def handle(inbound: Inbound, state: dict) -> None:
             posted += working.message_ids
             ts["handoff_from"] = resume
             ts.pop("handoff_after_new", None)
-            with Working(address, surface=surface, private=pv is not None) as working:
+            with Working(address, surface=surface, private=pv is not None, turn=turn_id) as working:
+                _live_turns[key] = working
                 result = attempt(working, True, None)
             if result.ok:
                 posted += send(address, "*(lost this topic's earlier transcript, "
@@ -1143,6 +1157,7 @@ def handle(inbound: Inbound, state: dict) -> None:
                 reason = "resume failed"
 
         posted += working.message_ids
+        answer_ids: list = []
         if journal_root:
             with _journal_lock:
                 record = {name: getattr(result, name, None) for name in
@@ -1158,9 +1173,11 @@ def handle(inbound: Inbound, state: dict) -> None:
             ts["context_tokens"] = getattr(result, "context_tokens", None)
             ts["context_window"] = getattr(result, "context_window", None)
             if not working.already_sent(result.text):
-                posted += send(address, result.text or "(no reply)",
-                               durable=pv is None, session_id=result.session_id or ts.get("session_id"),
-                               turn_root=journal_root, kind="reply", turn=working.turn)
+                working.text_event(result.text or "(no reply)", interim=False)
+                answer_ids = send(address, result.text or "(no reply)",
+                                  durable=pv is None, session_id=result.session_id or ts.get("session_id"),
+                                  turn_root=journal_root, kind="reply", turn=working.turn)
+                posted += answer_ids
             elif journal_root:
                 with db.session() as con:
                     tgturns.finish_in(con, journal_root)
@@ -1182,7 +1199,7 @@ def handle(inbound: Inbound, state: dict) -> None:
             ts['_crash_resume'] = bool(ts['session_id'])
         else:
             if not (result.rate_limited and pv is None):
-                send(address, f"That failed: {(result.error or 'unknown')[:300]}",
+                answer_ids = send(address, f"That failed: {(result.error or 'unknown')[:300]}",
                      durable=pv is None, session_id=result.session_id or ts.get("session_id"),
                      turn_root=journal_root, turn_paused=True, kind="reply", turn=working.turn)
             elif journal_root:
@@ -1213,14 +1230,24 @@ def handle(inbound: Inbound, state: dict) -> None:
         if pv is None:
             _remember_turn(address, key, result.session_id or resume, ts, posted,
                            turns=ts.get("turns", 0))
-        _turn_done(address, working.turn, result)
+        if _live_turns.get(key) is working:
+            _live_turns.pop(key, None)
+        _turn_done(address, working.turn, result, working=working, answer=answer_ids,
+                   took=took, model=getattr(result, "model", None) or model)
 
 
-def _turn_done(address: Address, turn: str, result) -> None:
+def _turn_done(address: Address, turn: str, result, *, working=None, answer=None,
+               took: float | None = None, model: str | None = None) -> None:
     """Tell the surface the turn has ended, so it can stop showing it as
     running and, when the answer already went out as narration (no separate
     reply was sent), still notify for the end of the turn."""
     state_name = "ok" if result.ok else "cancelled" if result.cancelled else "failed"
+    if working is not None:
+        working.emit("turn.ended", state=state_name, answer=list(answer or []),
+                     ms=int((took or 0) * 1000), cost_usd=getattr(result, "cost_usd", None), model=model,
+                     context_tokens=getattr(result, "context_tokens", None),
+                     context_window=getattr(result, "context_window", None),
+                     **({"error": (result.error or "")[:300]} if not result.ok and not result.cancelled else {}))
     try:
         surface_of(address).turn_done(address, turn, state_name)
     except Exception as exc:  # noqa: BLE001 -- the turn itself is finished
@@ -1619,8 +1646,14 @@ def _try_steer(inbound: Inbound, key: str, state: dict | None = None) -> bool:
             return False
 
     snippet = think.current_progress(key)
-    after = f" after: {snippet}" if snippet else " after the current step"
-    send(address, f"*Got it — folding this in{after}.*")
+    live = _live_turns.get(key)
+    surface = surface_of(address)
+    if live is not None:
+        live.emit("input.steered", message=list(inbound.message_ids), step=live._steps,
+                  after=snippet or "")
+    if surface.capabilities.acknowledge_steer:
+        after = f" after: {snippet}" if snippet else " after the current step"
+        send(address, f"*Got it — folding this in{after}.*")
     print(f"[{key}] steered mid-turn (private)" if key in _private else
           f"[{key}] steered mid-turn ({snippet or 'no progress yet'})")
     return True
@@ -1946,6 +1979,10 @@ def _dispatch(inbound: Inbound, state: dict) -> None:
         text = inbound.text if inbound.kind == "message" else ""
         if inbound.kind == "callback":
             from . import limits, pickers
+            if inbound.owner and inbound.callback is not None:
+                cb = inbound.callback
+                emit(inbound.address, "request.resolved", None,
+                     message=cb.ref.id if cb.ref else None, data=cb.data)
             if data.startswith("limit:"):
                 limits._handle_limit_callback(inbound, state)
             elif data.startswith(questions.CALLBACK + ":"):
@@ -2025,6 +2062,10 @@ def ingest(inbound: Inbound) -> bool:
         raise RuntimeError("the conversation core is not running")
     if not _journal_receive(inbound):
         return False
+    if inbound.owner and inbound.kind == "message" and inbound.message_ids:
+        live = _live_turns.get(inbound.key)
+        emit(inbound.address, "input.received", live.turn if live else None,
+             message=list(inbound.message_ids), turn=live.turn if live else None)
     threading.Thread(target=_dispatch, args=(inbound, state), daemon=True).start()
     return True
 

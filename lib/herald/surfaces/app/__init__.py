@@ -367,7 +367,24 @@ class AppSurface(Surface):
         except ValueError as exc:
             raise SurfaceError(str(exc)) from exc
         self._log("out", "send", address, m["id"], plain)
+        if out.kind == "request" and out.buttons:
+            self._request_event(store, address, m["id"], out, private)
         return [MessageRef(address, m["id"])]
+
+    def _request_event(self, store, address: Address, message_id, out: Outbound, private: bool) -> None:
+        """Something that needs the person, for the timeline's request cards
+        (the core emits request.resolved when it is answered)."""
+        datas = [b.data or "" for row in out.buttons for b in row]
+        kind = ("approval" if any(d.startswith(("approve:", "deny:")) for d in datas) else
+                "question" if any(d.startswith("question:") for d in datas) else "choice")
+        try:
+            store.turn_event(self._thread(address), {
+                "type": "request", "turn": out.turn, "at": time.time(),
+                "data": {"message": message_id, "kind": kind, "prompt": out.markdown,
+                         "options": [b.to_dict() for row in out.buttons for b in row]}},
+                private=private)
+        except Exception as exc:  # noqa: BLE001 -- the message itself landed
+            print(f"app: request event not stored ({type(exc).__name__})", file=sys.stderr)
 
     def edit(self, ref: MessageRef, out: Outbound) -> bool:
         remote = self._remote("edit", ref=ref.to_dict(), out=out.to_dict())

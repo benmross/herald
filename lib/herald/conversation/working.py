@@ -25,6 +25,7 @@ rejects an edit to identical content, and hammering edits earns a 429.
 """
 from __future__ import annotations
 
+import json
 import re
 import sys
 import threading
@@ -110,7 +111,7 @@ class Working:
     """One progress block per turn, updated as the turn runs."""
 
     def __init__(self, address: Address, *, surface=None, narration: str | None = None,
-                 private: bool = False):
+                 private: bool = False, turn: str | None = None):
         from .. import surfaces
         self.address = address
         self.surface = surface or surfaces.get(address.surface)
@@ -147,7 +148,10 @@ class Working:
         self.message_ids: list = []          # everything this turn has posted
         self.journal_root: str | None = None
         # Groups this turn's status, tool calls and reply for a surface.
-        self.turn = uuid.uuid4().hex[:16]
+        self.turn = turn or uuid.uuid4().hex[:16]
+        self._segment = 0                    # text segments emitted so far (event stream)
+        self._agent_steps: dict[str, int] = {}
+        self._thinking_emitted = 0.0
         self._agents: dict[str, AgentCard] = {}  # subagents, by their Agent call
         # Steps whose call id is known: id -> [line index, started, ended, ok]
         self._tools: dict[str, list] = {}
@@ -180,6 +184,50 @@ class Working:
     def _is_private(self) -> bool:
         return self.private or _core().is_private(self.key)
 
+    # -- the turn event stream (surfaces.model.EVENTS) -------------------------
+    def emit(self, type_: str, **data) -> None:
+        if self.surface.capabilities.events:
+            _core().emit(self.address, type_, self.turn, **data)
+
+    def text_event(self, markdown: str, *, interim: bool, agent: str | None = None) -> int:
+        """One text segment of the turn, in order. Returns its number."""
+        segment = self._segment
+        self._segment += 1
+        self.emit("text", segment=segment, markdown=markdown, interim=interim,
+                  **({"agent": agent} if agent else {}))
+        return segment
+
+    def _detail_events(self, detail: str) -> None:
+        """A structured tool call: its full input and output for the timeline,
+        plus the files it wrote and the plan it keeps."""
+        try:
+            info = json.loads(detail)
+        except ValueError:
+            return
+        tool_id, name, state = str(info.get("id") or ""), info.get("name"), info.get("state")
+        if not tool_id:
+            return
+        if state == "running":
+            self.emit("tool.started", id=tool_id, agent=None, name=name, input=info.get("input"))
+            raw = info.get("input")
+            try:
+                args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except ValueError:
+                args = {}
+            if not isinstance(args, dict):
+                return
+            path = args.get("file_path") or args.get("notebook_path")
+            if path and name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+                self.emit("files", path=str(path), action="created" if name == "Write" else "edited")
+            if name == "TodoWrite" and isinstance(args.get("todos"), list):
+                self.emit("todos", items=[{"text": t.get("content") or t.get("activeForm") or "",
+                                           "state": t.get("status") or "pending"}
+                                          for t in args["todos"] if isinstance(t, dict)])
+        else:
+            self.emit("tool.finished", id=tool_id, agent=None, name=name,
+                      state="error" if state == "error" else "ok",
+                      ms=info.get("ms"), output=info.get("output"))
+
     def on_progress(self, event) -> bool | None:
         """Passed straight to think.think() as on_progress=.
 
@@ -200,6 +248,7 @@ class Working:
                     self.surface.tool_detail(self.address, self.turn, text)
                 except Exception:  # noqa: BLE001 -- a detail view never fails a turn
                     pass
+                self._detail_events(text)
             return
         if kind == "thinking_tokens":
             return self._note_thinking(text)
@@ -207,10 +256,14 @@ class Working:
             return self._agent_event(kind, getattr(event, "agent", None) or "", text)
         if kind == "tool_done":
             self._last_event = time.monotonic()
+            ms = None
             with self._lock:
                 entry = self._tools.get(getattr(event, "tool", None) or "")
                 if entry is not None and entry[2] is None:
                     entry[2], entry[3], self._dirty = time.monotonic(), text != "error", True
+                    ms = int((entry[2] - entry[1]) * 1000)
+            self.emit("tool.finished", id=getattr(event, "tool", None), agent=None,
+                      state="error" if text == "error" else "ok", ms=ms)
             return
         self._last_event = time.monotonic()
         with self._lock:
@@ -232,12 +285,14 @@ class Working:
             # answer, so there is nothing to hold: say them now, in order.
             mode = config.get("telegram.thinking", "messages")
             if mode == "off":
+                self.emit("thinking", text=text)
                 return
             if mode == "messages" and self.narration == "messages":
+                self.emit("thinking", text=text)
                 self._flush_pending()
-                self._post(text)
+                self._post(text, segment=False)
                 return
-            kind = "reasoning"
+            kind = "reasoning"   # into the block, and a thinking event below
         if self.narration == "messages" and kind == "text":
             # The turn's last text block is its answer, which the caller sends
             # itself, so a block is held until something follows it. A tool call
@@ -248,6 +303,14 @@ class Working:
             return
         if kind == "tool":
             self._flush_pending()
+            self.emit("tool.started", id=getattr(event, "tool", None), agent=None, summary=text)
+        elif kind in ("text", "reasoning"):
+            # Transcript mode, or a reasoning summary: it stays in the block,
+            # and is still a segment of the turn's timeline.
+            if kind == "reasoning":
+                self.emit("thinking", text=text)
+            else:
+                self.text_event(text, interim=True)
         with self._lock:
             if kind in ("text", "reasoning"):
                 self._lines.append(text)
@@ -264,6 +327,7 @@ class Working:
         """A subagent's step, kept on its card and out of the main transcript.
         It still counts as activity, so the header does not call it quiet."""
         self._last_event = time.monotonic()
+        self._agent_stream(kind, agent, text)
         with self._lock:
             card = self._agents.get(agent)
             if card is None:
@@ -283,6 +347,21 @@ class Working:
         if kind in ("agent_start", "agent_done"):
             self._publish_agent(card)
 
+    def _agent_stream(self, kind: str, agent: str, text: str) -> None:
+        if not self.surface.capabilities.events:
+            return
+        if kind == "agent_start":
+            self.emit("agent.started", id=agent, description=text)
+        elif kind == "agent_tool":
+            n = self._agent_steps.get(agent, 0) + 1
+            self._agent_steps[agent] = n
+            self.emit("tool.started", id=f"{agent}#{n}", agent=agent, summary=text)
+        elif kind == "agent_text":
+            self.text_event(text, interim=True, agent=agent)
+        elif kind == "agent_done":
+            failed = any(text.startswith(w) for w in ("failed", "killed", "stopped", "error"))
+            self.emit("agent.finished", id=agent, state="stopped" if failed else "done", report=text)
+
     def _publish_agent(self, card: AgentCard, *, force: bool = False) -> None:
         with self._publish_lock:
             state = card.state()
@@ -297,7 +376,7 @@ class Working:
             except SurfaceError:
                 got = None
             if got is not None:
-                if card.msg_id is None:
+                if card.msg_id is None and got.id is not None:
                     card.msg_id = got.id
                     self.message_ids.append(got.id)
                     self._save_messages()
@@ -327,8 +406,15 @@ class Working:
             if self._thinking_since is None:
                 self._thinking_since = now
             self._thinking_last, self._thinking_tokens = now, tokens
+            since = self._thinking_since
+            report = now - self._thinking_emitted >= 5
+            if report:
+                self._thinking_emitted = now
+        if report:
+            self.emit("thinking", seconds=int(now - since), tokens=tokens)
+        with self._lock:
             if (not self._thinking_shown
-                    and now - self._thinking_since >= THINKING_NOTE_SECONDS):
+                    and now - since >= THINKING_NOTE_SECONDS):
                 # Show it now rather than at the next 30-second refresh, and
                 # let a turn that has shown nothing yet open its block.
                 self._thinking_shown, self._dirty = True, True
@@ -365,7 +451,7 @@ class Working:
         else:
             self._flush_pending()
 
-    def _post(self, text: str, *, attach: bool = True) -> bool:
+    def _post(self, text: str, *, attach: bool = True, segment: bool = True) -> bool:
         """Codex commentary stands alone. Other replies can host later steps
         on a surface that keeps progress beneath the reply it follows."""
         attach = attach and self._attach
@@ -375,6 +461,8 @@ class Working:
             if shown:
                 self._publish(done=True)
             sent, anchor, complete = [], "", True
+            if segment:
+                self.text_event(text, interim=True)
             for chunk in self.surface.chunks(text):
                 ids = _core().send(self.address, chunk, kind="interim", turn=self.turn)
                 complete = complete and bool(ids)

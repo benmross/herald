@@ -381,7 +381,8 @@ class Capabilities:
 #: except `notice` and `input.received` outside a turn, the turn id. Data:
 #:
 #:   turn.started      by: [message ids], engine, model, effort, account
-#:   text              segment (0, 1, ...), markdown, interim (bool: sent as its own message)
+#:   text              segment (0, 1, ...), markdown, interim (False: the turn's answer),
+#:                     agent (a subagent's narration)
 #:   tool.started      id, agent (parent agent id or None), name, summary, input
 #:   tool.finished     id, agent, state (ok|error), ms, output
 #:   thinking          seconds, tokens, text
@@ -396,6 +397,11 @@ class Capabilities:
 #:                     cost_usd, model, context_tokens, context_window
 #:   files             path, action (created|edited|sent)
 #:   todos             items [{text, state}]
+#:
+#: Events with the same tool or agent id refine earlier ones (a call's summary
+#: arrives first, its full input and then its output later), so a surface
+#: merges by id. `request` is emitted by the surface that shows the request
+#: (it knows the message id); `request.resolved` by the core when tapped.
 #:
 #: Telegram ignores these: it renders the same turn as a progress card,
 #: narration messages and a reply, as it always has.
