@@ -1,0 +1,770 @@
+"""The Herald app: the iPhone and Mac apps as a surface.
+
+The surfaces daemon serves the App API (server.py) over HTTPS on a tailnet
+address, stores conversations in native.db (store.py), streams changes to the
+apps over Server-Sent Events, records the turn event stream for the app's
+timeline, and alerts the phone through APNs (apns.py). It replaces the Native
+gateway, which emulated Telegram's Bot API so the old bridge could be pointed
+at it: the core now talks to this adapter directly. See docs/app.md.
+
+Keys. A conversation is `Address("app", chat, thread)`; thread None is
+General (thread 0 in the API). `chat` is the chat id the store was created
+with and keeps in its `meta` table. An install that used Telegram (or the
+Native gateway) adopts the Telegram forum's chat id, so thread N's key is the
+same `"<chat>:<N>"` its Telegram topic had, and every stored session, topic
+choice and turn continues in the app. An install that never used Telegram gets
+the chat `"app"`, and keys `"app:<N>"` / `"app:main"`. Message ids continue
+above every id Telegram issued in that chat, so a reply to an imported
+Telegram message still finds its session in the chat's reply namespace.
+
+Other processes. A cycle or `herald notify` gets its own AppSurface. Its sends
+go to the daemon's control socket (`control.sock` in the data directory, 0600),
+so a private conversation's messages never touch the disk and pushes come from
+one place. When the daemon is not running it writes to the store directly and
+leaves an `announce` row; the daemon streams and pushes those when it starts.
+"""
+from __future__ import annotations
+
+import base64
+import html
+import json
+import mimetypes
+import os
+import pathlib
+import queue
+import re
+import socket
+import socketserver
+import sqlite3
+import ssl
+import sys
+import threading
+import time
+
+from ... import config, tgtext
+from ..base import Surface
+from ..model import (Address, AgentProgress, Attachment, Callback, Capabilities, Inbound, Location,
+                     MessageRef, Outbound, Progress, ReplyTo, SurfaceError, TurnEvent)
+from . import apns, server
+from .store import GENERAL, NotFound, Store, html_to_plain
+
+NAME = "app"
+DEFAULT_DATA = pathlib.Path.home() / ".local/share/herald/apple-chat"
+MAX_TEXT = 60000
+SOCKET = "control.sock"
+RPC_OPS = ("send", "edit", "delete", "clear_buttons", "set_buttons", "send_file", "progress")
+
+
+def setting(name: str, default=None):
+    value = config.get(f"surfaces.app.{name}")
+    return default if value is None else value
+
+
+def data_dir() -> pathlib.Path:
+    return pathlib.Path(os.path.expanduser(str(setting("data_dir") or DEFAULT_DATA)))
+
+
+def _buttons(rows):
+    """Rows of Button as the store keeps them (the gateway's Telegram shape)."""
+    if not rows:
+        return None
+    out = [[{"text": b.text, **({"url": b.url} if b.url else {"callback_data": b.data})} for b in row]
+           for row in rows]
+    return [r for r in out if r] or None
+
+
+def render(out: Outbound) -> tuple[str, str, str | None]:
+    """(text_html, plain, markdown) of an Outbound."""
+    if out.html is not None:
+        text_html = out.html
+        markdown = out.markdown or None
+    elif out.plain:
+        text_html, markdown = html.escape(out.markdown or "", quote=False), None
+    else:
+        text_html, markdown = tgtext.to_html(out.markdown or ""), out.markdown or None
+    return text_html, html_to_plain(text_html), markdown
+
+
+def _clock(seconds: int) -> str:
+    return f"{seconds}s" if seconds < 60 else f"{seconds // 60}m {seconds % 60}s"
+
+
+class _Control(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    surface = None
+
+
+class _ControlHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            request = json.loads(self.rfile.readline(64 * 1024 * 1024) or b"{}")
+            result = self.server.surface._serve_rpc(request.get("op"), request.get("args") or {})
+            reply = {"ok": True, "result": result}
+        except SurfaceError as exc:
+            reply = {"ok": False, "error": str(exc), "transient": exc.transient}
+        except Exception as exc:  # noqa: BLE001
+            reply = {"ok": False, "error": type(exc).__name__, "transient": False}
+        self.wfile.write(json.dumps(reply).encode() + b"\n")
+
+
+class AppSurface(Surface):
+    name = NAME
+    arrival = "in the Herald app"
+    private_note = "The app keeps a private conversation's messages in memory only, never on disk."
+    capabilities = Capabilities(edits=True, buttons=True, files=True, topics=True, typing=True,
+                                markdown=True, max_text=MAX_TEXT, location=True, tool_calls=True,
+                                progress_under_reply=False, rename=True, events=True,
+                                acknowledge_steer=False)
+
+    def __init__(self, root: pathlib.Path | None = None):
+        self._root = pathlib.Path(root) if root else None
+        self._store: Store | None = None
+        self._passive: Store | None = None
+        self._open_lock = threading.Lock()
+        self.serving = False             # this process owns the store (the daemon, or a test)
+        self.ingest = None
+        self.core = None
+        self.private = lambda key: False
+        self.alerts: queue.Queue = queue.Queue()
+        self.pushes: list = []           # alerts sent, for diagnostics (bodies are not logged)
+        self._stop = threading.Event()
+        self._http = None
+        self._control = None
+        self._threads_started = False
+
+    # -- identities and settings ----------------------------------------------
+    @property
+    def root(self) -> pathlib.Path:
+        return self._root or data_dir()
+
+    @staticmethod
+    def devices() -> dict:
+        return {str(k): str(v) for k, v in (setting("devices") or {}).items()}
+
+    def _tls_paths(self):
+        run = config.HOME / "run" / "apple-chat"
+        return (pathlib.Path(os.path.expanduser(str(setting("tls_cert") or run / "server.crt"))),
+                pathlib.Path(os.path.expanduser(str(setting("tls_key") or run / "server.key"))))
+
+    def ready(self) -> str | None:
+        if not setting("host"):
+            return "surfaces.app.host is not set (the tailnet address to serve on)"
+        if not self.devices():
+            return "surfaces.app.devices is empty (address -> device name of each paired device)"
+        if setting("tls", True):
+            cert, key = self._tls_paths()
+            if not (cert.is_file() and key.is_file()):
+                return f"no TLS certificate at {cert} (see docs/app.md)"
+        elif setting("host") not in ("127.0.0.1", "::1"):
+            return "surfaces.app.tls false is for a loopback host only"
+        return None
+
+    # -- the store ---------------------------------------------------------------
+    def open(self) -> Store:
+        """Open the store as its owner (the daemon, or a test)."""
+        with self._open_lock:
+            if self._store is None:
+                self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                floors = (0, 0)
+                if setting("import_history", True):
+                    try:
+                        from .importer import herald_floors
+                        floors = herald_floors()
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"app: id floors unavailable ({type(exc).__name__})", file=sys.stderr)
+                self._store = Store(self.root / "native.db", chat_id=self._initial_chat(),
+                                    user_id=config.secret("telegram.user_id"),
+                                    updates_thread=config.secret("telegram.updates_thread_id"),
+                                    files_dir=self.root / "native-files", on_alert=self.alerts.put,
+                                    id_floor=floors[0], thread_floor=floors[1])
+            self.serving = True
+            return self._store
+
+    @property
+    def store(self) -> Store:
+        return self._store if self._store is not None else self.open()
+
+    @staticmethod
+    def _initial_chat():
+        """The chat a new store adopts: the configured one, else the Telegram
+        forum's (so its keys continue), else "app"."""
+        return setting("chat_id") or config.secret("telegram.chat_id") or "app"
+
+    def _passive_store(self) -> Store:
+        with self._open_lock:
+            if self._passive is None:
+                if not (self.root / "native.db").exists():
+                    raise SurfaceError("the app surface has never run here")
+                self._passive = Store(self.root / "native.db", files_dir=self.root / "native-files",
+                                      passive=True)
+            return self._passive
+
+    def chat(self):
+        """This surface's chat id, without creating anything."""
+        if self._store is not None:
+            return self._store.chat_id
+        path = self.root / "native.db"
+        if not path.exists():
+            return None
+        try:
+            c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+            try:
+                row = c.execute("SELECT value FROM meta WHERE key='chat_id'").fetchone()
+            finally:
+                c.close()
+        except sqlite3.Error:
+            return None
+        if row is None:
+            return self._initial_chat()
+        value = row[0]
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return value
+
+    def _updates_thread(self):
+        if self._store is not None:
+            return self._store.updates_thread
+        path = self.root / "native.db"
+        try:
+            c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+            try:
+                row = c.execute("SELECT value FROM meta WHERE key='updates_thread'").fetchone()
+            finally:
+                c.close()
+            if row and row[0]:
+                return int(row[0])
+        except sqlite3.Error:
+            pass
+        value = config.secret("telegram.updates_thread_id")
+        return int(value) if value else None
+
+    # -- keys ----------------------------------------------------------------------
+    def address_for(self, key: str) -> Address | None:
+        chat_s, sep, thread = (key or "").rpartition(":")
+        if not sep:
+            return None
+        chat = self.chat()
+        if chat is None or chat_s != str(chat):
+            return None
+        if thread == "main":
+            return Address(NAME, chat, None)
+        if not thread.isdigit():
+            return None
+        return Address(NAME, chat, int(thread))
+
+    def owns(self, key: str) -> bool:
+        """Keys adopted from Telegram (the chat is a Telegram chat id) resolve
+        here first when both surfaces are enabled."""
+        return isinstance(self.chat(), int) and self.address_for(key) is not None
+
+    def unprompted_address(self, purpose: str = "updates") -> Address | None:
+        chat = self.chat()
+        if chat is None:
+            return None
+        thread = None if purpose == "general" else self._updates_thread()
+        return Address(NAME, chat, thread)
+
+    def scope(self, address: Address):
+        # The chat id: imported Telegram messages keep their ids and were filed
+        # under it, and the store's own ids start above every Telegram id.
+        return address.chat
+
+    def is_private(self, key: str) -> bool:
+        return bool(self.private(key))
+
+    @staticmethod
+    def _thread(address: Address) -> int:
+        return GENERAL if address.thread is None else int(address.thread)
+
+    def _address(self, thread: int) -> Address:
+        return Address(NAME, self.store.chat_id, None if not thread else thread)
+
+    def _sync_private(self, address: Address) -> bool:
+        """Whether this conversation is private now (the core decides); the
+        store is told before anything of it is written."""
+        private = bool(self.private(address.key))
+        if private and not self.store.is_private(self._thread(address)):
+            self.store.set_private(self._thread(address), True)
+        return private
+
+    # -- other processes ---------------------------------------------------------
+    def _rpc(self, op: str, **args):
+        """Ask the daemon to carry out one send. Returns _ABSENT when it is not running."""
+        path = self.root / SOCKET
+        if not path.exists():
+            return _ABSENT
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(60)
+                sock.connect(str(path))
+                sock.sendall(json.dumps({"op": op, "args": args}).encode() + b"\n")
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+        except (ConnectionRefusedError, FileNotFoundError):
+            return _ABSENT
+        except OSError as exc:
+            raise SurfaceError(f"app daemon unreachable ({type(exc).__name__})", transient=True) from exc
+        reply = json.loads(data or b"{}")
+        if not reply.get("ok"):
+            raise SurfaceError(reply.get("error") or "app daemon refused", transient=bool(reply.get("transient")))
+        return reply.get("result")
+
+    def _serve_rpc(self, op: str, args: dict):
+        if op not in RPC_OPS:
+            raise SurfaceError(f"unknown op {op}")
+        refs = lambda rs: [r.to_dict() for r in rs or [] if r]  # noqa: E731
+        if op == "send":
+            return refs(self.send(Address.from_dict(args["address"]), Outbound.from_dict(args["out"])))
+        if op == "send_file":
+            blob = base64.b64decode(args["blob"]) if args.get("blob") is not None else None
+            out = Outbound.from_dict(args["out"]) if args.get("out") else None
+            return refs(self.send_file(Address.from_dict(args["address"]), args["path"],
+                                       caption=args.get("caption") or "", kind=args.get("kind") or "document",
+                                       out=out, blob=blob))
+        if op == "progress":
+            got = self.progress(Address.from_dict(args["address"]), args.get("turn") or "",
+                                Progress(**args["state"]), MessageRef.from_dict(args.get("ref")))
+            return refs([got])
+        ref = MessageRef.from_dict(args["ref"])
+        if op == "edit":
+            return self.edit(ref, Outbound.from_dict(args["out"]))
+        if op == "delete":
+            return self.delete(ref)
+        if op == "clear_buttons":
+            return self.clear_buttons(ref)
+        if op == "set_buttons":
+            from ..model import buttons as _rows
+            return self.set_buttons(ref, _rows(args.get("rows") or []))
+
+    def _remote(self, op: str, **args):
+        """In a process that does not serve the app: the daemon, else _ABSENT."""
+        if self.serving:
+            return _ABSENT
+        return self._rpc(op, **args)
+
+    # -- sending -------------------------------------------------------------------
+    def chunks(self, markdown: str) -> list[str]:
+        return tgtext.chunks(markdown, MAX_TEXT)
+
+    def send(self, address: Address, out: Outbound) -> list[MessageRef]:
+        remote = self._remote("send", address=address.to_dict(), out=out.to_dict())
+        if remote is not _ABSENT:
+            return [MessageRef.from_dict(r) for r in remote]
+        text_html, plain, markdown = render(out)
+        store = self.store if self.serving else self._passive_store()
+        try:
+            private = self._sync_private(address) if self.serving else False
+            m = store.bot_send(self._thread(address), text_html=text_html, plain=plain, markdown=markdown,
+                               kind=out.kind, turn=out.turn, buttons=_buttons(out.buttons),
+                               reply_to=out.reply_to, private=private)
+        except NotFound as exc:
+            raise SurfaceError("no such conversation in the app") from exc
+        except ValueError as exc:
+            raise SurfaceError(str(exc)) from exc
+        self._log("out", "send", address, m["id"], plain)
+        return [MessageRef(address, m["id"])]
+
+    def edit(self, ref: MessageRef, out: Outbound) -> bool:
+        remote = self._remote("edit", ref=ref.to_dict(), out=out.to_dict())
+        if remote is not _ABSENT:
+            return bool(remote)
+        text_html, plain, markdown = render(out)
+        store = self.store if self.serving else self._passive_store()
+        try:
+            store.bot_edit(ref.id, text_html=text_html, plain=plain, markdown=markdown,
+                           kind=None if out.kind == "system" else out.kind, turn=out.turn,
+                           buttons=_buttons(out.buttons), literal=out.plain)
+        except NotFound as exc:
+            raise SurfaceError("message to edit not found") from exc
+        return True
+
+    def clear_buttons(self, ref: MessageRef) -> bool:
+        return self.set_buttons(ref, [])
+
+    def set_buttons(self, ref: MessageRef, rows) -> bool:
+        remote = self._remote("set_buttons", ref=ref.to_dict(),
+                              rows=[[b.to_dict() for b in row] for row in rows or []])
+        if remote is not _ABSENT:
+            return bool(remote)
+        store = self.store if self.serving else self._passive_store()
+        try:
+            store.bot_edit(ref.id, buttons=_buttons(rows), markup_only=True)
+        except NotFound:
+            return False
+        return True
+
+    def delete(self, ref: MessageRef) -> bool:
+        remote = self._remote("delete", ref=ref.to_dict())
+        if remote is not _ABSENT:
+            return bool(remote)
+        store = self.store if self.serving else self._passive_store()
+        return store.bot_delete(ref.id)
+
+    def send_file(self, address: Address, path, *, caption: str = "", kind: str = "document",
+                  out: Outbound | None = None, blob: bytes | None = None) -> list[MessageRef]:
+        path = pathlib.Path(path)
+        remote = self._remote("send_file", address=address.to_dict(), path=str(path), caption=caption,
+                              kind=kind, out=out.to_dict() if out else None,
+                              blob=base64.b64encode(blob).decode() if blob is not None else None)
+        if remote is not _ABSENT:
+            return [MessageRef.from_dict(r) for r in remote]
+        data = path.read_bytes() if blob is None else blob
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        store = self.store if self.serving else self._passive_store()
+        try:
+            private = self._sync_private(address) if self.serving else store.is_private(self._thread(address))
+            if private and not self.serving:
+                raise SurfaceError("A private conversation's files are held by the running app surface only.")
+            meta = store.save_file(data, path.name, mime, private=private,
+                                   kind={"photo": "photo", "video": "video"}.get(kind, "document"))
+            m = store.bot_send(self._thread(address), text_html=html.escape(caption or "", quote=False),
+                               plain=caption or "", markdown=None,
+                               kind=out.kind if out and out.kind != "system" else "notice",
+                               turn=out.turn if out else None, buttons=_buttons(out.buttons if out else None),
+                               files=[meta["file_id"]], private=private)
+        except NotFound as exc:
+            raise SurfaceError("no such conversation in the app") from exc
+        self._log("out", "send_file", address, m["id"], caption, extra={"file": path.name})
+        return [MessageRef(address, m["id"])]
+
+    def typing(self, address: Address) -> None:
+        if self.serving:
+            self.store.typing(self._thread(address))
+
+    def answer(self, callback: Callback, text: str | None = None, alert: bool = False) -> None:
+        if self.serving:
+            self.store.answer_callback(callback.id, text, alert)
+
+    def render_progress(self, state: Progress) -> str:
+        head = state.header
+        if state.done and not state.lines:
+            return f"<i>{tgtext.escape(head)}</i>"
+        body = "\n".join(state.lines) if state.lines else "thinking..."
+        return f"<i>{tgtext.escape(head)}</i>\n{tgtext.code_block(body)}"
+
+    def _progress_markdown(self, state: Progress) -> str:
+        if state.done and not state.lines:
+            return f"*{state.header}*"
+        body = "\n".join(state.lines) if state.lines else "thinking..."
+        return f"*{state.header}*\n```\n{body}\n```"
+
+    def progress(self, address: Address, turn: str, state: Progress,
+                 ref: MessageRef | None = None) -> MessageRef | None:
+        if not self.serving:
+            remote = self._rpc("progress", address=address.to_dict(), turn=turn,
+                               state=_state_dict(state), ref=ref.to_dict() if ref else None)
+            if remote is not _ABSENT:
+                return MessageRef.from_dict(remote[0]) if remote else None
+        text_html = self.render_progress(state)
+        return self._card(address, turn, text_html, self._progress_markdown(state), ref)
+
+    def _card(self, address, turn, text_html, markdown, ref, reply_to=None) -> MessageRef | None:
+        store = self.store
+        plain = html_to_plain(text_html)
+        if ref is not None:
+            try:
+                store.bot_edit(ref.id, text_html=text_html, plain=plain, markdown=markdown, kind="progress",
+                               turn=turn)
+                return ref
+            except NotFound:
+                pass
+        try:
+            m = store.bot_send(self._thread(address), text_html=text_html, plain=plain, markdown=markdown,
+                               kind="progress", turn=turn, reply_to=reply_to, private=self._sync_private(address))
+        except NotFound:
+            return None
+        return MessageRef(address, m["id"])
+
+    def render_agent(self, card: AgentProgress) -> str:
+        clock = _clock(int(card.elapsed))
+        steps = f" · {card.steps} step{'' if card.steps == 1 else 's'}" if card.steps else ""
+        head = (f"<b>Subagent: {tgtext.escape(card.description)}</b>\n"
+                f"<i>{tgtext.escape(f'{card.status} · {clock}{steps}')}</i>")
+        body = card.report if card.status != "working" and card.report else "\n".join(card.lines)
+        return f"{head}\n<blockquote>{tgtext.escape(body)}</blockquote>" if body.strip() else head
+
+    def agent(self, address: Address, turn: str, card: AgentProgress,
+              ref: MessageRef | None = None, under: MessageRef | None = None) -> MessageRef | None:
+        if not self.serving:
+            return None
+        text_html = self.render_agent(card)
+        body = card.report if card.status != "working" and card.report else "\n".join(card.lines)
+        markdown = f"**Subagent: {card.description}**\n*{card.status} · {_clock(int(card.elapsed))}*" + (
+            f"\n\n{body}" if body.strip() else "")
+        return self._card(address, turn, text_html, markdown, ref, reply_to=under.id if under else None)
+
+    def turn_done(self, address: Address, turn: str, state: str) -> None:
+        if self.serving and turn:
+            self.store.turn_finished(self._thread(address), turn, state)
+
+    def tool_detail(self, address: Address, turn: str, detail: str) -> None:
+        if self.serving:
+            self.store.event({"type": "tools", "thread": self._thread(address), "turn": turn})
+
+    def event(self, address: Address, event: TurnEvent) -> None:
+        if not self.serving:
+            return
+        private = event.private or bool(self.private(address.key))
+        if private:
+            self._sync_private(address)
+        self.store.turn_event(self._thread(address), {"type": event.type, "turn": event.turn,
+                                                     "data": event.data, "at": event.at}, private=private)
+
+    def rename(self, address: Address, name: str) -> bool:
+        if address.thread is None or not self.serving:
+            return False
+        try:
+            self.store.rename_topic(int(address.thread), name, by_user=False)
+        except (NotFound, ValueError):
+            return False
+        return True
+
+    def set_commands(self, commands: list[dict]) -> None:
+        self.store.set_commands(commands)
+
+    def fetch(self, attachment, folder: pathlib.Path) -> pathlib.Path | None:
+        meta, data, path = self.store.open_file(attachment.file_id)
+        if not meta:
+            return None
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", attachment.name or meta.get("name") or "").strip("-") or "attachment"
+        dest = pathlib.Path(folder) / f"{time.strftime('%Y-%m-%d')}-{safe}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if data is not None:
+                dest.write_bytes(data)
+            else:
+                with open(path, "rb") as src, dest.open("wb") as fh:
+                    while chunk := src.read(1 << 20):
+                        fh.write(chunk)
+        except OSError as exc:
+            print(f"app: attachment not copied ({type(exc).__name__})", file=sys.stderr)
+            return None
+        return dest
+
+    # -- inbound -----------------------------------------------------------------
+    def bot_user(self) -> dict:
+        return {"id": 7000000001, "is_bot": True, "first_name": config.get("agent.name") or "Herald",
+                "username": "herald_native_bot", "can_join_groups": True,
+                "can_read_all_group_messages": True, "supports_inline_queries": False}
+
+    def bootstrap(self, device: str) -> dict:
+        return server.api_bootstrap(self, device)
+
+    def tools(self, thread: int, turn: str) -> list:
+        if not turn or self.store.is_private(thread):
+            return []
+        try:
+            from ... import db
+            rows = db.query("SELECT tool_id, name, input, output, state, started, ms FROM native_tools "
+                            "WHERE turn=? AND chat_id=? AND thread_id IS ? ORDER BY started, rowid",
+                            (turn, self.store.chat_id, thread or None))
+        except sqlite3.OperationalError:
+            return []
+        return [{"id": r["tool_id"], "name": r["name"], "input": r["input"], "output": r["output"],
+                 "state": r["state"], "ms": r["ms"], "started": r["started"]} for r in rows]
+
+    def observe_name(self, thread: int, name: str) -> None:
+        if self.core is not None and thread:
+            try:
+                self.core.observe_topic(self._address(thread).key, name)
+            except Exception:  # noqa: BLE001 -- a name is a decoration
+                pass
+
+    def to_inbound(self, sent: list[dict]) -> Inbound:
+        """The person's stored message(s) as one Inbound."""
+        store = self.store
+        first = sent[0]
+        thread = first["thread"]
+        address = self._address(thread)
+        attachments = []
+        for m in sent:
+            for fid in m.get("files") or []:
+                meta = store.file_meta(fid) or {}
+                attachments.append(Attachment(meta.get("name") or "file", fid,
+                                              "photo" if meta.get("kind") == "photo" else "document",
+                                              meta.get("mime"), meta.get("size")))
+        reply = None
+        if first.get("reply_to"):
+            ref = store.message(first["reply_to"])
+            if ref:
+                reply = ReplyTo(ref["id"], ref.get("plain") or "", "herald" if ref["from_bot"] else "user")
+        location = None
+        if loc := first.get("location"):
+            location = Location(loc["latitude"], loc["longitude"], loc.get("accuracy"), False)
+        return Inbound(kind="message", address=address, owner=True, ref=MessageRef(address, first["id"]),
+                       refs=[m["id"] for m in sent[1:]], text=first.get("plain") or "",
+                       attachments=attachments, reply_to=reply, location=location,
+                       topic_name=store.topic_name(thread) if thread else None, date=int(first["date"]),
+                       general=thread == GENERAL, uid=f"app:{store.chat_id}:{first['id']}")
+
+    def _hand(self, inbound: Inbound) -> None:
+        if self.ingest is None:
+            raise server.Refused()
+        try:
+            self.ingest(inbound)
+        except Exception as exc:  # noqa: BLE001 -- the app is told to send it again
+            print(f"app: incoming message not saved ({type(exc).__name__})", file=sys.stderr, flush=True)
+            raise server.Refused() from exc
+
+    def receive(self, thread: int, text: str, *, reply_to=None, files=(), location=None) -> list[dict]:
+        """A message from the app: stored, then handed to the core."""
+        sent = self.store.user_send(thread, text, reply_to=reply_to, files=files, location=location)
+        for m in sent:
+            self._log("in", "message", self._address(thread), m["id"], m.get("plain"))
+        self._hand(self.to_inbound(sent))
+        return [self.store.app_message(m) for m in sent]
+
+    def receive_tap(self, message_id: int, data: str) -> None:
+        m, qid = self.store.tap(message_id, data)
+        address = self._address(m["thread"])
+        ref = MessageRef(address, m["id"])
+        self._hand(Inbound(kind="callback", address=address, owner=True, ref=ref,
+                           callback=Callback(qid, data, ref, m.get("plain") or "", {}),
+                           uid=f"app-tap:{qid}"))
+
+    def _log(self, direction, method, address, message_id, text, extra=None) -> None:
+        try:
+            from ... import tglog
+            tglog.record(NAME, direction, method, address.chat, address.thread, message_id, ok=True,
+                         text=text, extra=extra)
+        except Exception:  # noqa: BLE001 -- the log is a record, never a reason to fail
+            pass
+
+    # -- the daemon ----------------------------------------------------------------
+    def _alert_worker(self):
+        while not self._stop.is_set():
+            try:
+                alert = self.alerts.get(timeout=1)
+            except queue.Empty:
+                continue
+            try:
+                self.pushes.append({"thread": alert.get("thread"), "message_id": (alert.get("info") or {}).get("message_id")})
+                apns.deliver(self.store.push_token("phone"), alert)
+            except Exception as exc:  # noqa: BLE001
+                print("app: push failed", type(exc).__name__, file=sys.stderr, flush=True)
+
+    def _housekeeping(self):
+        swept = 0.0
+        while not self._stop.is_set():
+            try:
+                self.store.announce_pending()
+                if time.monotonic() - swept > 30:
+                    swept = time.monotonic()
+                    self.store.sweep(float(config.get("telegram.log_days", 30) or 0))
+            except Exception as exc:  # noqa: BLE001
+                print("app: housekeeping failed", type(exc).__name__, file=sys.stderr, flush=True)
+            self._stop.wait(1)
+
+    def _import(self):
+        try:
+            from . import importer
+            counts = importer.run(self.store, chat_db=self.root / "chat.db")
+            with self.store.lock:
+                self.store._set_meta("imported", json.dumps({"at": time.time(), "counts": counts}))
+            if counts.get("telegram_messages") or counts.get("telegram_updated") or counts.get("transcript_messages"):
+                self.store.event({"type": "resync"}, persist=True)
+            print("app: history import", json.dumps(counts), flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print("app: history import failed", type(exc).__name__, file=sys.stderr, flush=True)
+
+    def start_background(self, *, history: bool | None = None) -> None:
+        """Everything but the HTTPS server: alerts, housekeeping, the control
+        socket, and (once) the history import."""
+        if self._threads_started:
+            return
+        self._threads_started = True
+        store = self.open()
+        store.end_all_private()
+        store.announce_pending()
+        for target in (self._alert_worker, self._housekeeping):
+            threading.Thread(target=target, name=f"app-{target.__name__}", daemon=True).start()
+        sock = self.root / SOCKET
+        try:
+            sock.unlink()
+        except FileNotFoundError:
+            pass
+        old = os.umask(0o077)
+        try:
+            self._control = _Control(str(sock), _ControlHandler)
+        finally:
+            os.umask(old)
+        self._control.surface = self
+        threading.Thread(target=self._control.serve_forever, name="app-control", daemon=True).start()
+        if history if history is not None else setting("import_history", True):
+            threading.Thread(target=self._import, name="app-import", daemon=True).start()
+
+    def make_server(self, host: str, port: int, *, tls: bool = True):
+        http = server.AppServer((host, port), server.handler_for(self))
+        http.allowed = self.devices
+        if tls:
+            cert, key = self._tls_paths()
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+            http.context = context
+        return http
+
+    def _renew(self):
+        name = setting("cert_name")
+        if not name:
+            return
+        import subprocess
+        cert, key = self._tls_paths()
+        while not self._stop.wait(86400):
+            try:
+                subprocess.run(["tailscale", "cert", "--min-validity=336h", "--cert-file", str(cert),
+                                "--key-file", str(key), str(name)], check=True, timeout=120)
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(cert, key)
+                if self._http is not None:
+                    self._http.context = context
+            except (OSError, subprocess.SubprocessError, ssl.SSLError):
+                print("app: tailnet certificate renewal failed", file=sys.stderr, flush=True)
+
+    def start(self, ingest, core) -> None:
+        self.ingest, self.core = ingest, core
+        self.start_background()
+        if self._http is None:
+            self._http = self.make_server(str(setting("host")), int(setting("port", 8471)),
+                                          tls=bool(setting("tls", True)))
+            threading.Thread(target=self._renew, name="app-cert", daemon=True).start()
+            print(f"app: serving on {setting('host')}:{setting('port', 8471)}", flush=True)
+        self._http.serve_forever()
+
+    def alive(self) -> bool:
+        return not self._stop.is_set()
+
+    def stopping(self) -> bool:
+        return self._stop.is_set()
+
+    def stop(self) -> None:
+        self._stop.set()
+        for srv in (self._http, self._control):
+            if srv is not None:
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:  # noqa: BLE001
+                    pass
+        with self.store.lock:
+            self.store.events_cond.notify_all()
+
+
+class _Absent:
+    pass
+
+
+_ABSENT = _Absent()
+
+
+def _state_dict(state: Progress) -> dict:
+    return {"status": state.status, "elapsed": state.elapsed, "step_count": state.step_count,
+            "header": state.header, "lines": list(state.lines), "steps": [],
+            "anchor": state.anchor, "thinking": state.thinking, "done": state.done}
+
+
+SURFACE = AppSurface

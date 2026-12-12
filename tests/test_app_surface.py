@@ -1,0 +1,605 @@
+"""The app surface: the App API, the store, notifications, privacy and keys.
+
+Ported from the Native gateway's tests (projects/herald-companion-ios/Server),
+minus the Telegram Bot API emulation the gateway needed and the surface does
+not. Everything runs in temporary directories on 127.0.0.1 without TLS, with
+APNs replaced and the Telegram transport made to fail loudly, so nothing here
+can reach the network or the live install.
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import pathlib
+import queue
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+from herald import tgapi  # noqa: E402
+from herald.surfaces import Address, Button, MessageRef, Outbound, Progress, TurnEvent  # noqa: E402
+from herald.surfaces import app as appmod  # noqa: E402
+from herald.surfaces.app import apns, importer, store as storemod  # noqa: E402
+from herald.surfaces.app.store import Store, should_notify  # noqa: E402
+
+CHAT, USER, UPDATES = -1001234567890, 4242, 5
+DEVICE_TOKEN = "a" * 64
+
+
+def _no_network(*args, **kwargs):
+    raise AssertionError("a test reached for the network")
+
+
+class Harness(unittest.TestCase):
+    chat = CHAT
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = pathlib.Path(d.name)
+        self.settings = {"data_dir": str(self.dir), "devices": {"127.0.0.1": "phone"},
+                         "import_history": False, "host": "127.0.0.1", "tls": False}
+        secrets = {"telegram.chat_id": self.chat, "telegram.user_id": USER,
+                   "telegram.updates_thread_id": UPDATES}
+        for patcher in (mock.patch.object(appmod, "setting", lambda name, default=None: self.settings.get(name, default)),
+                        mock.patch.object(appmod.config, "secret", lambda path, default=None: secrets.get(path, default)),
+                        mock.patch.object(apns, "post", _no_network),
+                        mock.patch.object(tgapi.Client, "call", _no_network),
+                        mock.patch("urllib.request.urlopen", _no_network)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.alerts = []
+        p = mock.patch.object(apns, "deliver", lambda token, alert: self.alerts.append(alert) or True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.inbound = []
+        self.surface = appmod.AppSurface(root=self.dir)
+        self.surface.ingest = lambda i: self.inbound.append(i) or True
+        self.store = self.surface.open()
+        self.surface.start_background(history=False)
+        self.addCleanup(self.surface.stop)
+        self.http = self.surface.make_server("127.0.0.1", 0, tls=False)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.addCleanup(self.http.server_close)
+        self.addCleanup(self.http.shutdown)
+        self.port = self.http.server_address[1]
+
+    def app(self, verb, path, body=None, *, raw=None, headers=None, token=DEVICE_TOKEN):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        h = {"Authorization": "Bearer " + token, **(headers or {})}
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        if data is not None and "Content-Type" not in h:
+            h["Content-Type"] = "application/json"
+        conn.request(verb, path, body=data, headers=h)
+        r = conn.getresponse()
+        payload = r.read()
+        conn.close()
+        try:
+            return r.status, json.loads(payload)
+        except ValueError:
+            return r.status, payload
+
+    def stream(self, since):
+        q = queue.Queue()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        conn.request("GET", f"/v1/stream?since={since}", headers={"Authorization": "Bearer " + DEVICE_TOKEN})
+        r = conn.getresponse()
+        self.assertEqual(r.status, 200)
+
+        def read():
+            try:
+                for line in r:
+                    line = line.decode().strip()
+                    if line.startswith("data: "):
+                        q.put(json.loads(line[6:]))
+            except Exception:  # noqa: BLE001
+                pass
+        threading.Thread(target=read, daemon=True).start()
+        self.addCleanup(conn.close)
+        return q
+
+    def wait_for(self, q, kind, timeout=5, pred=lambda e: True):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                e = q.get(timeout=max(0.01, end - time.time()))
+            except queue.Empty:
+                break
+            if e["type"] == kind and pred(e):
+                return e
+        self.fail(f"no {kind} event")
+
+    def topic(self, name="Work"):
+        status, body = self.app("POST", "/v1/topics", {"name": name})
+        self.assertEqual(status, 200, body)
+        return body["topic"]["thread"]
+
+    def wait_alerts(self, n, timeout=3):
+        end = time.time() + timeout
+        while time.time() < end and len(self.alerts) < n:
+            time.sleep(0.01)
+        time.sleep(0.1)
+
+    def address(self, thread):
+        return Address("app", self.store.chat_id, thread or None)
+
+
+class Api(Harness):
+    def test_identity_and_auth(self):
+        self.assertEqual(self.app("GET", "/v1/settings")[0], 200)  # pins this device's token
+        self.assertEqual(self.app("GET", "/v1/bootstrap", token="b" * 64)[0], 403)
+        self.assertEqual(self.app("GET", "/v1/bootstrap", headers={"Origin": "https://x"})[0], 403)
+        status, boot = self.app("GET", "/v1/bootstrap")
+        self.assertEqual(status, 200)
+        self.assertEqual(boot["chat_id"], CHAT)
+        self.assertEqual(boot["updates_thread"], UPDATES)
+        self.assertEqual(boot["me"]["device"], "phone")
+        self.assertTrue(boot["bot"]["is_bot"])
+        self.assertEqual({t["thread"] for t in boot["topics"]}, {0, UPDATES})
+        # An address that is not a paired device is never served.
+        self.settings["devices"] = {"127.0.0.2": "phone"}
+        with self.assertRaises(Exception):
+            self.app("GET", "/v1/bootstrap")
+
+    def test_send_becomes_inbound(self):
+        thread = self.topic()
+        status, sent = self.app("POST", "/v1/send", {"thread": thread, "text": "hello there"})
+        self.assertEqual(status, 200, sent)
+        got = self.inbound[-1]
+        self.assertEqual((got.kind, got.text, got.owner), ("message", "hello there", True))
+        self.assertEqual(got.key, f"{CHAT}:{thread}")
+        self.assertEqual(got.ref.id, sent["message"]["id"])
+        self.assertEqual(got.topic_name, "Work")
+        self.assertFalse(got.general)
+        self.assertEqual(got.uid, f"app:{CHAT}:{sent['message']['id']}")
+        # A reply carries what it answers; a command keeps its text.
+        self.app("POST", "/v1/send", {"thread": thread, "text": "/new", "reply_to": sent["message"]["id"]})
+        cmd = self.inbound[-1]
+        self.assertEqual(cmd.text, "/new")
+        self.assertEqual((cmd.reply_to.id, cmd.reply_to.text, cmd.reply_to.by),
+                         (sent["message"]["id"], "hello there", "user"))
+        self.app("POST", "/v1/send", {"thread": 0, "text": "general"})
+        gen = self.inbound[-1]
+        self.assertTrue(gen.general)
+        self.assertIsNone(gen.address.thread)
+        self.assertEqual(gen.key, f"{CHAT}:main")
+
+    def test_refused_message_is_reported(self):
+        self.surface.ingest = mock.Mock(side_effect=RuntimeError("db locked"))
+        status, body = self.app("POST", "/v1/send", {"thread": 0, "text": "x"})
+        self.assertEqual(status, 503)
+
+    def test_buttons_tap_and_toast(self):
+        thread = self.topic()
+        boot = self.app("GET", "/v1/bootstrap")[1]
+        events = self.stream(boot["seq"])
+        refs = self.surface.send(self.address(thread), Outbound(
+            markdown="**Approve?**", kind="request",
+            buttons=[[Button("Yes", "approve:7"), Button("Docs", url="https://example.com")]]))
+        mid = refs[0].id
+        e = self.wait_for(events, "message")
+        self.assertEqual(e["message"]["buttons"], [[{"text": "Yes", "data": "approve:7"},
+                                                     {"text": "Docs", "url": "https://example.com"}]])
+        self.assertEqual(e["message"]["markdown"], "**Approve?**")
+        self.assertEqual(e["message"]["text_html"], "<b>Approve?</b>")
+        self.assertEqual(e["message"]["kind"], "request")
+        self.assertEqual(self.app("POST", "/v1/tap", {"message_id": mid, "data": "forged"})[0], 400)
+        self.assertEqual(self.app("POST", "/v1/tap", {"message_id": mid, "data": "approve:7"}), (200, {"ok": True}))
+        cb = self.inbound[-1]
+        self.assertEqual((cb.kind, cb.callback.data, cb.callback.ref.id, cb.callback.text),
+                         ("callback", "approve:7", mid, "Approve?"))
+        self.surface.answer(cb.callback, "Approved")
+        toast = self.wait_for(events, "toast")
+        self.assertEqual((toast["text"], toast["alert"], toast["thread"]), ("Approved", False, thread))
+        # The core writes the outcome under the text it read back; the Markdown survives.
+        self.surface.edit(cb.callback.ref, Outbound(markdown="Approve?\n\n-- approved", plain=True, kind="request"))
+        e = self.wait_for(events, "edit")
+        self.assertEqual(e["message"]["markdown"], "**Approve?**\n\n-- approved")
+        self.assertNotIn("buttons", e["message"])
+
+    def test_upload_file_and_fetch(self):
+        thread = self.topic()
+        status, up = self.app("POST", "/v1/upload", raw=b"syllabus bytes",
+                              headers={"X-Filename": "Syllabus%20v2.pdf", "Content-Type": "application/pdf"})
+        self.assertEqual((status, up["kind"]), (200, "document"))
+        self.app("POST", "/v1/send", {"thread": thread, "text": "read this", "files": [up["file_id"]]})
+        got = self.inbound[-1]
+        self.assertEqual(got.text, "read this")
+        self.assertEqual([(a.name, a.kind) for a in got.attachments], [("Syllabus v2.pdf", "document")])
+        path = self.surface.fetch(got.attachments[0], self.dir / "inbox")
+        self.assertEqual(path.read_bytes(), b"syllabus bytes")
+        # Several files are one Inbound with every attachment.
+        ids = [self.app("POST", "/v1/upload", raw=b"\xff\xd8\xff" + bytes(20),
+                        headers={"X-Filename": f"p{i}.jpg", "Content-Type": "image/jpeg"})[1]["file_id"]
+               for i in range(2)]
+        status, sent = self.app("POST", "/v1/send", {"thread": thread, "text": "two", "files": ids})
+        self.assertEqual(len(sent["messages"]), 2)
+        both = self.inbound[-1]
+        self.assertEqual([a.kind for a in both.attachments], ["photo", "photo"])
+        self.assertEqual(both.message_ids, [m["id"] for m in sent["messages"]])
+        # Herald sends a file; the app downloads it, in ranges too.
+        report = self.dir / "r.txt"
+        report.write_bytes(b"report body")
+        ref = self.surface.send_file(self.address(thread), report, caption="report")[0]
+        fid = self.store.message(ref.id)["files"][0]
+        self.assertEqual(self.app("GET", f"/v1/file/{fid}"), (200, b"report body"))
+        self.assertEqual(self.app("GET", f"/v1/file/{fid}", headers={"Range": "bytes=0-5"}), (206, b"report"))
+        page = self.app("GET", f"/v1/messages?thread={thread}&limit=1")[1]["messages"]
+        self.assertEqual(page[0]["files"][0]["name"], "r.txt")
+
+    def test_location(self):
+        self.app("POST", "/v1/location", {"thread": 0, "latitude": 38.98, "longitude": -76.94, "accuracy": 12})
+        loc = self.inbound[-1].location
+        self.assertEqual((loc.latitude, loc.longitude, loc.accuracy, loc.live), (38.98, -76.94, 12.0, False))
+
+    def test_topics_commands_rename_and_turn_done(self):
+        boot = self.app("GET", "/v1/bootstrap")[1]
+        events = self.stream(boot["seq"])
+        thread = self.topic("Plans")
+        self.assertTrue(self.surface.rename(self.address(thread), "Plans 🟠"))
+        self.assertTrue(self.surface.rename(self.address(thread), "Plans 🟠"))  # unchanged is fine
+        self.wait_for(events, "topic", pred=lambda e: e["topic"]["name"] == "Plans 🟠")
+        self.surface.set_commands([{"command": "new", "description": "Fresh"}])
+        self.assertEqual(self.wait_for(events, "commands")["commands"], [{"command": "new", "description": "Fresh"}])
+        status, body = self.app("PATCH", f"/v1/topics/{thread}", {"name": "Mine", "pinned": True, "notify": "all"})
+        self.assertEqual((body["topic"]["name"], body["topic"]["pinned"], body["topic"]["notify"]),
+                         ("Mine", True, "all"))
+        self.assertEqual(self.app("PATCH", f"/v1/topics/{thread}", {"notify": "loud"})[0], 400)
+        self.surface.turn_done(self.address(thread), "t1", "ok")
+        self.assertEqual(self.wait_for(events, "turn")["state"], "ok")
+
+    def test_progress_and_agent_cards(self):
+        thread = self.topic()
+        address = self.address(thread)
+        ref = self.surface.progress(address, "t1", Progress(header="working · 7s", lines=["‣ ls"]))
+        m = self.store.message(ref.id)
+        self.assertEqual((m["kind"], m["turn"]), ("progress", "t1"))
+        self.assertIn("<pre>‣ ls</pre>", m["text_html"])
+        again = self.surface.progress(address, "t1", Progress(header="done · 9s", lines=["✓ ls"], done=True), ref)
+        self.assertEqual(again, ref)
+        self.assertIn("done · 9s", self.store.message(ref.id)["plain"])
+        from herald.surfaces import AgentProgress
+        card = self.surface.agent(address, "t1", AgentProgress("Check", "working", 3, 1, ["‣ grep"]), None, ref)
+        self.assertEqual(self.store.message(card.id)["reply_to"], ref.id)
+
+    def test_search_and_speed(self):
+        thread = self.topic()
+        with self.store.lock:
+            self.store.bulk = True
+            self.store.db.execute("BEGIN")
+            for i in range(6000):
+                self.store._insert(dict(id=self.store._new_id(), thread=thread, date=time.time(), from_bot=i % 2,
+                                        plain=f"message number {i} about lanterns" if i == 4321 else f"message {i}",
+                                        text_html=f"message {i}", kind="reply"), private=False)
+            self.store.db.execute("COMMIT")
+            self.store.bulk = False
+            self.store._refresh_last(thread)
+        self.app("GET", "/v1/bootstrap")
+        for path in (f"/v1/messages?thread={thread}&limit=50", "/v1/bootstrap",
+                     f"/v1/messages?thread={thread}&before={self.store.next_id - 3000}&limit=100"):
+            t = time.perf_counter()
+            status, body = self.app("GET", path)
+            self.assertEqual(status, 200)
+            self.assertLess(time.perf_counter() - t, 0.1, path)
+        page = self.app("GET", f"/v1/messages?thread={thread}&limit=50")[1]["messages"]
+        self.assertEqual(len(page), 50)
+        older = self.app("GET", f"/v1/messages?thread={thread}&before={page[-1]['id']}&limit=10")[1]["messages"]
+        self.assertEqual(older[0]["id"], page[-1]["id"] - 1)
+        self.assertEqual(len(self.app("GET", "/v1/search?q=lantern")[1]["messages"]), 1)
+
+    def test_tools(self):
+        with mock.patch("herald.db.query", side_effect=sqlite3.OperationalError("no such table")):
+            self.assertEqual(self.app("GET", "/v1/tools?thread=0&turn=abc"), (200, {"tools": []}))
+        rows = [{"tool_id": "1", "name": "Bash", "input": "ls", "output": "x", "state": "ok", "started": 1.0, "ms": 20}]
+        with mock.patch("herald.db.query", return_value=rows):
+            self.assertEqual(self.app("GET", "/v1/tools?thread=0&turn=abc")[1]["tools"][0]["name"], "Bash")
+
+    def test_push_token(self):
+        self.assertEqual(self.app("POST", "/v1/push-token", {"token": "ab" * 32, "device": "phone"})[0], 200)
+        self.assertEqual(self.app("POST", "/v1/push-token", {"token": "nope"})[0], 400)
+        self.assertEqual(self.store.push_token("phone"), "ab" * 32)
+
+
+class TurnEvents(Harness):
+    def test_events_stream_and_list(self):
+        thread = self.topic()
+        boot = self.app("GET", "/v1/bootstrap")[1]
+        events = self.stream(boot["seq"])
+        address = self.address(thread)
+        self.surface.event(address, TurnEvent("turn.started", address.key, "t1", {"model": "opus"}, 1.0))
+        self.surface.event(address, TurnEvent("tool.started", address.key, "t1",
+                                              {"id": "c1", "agent": None, "name": "Bash", "summary": "ls"}, 2.0))
+        e = self.wait_for(events, "turn_event", pred=lambda e: e["event"] == "tool.started")
+        self.assertEqual((e["thread"], e["turn"], e["data"]["name"]), (thread, "t1", "Bash"))
+        listed = self.app("GET", f"/v1/events?thread={thread}&turn=t1")[1]["events"]
+        self.assertEqual([x["event"] for x in listed], ["turn.started", "tool.started"])
+        self.assertEqual(self.app("GET", f"/v1/events?thread={thread}&since={listed[0]['seq']}")[1]["events"][0]["event"],
+                         "tool.started")
+
+
+class Privacy(Harness):
+    def test_private_conversation_never_reaches_disk(self):
+        thread = self.topic("Secret")
+        key = f"{CHAT}:{thread}"
+        private = set()
+        self.surface.private = lambda k: k in private
+        boot = self.app("GET", "/v1/bootstrap")[1]
+        events = self.stream(boot["seq"])
+        self.app("POST", "/v1/send", {"thread": thread, "text": "/private"})
+        private.add(key)  # the core's ingress marks it as it journals the command
+        self.assertTrue(self.wait_for(events, "topic", pred=lambda e: e["topic"]["thread"] == thread)["topic"]["private"])
+        status, up = self.app("POST", "/v1/upload", raw=b"ZZPRIVATEFILEZZ",
+                              headers={"X-Filename": "p.txt", "Content-Type": "text/plain", "X-Thread": str(thread)})
+        self.app("POST", "/v1/send", {"thread": thread, "text": "zebra quartz whisper", "files": [up["file_id"]]})
+        got = self.inbound[-1]
+        self.assertEqual(got.text, "zebra quartz whisper")
+        with tempfile.TemporaryDirectory() as scratch:   # a private session's scratch, elsewhere
+            fetched = self.surface.fetch(got.attachments[0], pathlib.Path(scratch))
+            self.assertEqual(fetched.read_bytes(), b"ZZPRIVATEFILEZZ")
+        ref = self.surface.send(self.address(thread), Outbound(markdown="falcon marmalade answer", kind="reply",
+                                                               buttons=[[Button("Go", "x:1")]]))[0]
+        self.surface.event(self.address(thread), TurnEvent("text", key, "t1", {"markdown": "heron lattice"}, 1.0,
+                                                           private=True))
+        self.app("POST", "/v1/tap", {"message_id": ref.id, "data": "x:1"})
+        self.assertEqual(self.inbound[-1].callback.text, "falcon marmalade answer")
+        page = self.app("GET", f"/v1/messages?thread={thread}")[1]["messages"]
+        self.assertEqual(page[0]["text_html"], "falcon marmalade answer")
+        self.assertEqual(self.app("GET", "/v1/search?q=falcon")[1]["messages"], [])
+        self.wait_alerts(1)
+        self.assertEqual([a["body"] for a in self.alerts], ["New message"])
+        self.store.db.execute("PRAGMA wal_checkpoint(FULL)")
+        for f in self.dir.rglob("*"):
+            if f.is_file() and f.suffix != ".sock":
+                blob = f.read_bytes()
+                for word in (b"zebra quartz", b"falcon marmalade", b"ZZPRIVATEFILEZZ", b"heron lattice"):
+                    self.assertNotIn(word, blob, f.name)
+        # Ending privacy drops what was held in memory.
+        self.app("POST", "/v1/send", {"thread": thread, "text": "/private off"})
+        private.discard(key)
+        self.wait_for(events, "delete")
+        page = self.app("GET", f"/v1/messages?thread={thread}")[1]["messages"]
+        self.assertNotIn("falcon marmalade answer", [m["text_html"] for m in page])
+        self.assertFalse(self.store.topic(thread)["private"])
+        self.assertEqual(self.store.turn_events(thread), [])
+
+    def test_core_restart_ends_private_and_forces_resync(self):
+        thread = self.topic("Secret")
+        self.app("POST", "/v1/send", {"thread": thread, "text": "/private"})
+        seq = self.store.seq
+        again = Store(self.dir / "native.db")
+        self.assertTrue(again.topic(thread)["private"])
+        self.assertIsNone(again.events_since(seq, 0))
+        self.assertEqual(again.events_since(again.seq, 0), [])
+        again.end_all_private()
+        self.assertFalse(again.topic(thread)["private"])
+
+
+class Notifications(Harness):
+    def test_notifications(self):
+        thread = self.topic()
+        a = self.address(thread)
+
+        def send(text, kind, turn=None):
+            return self.surface.send(a, Outbound(markdown=text, kind=kind, turn=turn))[0]
+        send("final", "reply", "t9")
+        send("thinking", "interim", "t9")
+        card = self.surface.progress(a, "t9", Progress(header="working"))
+        send("plain notify", "notice")
+        send("menu", "system")
+        self.wait_alerts(2)
+        self.assertEqual([x["body"] for x in self.alerts], ["final", "plain notify"])
+        self.assertEqual((self.alerts[0]["title"], self.alerts[0]["info"]["thread_id"]), ("Work", thread))
+        self.alerts.clear()
+        self.surface.edit(card, Outbound(markdown="need you", kind="request"))
+        self.wait_alerts(1)
+        self.assertEqual([x["body"] for x in self.alerts], ["need you"])
+        self.alerts.clear()
+        # A turn whose answer went out as narration notifies at its end.
+        send("the answer as narration", "interim", "t10")
+        self.surface.turn_done(a, "t10", "ok")
+        self.wait_alerts(1)
+        self.assertEqual([x["body"] for x in self.alerts], ["the answer as narration"])
+        self.alerts.clear()
+        self.app("PATCH", f"/v1/topics/{thread}", {"notify": "none"})
+        send("quiet", "reply")
+        self.app("PATCH", "/v1/settings", {"notify": {"interim": True}})
+        self.app("PATCH", f"/v1/topics/{thread}", {"notify": "default"})
+        send("loud interim", "interim")
+        self.wait_alerts(1)
+        self.assertEqual([x["body"] for x in self.alerts], ["loud interim"])
+        topic = self.store.topic(thread)
+        self.assertGreater(topic["unread"], 0)
+        self.app("POST", "/v1/read", {"thread": thread, "message_id": topic["last"]["message_id"]})
+        self.assertEqual(self.store.topic(thread)["unread"], 0)
+
+    def test_rules(self):
+        d = storemod.DEFAULTS
+        self.assertTrue(should_notify("reply", "default", d))
+        self.assertTrue(should_notify("request", "default", d))
+        self.assertTrue(should_notify("notice", "default", d))
+        for kind in ("interim", "progress", "system"):
+            self.assertFalse(should_notify(kind, "default", d))
+        self.assertTrue(should_notify("progress", "all", d))
+        self.assertTrue(should_notify("request", "replies", d))
+        self.assertFalse(should_notify("notice", "replies", d))
+        self.assertFalse(should_notify("reply", "requests", d))
+        self.assertFalse(should_notify("request", "none", d))
+        self.assertFalse(should_notify("reply", "default", d, edit=True, old_kind="reply"))
+        self.assertTrue(should_notify("request", "default", d, edit=True, old_kind="progress"))
+
+
+class OtherProcesses(Harness):
+    def test_send_from_another_process_goes_through_the_daemon(self):
+        boot = self.app("GET", "/v1/bootstrap")[1]
+        events = self.stream(boot["seq"])
+        other = appmod.AppSurface(root=self.dir)          # a cycle or `herald notify`
+        address = other.unprompted_address()
+        self.assertEqual(address, Address("app", CHAT, UPDATES))
+        refs = other.send(address, Outbound(markdown="**Digest**", kind="notice",
+                                            buttons=[[Button("Open", "x:1")]]))
+        self.assertFalse(other.serving)
+        self.assertEqual(self.store.message(refs[0].id)["markdown"], "**Digest**")
+        self.wait_for(events, "message", pred=lambda e: e["message"]["id"] == refs[0].id)
+        self.wait_alerts(1)
+        self.assertEqual(self.alerts[0]["body"], "Digest")
+        self.assertTrue(other.clear_buttons(refs[0]))
+        self.assertIsNone(self.store.message(refs[0].id)["buttons"])
+        note = self.dir / "n.txt"
+        note.write_text("file body")
+        fref = other.send_file(address, note, caption="here")[0]
+        self.assertEqual(self.store.message(fref.id)["plain"], "here")
+
+    def test_send_while_the_daemon_is_down_is_announced_later(self):
+        self.surface._control.shutdown()
+        self.surface._control.server_close()
+        (self.dir / appmod.SOCKET).unlink()
+        other = appmod.AppSurface(root=self.dir)
+        ref = other.send(other.unprompted_address(), Outbound(markdown="while down", kind="notice"))[0]
+        self.assertEqual(self.store.message(ref.id)["plain"], "while down")
+        boot = self.app("GET", "/v1/bootstrap")[1]
+        events = self.stream(boot["seq"])
+        self.assertEqual(self.store.announce_pending(), 1)
+        self.wait_for(events, "message", pred=lambda e: e["message"]["id"] == ref.id)
+        self.wait_alerts(1)
+        self.assertEqual(self.alerts[0]["body"], "while down")
+        self.assertEqual(self.store.announce_pending(), 0)
+        # Ids from both writers never collide.
+        mine = self.surface.send(other.unprompted_address(), Outbound(markdown="mine"))[0]
+        self.assertGreater(mine.id, ref.id)
+
+
+class Keys(Harness):
+    def test_adopted_telegram_keys(self):
+        s = self.surface
+        self.assertEqual(s.address_for(f"{CHAT}:57"), Address("app", CHAT, 57))
+        self.assertEqual(s.address_for(f"{CHAT}:57").key, f"{CHAT}:57")
+        self.assertEqual(s.address_for(f"{CHAT}:main"), Address("app", CHAT, None))
+        self.assertIsNone(s.address_for("app:57"))
+        self.assertIsNone(s.address_for("-100999:57"))
+        self.assertTrue(s.owns(f"{CHAT}:57"))
+        self.assertEqual(s.unprompted_address("general"), Address("app", CHAT, None))
+        self.assertEqual(s.scope(Address("app", CHAT, 57)), CHAT)
+
+    def test_chat_is_kept_by_the_store(self):
+        # Later runs do not depend on the Telegram setting.
+        again = appmod.AppSurface(root=self.dir)
+        with mock.patch.object(appmod.config, "secret", lambda path, default=None: default):
+            self.assertEqual(again.chat(), CHAT)
+
+
+class FreshInstall(Harness):
+    chat = None
+
+    def test_without_telegram_keys_are_the_surfaces_own(self):
+        s = self.surface
+        self.assertEqual(self.store.chat_id, "app")
+        self.assertEqual(s.address_for("app:57").key, "app:57")
+        self.assertEqual(s.address_for("app:main"), Address("app", "app", None))
+        self.assertFalse(s.owns("app:57"))
+        self.assertEqual(self.app("GET", "/v1/bootstrap")[1]["chat_id"], 0)
+
+
+class OldGatewayStore(unittest.TestCase):
+    def test_a_gateway_native_db_keeps_its_ids_and_topics(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "native.db"
+            old = storemod.SCHEMA.split("CREATE TABLE IF NOT EXISTS turn_events")[0]
+            c = sqlite3.connect(path)
+            c.executescript(old)
+            c.execute("INSERT INTO meta VALUES('next_message_id', 9000), ('id_base', 8000), ('seq', 40)")
+            c.execute("INSERT INTO topics(thread,name,created,icon_color,updated) VALUES(57,'Coursework',1,1,1)")
+            c.execute("INSERT INTO messages(id,thread,date,from_bot,plain,text_html,kind) "
+                      "VALUES(8500,57,2,1,'old answer','old answer','reply')")
+            c.commit()
+            c.close()
+            store = Store(path, chat_id=CHAT, user_id=USER)
+            self.assertEqual(store.chat_id, CHAT)
+            self.assertEqual(store.page(57)[0]["id"], 8500)
+            self.assertEqual(store.topic(57)["name"], "Coursework")
+            self.assertEqual(store.seq, 40)
+            self.assertEqual(store._new_id(), 9000)
+            store.close()
+
+
+class Import(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = pathlib.Path(d.name)
+        self.store = Store(self.dir / "native.db", chat_id=CHAT, user_id=USER, updates_thread=UPDATES, id_floor=200)
+
+    def sources(self):
+        t = "2026-11-24T10:00:00-05:00"
+        log = [
+            dict(id=1, ts=t, direction="in", method="message", chat_id=CHAT, thread_id=50, message_id=100, ok=None,
+                 text="hi there", extra=json.dumps({"from": USER, "reply_to_message_id": 50}), private=0),
+            dict(id=2, ts=t, direction="out", method="sendMessage", chat_id=CHAT, thread_id=50, message_id=101,
+                 ok=1, text="<i>working · 3s</i>", extra=json.dumps({"parse_mode": "HTML"}), private=0),
+            dict(id=3, ts=t, direction="out", method="editMessageText", chat_id=CHAT, thread_id=50, message_id=101,
+                 ok=1, text="<i>done · 9s</i>", extra=json.dumps({"parse_mode": "HTML"}), private=0),
+            dict(id=4, ts=t, direction="out", method="sendMessage", chat_id=CHAT, thread_id=50, message_id=102,
+                 ok=1, text="answer <b>bold</b>", extra=json.dumps({"parse_mode": "HTML"}), private=0),
+            dict(id=5, ts=t, direction="out", method="sendMessage", chat_id=CHAT, thread_id=60, message_id=103,
+                 ok=1, text="course reply", extra=None, private=0),
+            dict(id=6, ts=t, direction="in", method="message", chat_id=CHAT, thread_id=50, message_id=104,
+                 ok=None, text=None, extra=json.dumps({"from": USER}), private=1),
+            dict(id=7, ts=t, direction="out", method="editForumTopic", chat_id=CHAT, thread_id=50, message_id=None,
+                 ok=1, text=None, extra=json.dumps({"name": "Plans 🟠"}), private=0),
+        ]
+        a, b = self.dir / "a.jsonl", self.dir / "b.jsonl"
+        a.write_text("x")
+        b.write_text("x")
+        found = [dict(sid="s-ok", engine="claude", path=a, topic=f"{CHAT}:50"),
+                 dict(sid="s-course", engine="claude", path=b, topic=f"{CHAT}:60"),
+                 dict(sid="s-old", engine="codex", path=a, topic="")]
+        owners = {(CHAT, 103): "s-course"}
+        return log, {f"{CHAT}:{UPDATES}": "Daily"}, found, owners
+
+    def run_import(self):
+        turns = [{"ts": "2026-11-01T10:00:00Z", "user": "earlier question", "reply": "earlier **answer**",
+                  "reply_ts": "2026-11-01T10:01:00Z"},
+                 {"ts": "2026-11-25T10:00:00Z", "user": "after the log began", "reply": "dup",
+                  "reply_ts": "2026-11-25T10:01:00Z"}]
+        return importer.run(self.store, sources=self.sources(), course=lambda p: p.name == "b.jsonl",
+                            parse=lambda p: turns, safe=lambda s: s)
+
+    def test_import(self):
+        counts = self.run_import()
+        self.assertEqual(counts["telegram_messages"], 3)
+        self.assertEqual(counts["telegram_skipped_course"], 1)
+        self.assertEqual(counts["sessions_skipped_course"], 1)
+        self.assertEqual(counts["telegram_skipped_private"], 1)
+        self.assertEqual(counts["transcript_messages"], 4)
+        db = self.store.db
+        self.assertIsNone(db.execute("SELECT 1 FROM messages WHERE id=103").fetchone())
+        self.assertEqual(db.execute("SELECT kind, text_html FROM messages WHERE id=101").fetchone()[:],
+                         ("progress", "<i>done · 9s</i>"))
+        self.assertEqual(db.execute("SELECT name FROM topics WHERE thread=50").fetchone()[0], "Plans")
+        self.assertEqual(db.execute("SELECT name FROM topics WHERE thread=?", (UPDATES,)).fetchone()[0], "Daily")
+        tx = db.execute("SELECT id, thread, markdown FROM messages WHERE src LIKE 'tx:s-ok:%' ORDER BY id").fetchall()
+        self.assertEqual([r[1] for r in tx], [50, 50])
+        self.assertTrue(all(r[0] < 0 for r in tx))
+        self.assertEqual(tx[1][2], "earlier **answer**")
+        self.assertEqual(self.store.topic(50)["unread"], 0)
+        again = self.run_import()
+        self.assertEqual((again["telegram_messages"], again["transcript_messages"]), (0, 0))
+        self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0], 7)
+
+    def test_course_messages_in_log_are_excluded(self):
+        log, names, found, owners = self.sources()
+        owners[(CHAT, 102)] = "s-course"
+        counts = importer.run(self.store, sources=(log, names, found, owners), course=lambda p: p.name == "b.jsonl",
+                              parse=lambda p: [], safe=lambda s: s)
+        self.assertEqual(counts["telegram_skipped_course"], 2)
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM messages WHERE id=102").fetchone())
+
+
+if __name__ == "__main__":
+    unittest.main()
