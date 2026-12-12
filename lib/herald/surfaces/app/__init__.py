@@ -750,8 +750,9 @@ class AppSurface(Surface):
                     srv.server_close()
                 except Exception:  # noqa: BLE001
                     pass
-        with self.store.lock:
-            self.store.events_cond.notify_all()
+        if self._store is not None:
+            with self._store.lock:
+                self._store.events_cond.notify_all()
 
 
 class _Absent:
