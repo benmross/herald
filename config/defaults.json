@@ -285,6 +285,10 @@
     "port": 8795,
     "capture": true
   },
+  "sessions": {
+    "_comment": "prompt_context_env: environment variables that mark a session another interface started (T3 Code sets T3CODE_HOME for every agent it runs). In such a session tools/prompt_hook.py adds the send time, ledger changes and, on its first message, the orientation card to each prompt. Empty turns it off.",
+    "prompt_context_env": ["T3CODE_HOME"]
+  },
   "surfaces": {
     "_comment": "Where you talk to Herald (docs/surfaces.md). enabled lists the conversation surfaces the herald-telegram daemon runs (telegram, app, or one an extension provides). primary is where unprompted messages go: digests, alerts, questions, approvals and files from `herald notify`; null means the first enabled one. fallback lists surfaces tried in order when the primary cannot deliver.",
     "enabled": ["telegram"],

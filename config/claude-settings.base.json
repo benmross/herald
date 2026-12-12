@@ -34,9 +34,21 @@
           }
         ]
       }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/tools/prompt_hook.py\"",
+            "timeout": 30
+          }
+        ]
+      }
     ]
   },
   "_stop_comment": "Stop runs tools/prose_hook.py on the reply a session is about to end its turn with. If lib/herald/prose.py finds the stock patterns of machine-written prose, the session is told which and writes the reply again, once. A rule in the constitution fades as a context grows; this does not. `prose.mode` in the config is block, warn or off.",
   "_hooks_comment": "PreToolUse runs tools/guard.py before every shell, file and connector call, on Claude and Codex alike. It blocks a runtime script or connector that would write to Google outside gwrite.py or red.py, and applies Herald's own safety rules (lib/herald/safety.py): egress, remote code, tunnels, credential files, destructive git, protected paths and edits to the guard itself. Read, Write and Edit were left out until 4 Oct 2026 because they cannot execute anything; they are matched now because reading a credential file or rewriting the guard's own registration needs no execution at all. The cost is one short Python start per file call.",
-  "_posttool_comment": "PostToolUse runs tools/context_hook.py, which reads the newest context size from the session's transcript and, once at handoff.warn and once at handoff.urgent of handoff.window_tokens, tells the session to finish its step and hand off with `herald handoff`, because with automatic compaction off a full context ends the session."
+  "_posttool_comment": "PostToolUse runs tools/context_hook.py, which reads the newest context size from the session's transcript and, once at handoff.warn and once at handoff.urgent of handoff.window_tokens, tells the session to finish its step and hand off with `herald handoff`, because with automatic compaction off a full context ends the session.",
+  "_prompt_comment": "UserPromptSubmit runs tools/prompt_hook.py. In a session another interface started (T3 Code, matched by sessions.prompt_context_env), it adds what Herald's own surfaces put in every turn: the local time the message was sent, what moved in the ledger since the last one, and the orientation card on a session's first message. Herald's own turns are untouched."
 }
