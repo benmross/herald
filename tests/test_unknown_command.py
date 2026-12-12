@@ -9,13 +9,18 @@ from unittest.mock import patch
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 
-loader = importlib.machinery.SourceFileLoader('tg_unknown_test', str(ROOT / 'bin/herald-telegram'))
-spec = importlib.util.spec_from_loader('tg_unknown_test', loader)
-tg = importlib.util.module_from_spec(spec)
-loader.exec_module(tg)
+sys.path.insert(0, str(ROOT / 'tests'))
+import surface_harness as harness  # noqa: E402
+from herald.conversation import core as tg  # noqa: E402
 
 
-class UnknownCommand(unittest.TestCase):
+class _Guarded(unittest.TestCase):
+    def setUp(self):
+        harness.reset_core(self)
+        harness.telegram(self)
+
+
+class UnknownCommand(_Guarded):
     def test_only_unknown_bare_commands_are_refused(self):
         for text in ('/new', '/NEW', '/new@some_bot', '/effort high', '/compact',
                      '/home/someone/file.txt', 'hello /nwe', ''):
@@ -30,19 +35,19 @@ class UnknownCommand(unittest.TestCase):
         with patch.object(tg.config, 'secret', return_value=7), \
              patch.object(tg, 'send') as send, patch.object(tg, 'handle') as handle, \
              patch.object(tg, '_checkpoint'), patch.object(tg, '_maybe_restart'):
-            tg._dispatch(update, {})
+            tg._dispatch(harness.inbound(update), {})
         handle.assert_not_called()
         self.assertIn('Did you mean /new?', send.call_args[0][1])
 
 
-class StopCommand(unittest.TestCase):
+class StopCommand(_Guarded):
     def test_stop_uses_the_same_parser_as_other_commands(self):
         for text in ('/stop', '/STOP', ' /stop@some_bot ', '/stop@some_bot now'):
             with self.subTest(text=text):
-                self.assertTrue(tg._is_stop_command({'message': {'text': text}}))
-                self.assertTrue(tg._is_stop_command({'edited_message': {'text': text}}))
+                self.assertTrue(tg._is_stop_command(harness.text_inbound(text)))
+                self.assertTrue(tg._is_stop_command(harness.text_inbound(text, edited=True)))
         for text in ('please /stop', '/stopping', '/stop/path', ''):
-            self.assertFalse(tg._is_stop_command({'message': {'text': text}}))
+            self.assertFalse(tg._is_stop_command(harness.text_inbound(text)))
 
     def test_addressed_stop_cancels_pending_resume_without_a_model(self):
         ts = {'session_id': 'limited', 'last_ts': 10}
@@ -54,7 +59,7 @@ class StopCommand(unittest.TestCase):
              patch.object(tg.think, 'cancel', return_value=False) as cancel, \
              patch.object(tg, 'send') as send, patch.object(tg, 'handle') as handle, \
              patch.object(tg, '_checkpoint'), patch.object(tg, '_maybe_restart'):
-            tg._dispatch(update, state)
+            tg._dispatch(harness.inbound(update), state)
         cancel.assert_called_once_with('5:3')
         handle.assert_not_called()
         self.assertEqual(tg.limitresume.take_due(state['threads'], 3000), [])
@@ -68,7 +73,7 @@ class StopCommand(unittest.TestCase):
              patch.object(tg.think, 'cancel', return_value=True) as cancel, \
              patch.object(tg, 'send') as send, patch.object(tg, 'handle') as handle, \
              patch.object(tg, '_checkpoint'), patch.object(tg, '_maybe_restart'):
-            tg._dispatch(update, {})
+            tg._dispatch(harness.inbound(update), {})
         cancel.assert_called_once_with('5:3')
         handle.assert_not_called()
         self.assertIn('Stopped', send.call_args[0][1])
@@ -82,7 +87,7 @@ class StopCommand(unittest.TestCase):
         with patch.object(tg.config, 'secret', return_value=7), \
              patch.object(tg.think, 'cancel') as cancel, patch.object(tg, 'send') as send, \
              patch.object(tg, '_checkpoint'), patch.object(tg, '_maybe_restart'):
-            tg._dispatch(update, state)
+            tg._dispatch(harness.inbound(update), state)
         cancel.assert_not_called()
         send.assert_not_called()
         self.assertIn(tg.limitresume.KEY, ts)

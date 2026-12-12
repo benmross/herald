@@ -245,6 +245,14 @@ def callback(data: str, *, surface: str = "telegram", chat=-100, thread=None, mi
                    callback=Callback(cid, data, ref, text))
 
 
-def update(surface: TelegramSurface, upd: dict) -> Inbound:
-    """A Telegram Update as the core receives it."""
-    return surface.to_inbound(upd)
+def inbound(upd: dict) -> Inbound:
+    """A Telegram Update as the core receives it (owner judged by the
+    current telegram.user_id secret)."""
+    return TelegramSurface().to_inbound(upd)
+
+
+def text_inbound(text: str, *, edited: bool = False, chat=5, thread=None) -> Inbound:
+    message = {"text": text, "chat": {"id": chat}}
+    if thread is not None:
+        message["message_thread_id"] = thread
+    return inbound({"edited_message" if edited else "message": message})

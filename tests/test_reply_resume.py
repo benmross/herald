@@ -26,21 +26,19 @@ CHAT, TOPIC = -100, 5
 KEY = f"{CHAT}:{TOPIC}"
 
 
-def _load():
-    path = ROOT / "bin" / "herald-telegram"
-    loader = importlib.machinery.SourceFileLoader("tg_reply_under_test", str(path))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+sys.path.insert(0, str(ROOT / "tests"))
+import surface_harness as harness  # noqa: E402
+from herald.conversation import core  # noqa: E402
 
 
 class ReplyResume(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tg = _load()
+        cls.tg = core
 
     def setUp(self):
+        harness.reset_core(self)
+        self.surface = harness.telegram(self)
         self.con = sqlite3.connect(":memory:", check_same_thread=False)
         self.con.row_factory = sqlite3.Row
         self.con.executescript(db.SCHEMA)
@@ -80,7 +78,7 @@ class ReplyResume(unittest.TestCase):
             # not decide which path these take.
             mock.patch.object(self.tg.routing, "enabled", return_value=False),
             mock.patch.object(self.tg.db, "session", session),
-            mock.patch.object(self.tg, "api", api),
+            mock.patch.object(self.surface, "api", api),
             mock.patch.object(self.tg.think, "think", think_),
             mock.patch.object(self.tg.config, "secret",
                               side_effect=lambda k, *a: 42 if k == "telegram.user_id" else 1),
@@ -105,7 +103,7 @@ class ReplyResume(unittest.TestCase):
                # the message that created the topic.
                "reply_to_message": {"message_id": reply_to or TOPIC}}
         with mock.patch("builtins.print"):
-            self.tg.handle({"update_id": self.mid, "message": msg}, self.state)
+            self.tg.handle(harness.inbound({"update_id": self.mid, "message": msg}), self.state)
         return self.mid
 
     @property
@@ -173,7 +171,9 @@ class ReplyResume(unittest.TestCase):
                     self.say("new request")
                 self.assertIsNone(self.calls[-1]["append_system_prompt"])
                 prompt = self.prompts[-1]
-                self.assertTrue(prompt.startswith(self.tg.PREAMBLE))
+                from herald.conversation import prompts
+                self.assertTrue(prompt.startswith(prompts.preamble(self.surface)))
+                self.assertTrue(prompt.startswith("This message arrived over Telegram,"))
                 self.assertLess(prompt.index("card"), prompt.index("new request"))
                 self.assertIsNone(self.state["threads"][KEY]["orientation"])
                 self.say("follow-up request")
@@ -278,7 +278,7 @@ class ReplyResume(unittest.TestCase):
                "reply_to_message": {"message_id": first}}
         with mock.patch.object(self.tg.think, "steer", return_value=True) as steer, \
                 mock.patch("builtins.print"):
-            self.assertFalse(self.tg._try_steer({"message": msg}, KEY, self.state))
+            self.assertFalse(self.tg._try_steer(harness.inbound({"message": msg}), KEY, self.state))
         steer.assert_not_called()
 
     def test_a_session_from_another_topic_is_not_resumed(self):

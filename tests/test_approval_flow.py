@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 import test_reply_resume as reply
+import surface_harness as harness
 from herald import approvalflow as flow, approvals, db, notify, red, tgturns
 
 
@@ -23,10 +24,18 @@ class ApprovalFlow(unittest.TestCase):
         self.con.execute("INSERT INTO telegram_turns(id,topic,payload,status,session_id,created_at,updated_at) "
                          "VALUES('source',?,'{}','running','original',?,?)", (reply.KEY, time.time(), time.time()))
         self.con.commit()
+        secrets = {'telegram.user_id': 42, 'telegram.chat_id': reply.CHAT}
+        conversation = self.surface.api
+
+        def api(method, **kw):
+            # The approval card lands as message 777; everything else as before.
+            if method == 'sendMessage' and 'approve:' in json.dumps(kw.get('reply_markup')):
+                return {'ok': True, 'result': {'message_id': 777}}
+            return conversation(method, **kw)
         for patcher in (
-            mock.patch.dict(os.environ, {'HERALD_TELEGRAM_TOPIC': reply.KEY}),
-            mock.patch.object(notify, '_telegram_chat_id', return_value=reply.CHAT),
-            mock.patch.object(notify, '_telegram_api', return_value={'ok': True, 'result': {'message_id': 777}}),
+            mock.patch.dict(os.environ, {'HERALD_TELEGRAM_TOPIC': reply.KEY, 'HERALD_TOPIC': reply.KEY}),
+            mock.patch.object(self.tg.config, 'secret', side_effect=lambda k, *a: secrets.get(k, 1)),
+            mock.patch.object(self.surface, 'api', api),
             mock.patch.object(self.tg, '_checkpoint'),
             mock.patch.object(self.tg, '_maybe_restart'),
         ):
@@ -45,7 +54,7 @@ class ApprovalFlow(unittest.TestCase):
         update = {'update_id': 99, 'callback_query': {'id': 'tap', 'from': {'id': sender},
                   'data': f'{action}:{identifier}', 'message': message or self.message}}
         with mock.patch.object(self.tg.threading, 'Thread') as thread, mock.patch('builtins.print'):
-            self.tg._handle_callback(update, self.state)
+            self.tg._handle_callback(harness.inbound(update), self.state)
         return thread.call_args.kwargs['args'][0] if thread.called else None
 
     def test_no_wait_returns_pending_without_executing_and_tap_queues_durable_answer(self):
@@ -55,11 +64,11 @@ class ApprovalFlow(unittest.TestCase):
             update = self.tap(identifier)
             execute.assert_not_called()
         self.assertIsNotNone(update)
-        self.assertEqual(update['_approval_session'], 'original')
+        self.assertEqual(update.meta['approval_session'], 'original')
         stored = dict(self.con.execute('SELECT * FROM telegram_turns WHERE id=?',
                                       (f'approval:{identifier}',)).fetchone())
         self.assertEqual(stored['status'], 'queued')
-        self.assertEqual(json.loads(stored['payload']), update)
+        self.assertEqual(json.loads(stored['payload']), update.to_dict())
         self.ts.update(context_tokens=999, context_window=1000)
         with mock.patch('builtins.print'):
             self.tg.handle(update, self.state)
@@ -85,7 +94,7 @@ class ApprovalFlow(unittest.TestCase):
         with mock.patch('herald.questions.waiter_alive', return_value=False), \
                 mock.patch.object(self.tg.threading, 'Thread') as thread:
             self.tg._deliver_approval_answers(self.state)
-        self.assertEqual(thread.call_args.kwargs['args'][0]['_approval_session'], 'original')
+        self.assertEqual(thread.call_args.kwargs['args'][0].meta['approval_session'], 'original')
 
     def test_timeout_expires_buttons_even_without_a_waiting_process(self):
         identifier = self.request(timeout=5)
@@ -122,8 +131,8 @@ class ApprovalFlow(unittest.TestCase):
     def test_decline_wakes_original_session_without_an_execution_instruction(self):
         identifier = self.request()
         update = self.tap(identifier, action='deny')
-        self.assertIn('Do not carry out', update['message']['text'])
-        self.assertNotIn('herald act resume', update['message']['text'])
+        self.assertIn('Do not carry out', update.text)
+        self.assertNotIn('herald act resume', update.text)
         with self.assertRaises(PermissionError):
             red.execute(identifier)
 
@@ -154,7 +163,7 @@ class ApprovalFlow(unittest.TestCase):
 
     def test_terminal_and_cross_topic_requests_do_not_wake_a_conversation(self):
         for env, thread in (('', None), (reply.KEY, 99)):
-            with mock.patch.dict(os.environ, {'HERALD_TELEGRAM_TOPIC': env}):
+            with mock.patch.dict(os.environ, {'HERALD_TELEGRAM_TOPIC': env, 'HERALD_TOPIC': env}):
                 identifier = self.request(thread_id=thread)
             approvals.decide(identifier, 'approved', 'test')
         self.assertEqual(flow.ready(), [])
@@ -164,7 +173,7 @@ class ApprovalFlow(unittest.TestCase):
         approvals.decide(identifier, 'approved', 'test')
         row = flow.ready()[0]
         red.execute(identifier)
-        self.assertFalse(flow.queue(row, {'update_id': -1}))
+        self.assertFalse(flow.queue(row, harness.message('late', chat=reply.CHAT, thread=reply.TOPIC)))
 
     def test_recovery_keeps_approval_separate_from_a_long_user_paste(self):
         identifier = self.request()
@@ -175,8 +184,8 @@ class ApprovalFlow(unittest.TestCase):
         tgturns.coalesce_queued()
         self.assertEqual(tgturns.get(root)['status'], 'queued')
         self.assertEqual(tgturns.get(f'approval:{identifier}')['status'], 'queued')
-        recovered = tgturns.recovery_update(tgturns.get(f'approval:{identifier}'))
-        self.assertEqual(recovered['_approval_session'], 'original')
+        recovered = self.tg.recovery_inbound(tgturns.get(f'approval:{identifier}'))
+        self.assertEqual(recovered.meta['approval_session'], 'original')
         with mock.patch('builtins.print'):
             self.tg.handle(recovered, self.state)
         self.assertEqual(self.calls[-1]['resume'], 'original')
