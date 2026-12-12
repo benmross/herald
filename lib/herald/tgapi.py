@@ -28,9 +28,9 @@ def base() -> str:
 
 
 def native() -> bool:
-    """True when the Bot API is served by something other than Telegram, which
-    accepts the `herald_*` extension parameters (Markdown source, message kind,
-    turn id) that Telegram itself must never be sent."""
+    """True when the Bot API is served by something other than Telegram. The
+    core no longer sends `herald_*` parameters (the app is its own surface);
+    `outgoing` still strips any a caller adds, so Telegram never sees one."""
     return base() != TELEGRAM
 
 

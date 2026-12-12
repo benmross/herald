@@ -1,9 +1,11 @@
-"""Record each tool call of a turn for a native client (see tgapi.native()).
+"""Record each tool call of a turn for a surface that shows them in full.
 
-Telegram shows a turn's tool calls as lines in one edited status message. A
-native client can show each call in full: the command, its output, its state
-and duration. think.py emits that as "tool_detail" progress (already redacted
-and truncated); this keeps it where the client's gateway can read it.
+Telegram shows a turn's tool calls as lines in one edited status message. The
+app (a surface whose capabilities include `tool_calls`) shows each call in
+full: the command, its output, its state and duration. think.py emits that as
+"tool_detail" progress (already redacted and truncated); the conversation
+core records it here, keyed by the conversation's address, and the app
+serves it (`GET /v1/tools`).
 
 Rows older than `telegram.log_days` are pruned with the Telegram log. Never
 called for a private topic. Recording never raises: a turn must not fail
