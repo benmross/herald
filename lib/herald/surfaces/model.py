@@ -371,6 +371,51 @@ class Capabilities:
     tool_calls: bool = False         # shows each tool call in full (wants think's tool_detail)
     progress_under_reply: bool = False   # continues the progress block beneath an interim reply
     rename: bool = False
+    events: bool = False             # wants the turn event stream (`Surface.event`)
+    acknowledge_steer: bool = True   # a steered message gets a "folding this in" message;
+                                     # False: the surface shows input.steered on the message instead
+
+
+#: The turn event stream, for a surface that renders a turn as a timeline
+#: (`Capabilities.events`). Every event carries the conversation's key and,
+#: except `notice` and `input.received` outside a turn, the turn id. Data:
+#:
+#:   turn.started      by: [message ids], engine, model, effort, account
+#:   text              segment (0, 1, ...), markdown, interim (bool: sent as its own message)
+#:   tool.started      id, agent (parent agent id or None), name, summary, input
+#:   tool.finished     id, agent, state (ok|error), ms, output
+#:   thinking          seconds, tokens, text
+#:   agent.started     id, description
+#:   agent.finished    id, state (done|stopped|ended), report
+#:   input.received    message (id), turn (the running turn or None)
+#:   input.steered     message (id), step (steps the turn had taken), after (what it was doing)
+#:   request           message (id), kind (question|approval|choice), prompt, options [{text, data}]
+#:   request.resolved  message (id), data, answer
+#:   notice            kind (model|session|limit|account|provider|resume), text
+#:   turn.ended        state (ok|cancelled|failed), answer (message ids of the reply), ms,
+#:                     cost_usd, model, context_tokens, context_window
+#:   files             path, action (created|edited|sent)
+#:   todos             items [{text, state}]
+#:
+#: Telegram ignores these: it renders the same turn as a progress card,
+#: narration messages and a reply, as it always has.
+EVENTS = ("turn.started", "text", "tool.started", "tool.finished", "thinking", "agent.started",
+          "agent.finished", "input.received", "input.steered", "request", "request.resolved",
+          "notice", "turn.ended", "files", "todos")
+
+
+@dataclass
+class TurnEvent:
+    type: str
+    key: str
+    turn: str | None = None
+    data: dict = field(default_factory=dict)
+    at: float = 0.0
+    private: bool = False            # a private conversation's: keep it in memory only
+
+    def to_dict(self) -> dict:
+        return {"type": self.type, "key": self.key, "turn": self.turn, "data": self.data,
+                "at": self.at, "private": self.private}
 
 
 class SurfaceError(Exception):

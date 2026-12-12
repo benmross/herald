@@ -22,12 +22,12 @@ import threading
 from .. import config
 from .base import Surface
 from .model import (Address, AgentProgress, Attachment, Button, Callback, Capabilities, Inbound,
-                    KINDS, Location, MessageRef, Outbound, Progress, ReplyTo, Step, SurfaceError,
-                    split_key)
+                    EVENTS, KINDS, Location, MessageRef, Outbound, Progress, ReplyTo, Step, SurfaceError,
+                    TurnEvent, split_key)
 
 __all__ = ["Address", "AgentProgress", "Attachment", "Button", "Callback", "Capabilities", "Inbound",
-           "KINDS", "Location", "MessageRef", "Outbound", "Progress", "ReplyTo", "Step", "Surface",
-           "SurfaceError", "deliver", "enabled", "for_key", "get", "primary", "register", "split_key"]
+           "EVENTS", "KINDS", "Location", "MessageRef", "Outbound", "Progress", "ReplyTo", "Step", "Surface",
+           "SurfaceError", "TurnEvent", "deliver", "enabled", "for_key", "get", "primary", "register", "split_key"]
 
 BUILTIN = {"telegram": "herald.surfaces.telegram:TelegramSurface",
            "app": "herald.surfaces.app:AppSurface"}

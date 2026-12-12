@@ -14,7 +14,7 @@ import pathlib
 from typing import Callable
 
 from .model import (Address, AgentProgress, Callback, Capabilities, Inbound, MessageRef,
-                    Outbound, Progress, SurfaceError)
+                    Outbound, Progress, SurfaceError, TurnEvent)
 
 
 class Surface:
@@ -92,6 +92,11 @@ class Surface:
     def turn_done(self, address: Address, turn: str, state: str) -> None:
         """The turn ended (ok, cancelled or failed), whether or not a separate
         reply carried its answer."""
+
+    def event(self, address: Address, event: TurnEvent) -> None:
+        """One event of the turn event stream (model.EVENTS), for a surface
+        whose capabilities include `events`. Must not raise or block for long:
+        it is called from the thread reading the engine's output."""
 
     def tool_detail(self, address: Address, turn: str, detail: str) -> None:
         """One structured tool call (JSON, redacted by think.py), for a surface

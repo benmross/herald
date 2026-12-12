@@ -47,7 +47,7 @@ from .. import (activity, approvalflow, approvals, config, db, handoff, limitcho
                 obligations, outbox, questions, routing, sessioninfo, study, surfaces, tgcommands,
                 tglocation, tglog, tgsessions, tgtext, tgtopics, tgturns, think, topicstatus, usage)
 from .. import private as private_mod
-from ..surfaces import Address, Inbound, MessageRef, Outbound, SurfaceError
+from ..surfaces import Address, Inbound, MessageRef, Outbound, SurfaceError, TurnEvent
 from .commands import (COMMANDS, DEBUG_COMMANDS, EFFORT_COMMANDS, ENGINE_COMMANDS,
                        ENGINE_COMMANDS_PASSED, HELP_COMMANDS, MODEL_COMMANDS, OBLIGATION_COMMANDS,
                        PROMPT_COMMANDS, command_menu, command_word, interactive_tools,
@@ -275,6 +275,19 @@ def _sync_topic_name(ts: dict, key: str, address: Address | None = None) -> None
 # --------------------------------------------------------------------------
 # Sending
 # --------------------------------------------------------------------------
+
+def emit(address: Address, type_: str, turn: str | None = None, **data) -> None:
+    """One event of the turn event stream (surfaces.model.EVENTS), for a
+    surface that renders turns as timelines. Never raises."""
+    try:
+        surface = surface_of(address)
+        if not surface.capabilities.events:
+            return
+        surface.event(address, TurnEvent(type_, address.key, turn, data, time.time(),
+                                         is_private(address.key)))
+    except Exception as exc:  # noqa: BLE001 -- a timeline is a decoration of the turn
+        print(f"turn event {type_} not delivered ({type(exc).__name__})", file=sys.stderr)
+
 
 def _plain(html_text: str) -> str:
     import html
