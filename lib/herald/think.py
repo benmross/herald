@@ -727,8 +727,11 @@ class Progress:
     """One thing that just happened inside a running turn.
 
     A subagent's own work arrives as "agent_start" (text: its description),
-    "agent_text", "agent_tool" and "agent_done" (text: its report), each with
-    `agent` set, so a surface can show it apart from the main session.
+    "agent_text", "agent_tool" (with `tool`, the call's id), "agent_tool_done"
+    (text ok or error) and "agent_done" (text: its report), each with
+    `agent` set, so a surface can show it apart from the main session. A
+    "tool_detail" from inside a subagent carries `agent` too. "plan" is a
+    Codex plan update: JSON [{text, state}].
 
     `kind` is "text" for something the model said -- the sentences it writes
     between tool calls, explaining what it is about to do and what it found --
@@ -880,7 +883,8 @@ def _detail_text(value) -> str:
 
 
 def _emit_tool_detail(on_progress, tool_id, name, *, state: str, tool_input=None,
-                      output=None, ms: int | None = None, sensitive: bool = False) -> None:
+                      output=None, ms: int | None = None, sensitive: bool = False,
+                      agent: str | None = None) -> None:
     """Send one "tool_detail" event if this turn asked for them (see `think`)."""
     scrub = getattr(_private, "tool_detail", None)
     if scrub is None or not on_progress or not tool_id:
@@ -899,7 +903,10 @@ def _emit_tool_detail(on_progress, tool_id, name, *, state: str, tool_input=None
                   "state": state}
         if ms is not None:
             detail["ms"] = int(ms)
-        on_progress(Progress("tool_detail", json.dumps(detail, ensure_ascii=False), tool=str(tool_id)))
+        if agent:
+            detail["agent"] = str(agent)
+        on_progress(Progress("tool_detail", json.dumps(detail, ensure_ascii=False), tool=str(tool_id),
+                             agent=agent))
     except Exception:  # noqa: BLE001 -- detail is optional and must never break a turn
         return
 
@@ -991,6 +998,26 @@ def _handle_subagent_line(candidate: dict, state: dict, on_progress) -> None:
     /context reports. They are now their own kinds, and touch nothing else.
     """
     parent = candidate["parent_tool_use_id"]
+    if candidate.get("type") == "user":
+        # A subagent's tool coming back: its result, for a surface that shows
+        # each call in full (since 11 Dec 2026; before, only the call's
+        # one-line summary reached the subagent's card).
+        if not on_progress:
+            return
+        pending = state.setdefault("agent_tools", {})
+        for block in (candidate.get("message") or {}).get("content") or []:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            tid = block.get("tool_use_id") or ""
+            pend = pending.pop(tid, None)
+            if pend is None:
+                continue
+            failed = bool(block.get("is_error"))
+            on_progress(Progress("agent_tool_done", "error" if failed else "ok", agent=parent, tool=tid))
+            _emit_tool_detail(on_progress, tid, pend[0], state="error" if failed else "ok",
+                              output=_result_text(block), ms=round((time.monotonic() - pend[1]) * 1000),
+                              sensitive=state.get("detail_sensitive", {}).pop(tid, False), agent=parent)
+        return
     if candidate.get("type") != "assistant":
         return
     _agent_started(state, on_progress, parent, candidate.get("task_description") or "")
@@ -1000,7 +1027,16 @@ def _handle_subagent_line(candidate: dict, state: dict, on_progress) -> None:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "tool_use":
-            on_progress(Progress("agent_tool", _tool_summary(block), agent=parent))
+            tid = block.get("id") or None
+            on_progress(Progress("agent_tool", _tool_summary(block), agent=parent, tool=tid))
+            if tid:
+                state.setdefault("agent_tools", {})[tid] = (block.get("name") or "tool", time.monotonic())
+                if getattr(_private, "tool_detail", None) is not None:
+                    detail_input = _claude_detail_input(block)
+                    if _SENSITIVE_PATH.search(_detail_text(detail_input)):
+                        state.setdefault("detail_sensitive", {})[tid] = True
+                    _emit_tool_detail(on_progress, tid, block.get("name"), state="running",
+                                      tool_input=detail_input, agent=parent)
         elif block.get("type") == "text" and _text_summary(block):
             on_progress(Progress("agent_text", _text_summary(block), agent=parent))
 
@@ -1755,6 +1791,12 @@ def _handle_codex_line(line: str, state: dict, on_progress,
             _mark(state, "model", None, mark)
             state["round_trips"] = state.get("round_trips", 0) + 1
         item_kind = item.get("type")
+        if item_kind == "todo_list":
+            steps = [{"text": str(i.get("text") or ""), "state": "completed" if i.get("completed") else "pending"}
+                     for i in item.get("items") or [] if isinstance(i, dict)]
+            if on_progress and steps:
+                on_progress(Progress("plan", json.dumps(steps, ensure_ascii=False)))
+            return
         if item_kind in ("agent_message", "reasoning"):
             text = (item.get("text") or "").strip()
             if item_kind == "agent_message":
@@ -2152,6 +2194,12 @@ def _run_codex_app_server(prompt: str, *, model: str | None, effort: str | None,
                 previous_usage = total
                 context_tokens = last.get("inputTokens")
                 context_window = tokens.get("modelContextWindow") or context_window
+            elif method == "turn/plan/updated" and params.get("turnId") in (None, turn_id):
+                # The plan Codex keeps while it works: the turn's todo list.
+                steps = [{"text": str(p.get("step") or ""), "state": str(p.get("status") or "pending")}
+                         for p in params.get("plan") or [] if isinstance(p, dict)]
+                if on_progress and steps:
+                    on_progress(Progress("plan", json.dumps(steps, ensure_ascii=False)))
             elif method in ("item/started", "item/completed"):
                 item = dict(params.get("item") or {})
                 if params.get("turnId") != turn_id:

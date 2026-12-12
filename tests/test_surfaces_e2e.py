@@ -131,10 +131,15 @@ class ATurn(Fixture):
         self.assertTrue(texts[0]["interim"])
         self.assertEqual(texts[-1]["markdown"], "The answer.")
         self.assertFalse(texts[-1]["interim"])
-        self.assertEqual([t["segment"] for t in texts], list(range(len(texts))))
+        # Each block is a segment as soon as it arrives; the last one turned
+        # out to be the answer and was re-sent under the same id.
+        self.assertEqual([(t["segment"], t["interim"]) for t in texts], [(0, True), (1, True), (1, False)])
         ended = self.fake.events[-1].data
         self.assertEqual(ended["state"], "ok")
         self.assertEqual(ended["context_tokens"], 1200)
+        self.assertEqual(ended["context"], {"tokens": 1200, "window": 200000})
+        self.assertEqual(ended["segment"], 1)
+        self.assertEqual(ended["usage"]["cost_usd"], 0.01)
         self.assertTrue(ended["answer"])
         files = [e.data for e in self.fake.events if e.type == "files"]
         self.assertEqual(files, [{"path": "/tmp/x.md", "action": "created"}])
@@ -180,7 +185,8 @@ class Ingest(Fixture):
              mock.patch.object(core, "_maybe_restart", lambda: None):
             self.assertTrue(core.ingest(inbound))
         received = [e for e in self.fake.events if e.type == "input.received"]
-        self.assertEqual((received[0].data, received[0].turn), ({"message": [41]}, None))
+        self.assertEqual((received[0].data, received[0].turn),
+                         ({"message": [41], "message_id": 41, "step": None}, None))
         self.assertTrue(self.fake.sent, "/help is answered without a turn")
 
 
@@ -226,7 +232,7 @@ class Taps(Fixture):
         self.assertEqual(self.fake.answers[-1], "Approved")
         self.assertIn("approved", self.fake.edits[-1][1].markdown)
         resolved = [e for e in self.fake.events if e.type == "request.resolved"]
-        self.assertEqual(resolved[0].data, {"message": ref.id, "data": f"approve:{approval}"})
+        self.assertEqual(resolved[0].data, {"message": ref.id, "data": f"approve:{approval}", "answer": None})
 
     def test_someone_else_cannot_tap(self):
         approval = approvals.request(actor="test", kind="mail.send", summary="send it")

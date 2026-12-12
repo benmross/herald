@@ -1058,6 +1058,8 @@ def handle(inbound: Inbound, state: dict) -> None:
 
     def save_progress(event, working):
         if getattr(event, 'kind', None) == 'session':
+            if ts.get('session_id') != event.text:
+                ts['session_started'] = time.time()
             ts['session_id'] = event.text
             ts.pop('claude_account_preference', None)
             ts.pop('codex_account_preference', None)
@@ -1129,7 +1131,8 @@ def handle(inbound: Inbound, state: dict) -> None:
             _live_turns[key] = working
             working.emit("turn.started", by=list(inbound.message_ids), engine=engine, model=model,
                          effort=effort if effort is not None else config.get(f'engines.{engine}.effort'),
-                         account=ts.get("claude_account_preference") or ts.get("codex_account_preference"))
+                         account=None if pv is not None or not surface.capabilities.events
+                         else _account_label(ts, engine))
             result = attempt(working, bool(reason), resume)
             took = working.elapsed
             working.settle(result.text if result.ok else "",
@@ -1173,14 +1176,16 @@ def handle(inbound: Inbound, state: dict) -> None:
             ts["context_tokens"] = getattr(result, "context_tokens", None)
             ts["context_window"] = getattr(result, "context_window", None)
             if not working.already_sent(result.text):
-                working.text_event(result.text or "(no reply)", interim=False)
+                working.answer_event(result.text or "(no reply)")
                 answer_ids = send(address, result.text or "(no reply)",
                                   durable=pv is None, session_id=result.session_id or ts.get("session_id"),
                                   turn_root=journal_root, kind="reply", turn=working.turn)
                 posted += answer_ids
-            elif journal_root:
-                with db.session() as con:
-                    tgturns.finish_in(con, journal_root)
+            else:
+                working.answer_segment = working.segment_for(result.text)
+                if journal_root:
+                    with db.session() as con:
+                        tgturns.finish_in(con, journal_root)
             ts["session_id"] = result.session_id or ts.get("session_id")
             if ts.get('session_id'):
                 ts.pop('claude_account_preference', None)
@@ -1242,16 +1247,65 @@ def _turn_done(address: Address, turn: str, result, *, working=None, answer=None
     running and, when the answer already went out as narration (no separate
     reply was sent), still notify for the end of the turn."""
     state_name = "ok" if result.ok else "cancelled" if result.cancelled else "failed"
-    if working is not None:
+    if working is not None and working.surface.capabilities.events:
+        tokens = getattr(result, "context_tokens", None)
+        window = getattr(result, "context_window", None)
         working.emit("turn.ended", state=state_name, answer=list(answer or []),
+                     segment=working.answer_segment if result.ok else None,
                      ms=int((took or 0) * 1000), cost_usd=getattr(result, "cost_usd", None), model=model,
-                     context_tokens=getattr(result, "context_tokens", None),
-                     context_window=getattr(result, "context_window", None),
+                     usage=_turn_usage(result, private=working.private or is_private(address.key)),
+                     context={"tokens": tokens, "window": window},
+                     context_tokens=tokens, context_window=window,
                      **({"error": (result.error or "")[:300]} if not result.ok and not result.cancelled else {}))
     try:
         surface_of(address).turn_done(address, turn, state_name)
     except Exception as exc:  # noqa: BLE001 -- the turn itself is finished
         print(f"turn end not signalled ({type(exc).__name__})", file=sys.stderr)
+
+
+def _turn_usage(result, *, private: bool) -> dict:
+    """What a turn used: its cost, and the token counts of the run it was
+    recorded as (`runs`, written by think.py). A private turn's run is not
+    looked up."""
+    usage = {"cost_usd": getattr(result, "cost_usd", None)}
+    if getattr(result, "credits_used", None) is not None:
+        usage["credits"] = result.credits_used
+    session = getattr(result, "session_id", None)
+    if private or not session:
+        return usage
+    try:
+        with db.session() as con:
+            row = con.execute("SELECT input_tokens, output_tokens, cache_read, cache_write FROM runs "
+                              "WHERE session_id=? ORDER BY id DESC LIMIT 1", (session,)).fetchone()
+        if row:
+            usage.update(input_tokens=row[0], output_tokens=row[1], cache_read=row[2], cache_write=row[3])
+    except Exception:  # noqa: BLE001 -- a footer is a decoration
+        pass
+    return usage
+
+
+def _account_label(ts: dict, engine: str) -> str | None:
+    """The subscription account a conversation runs on, as its owner knows
+    it (an alias or an address), when account routing is on. None otherwise."""
+    try:
+        session = ts.get("session_id")
+        if engine == "claude":
+            from .. import claude_accounts
+            if not claude_accounts.enabled():
+                return None
+            owner = claude_accounts.binding(session) if session else ts.get("claude_account_preference")
+        elif engine == "codex":
+            from .. import codex_accounts
+            if not codex_accounts.enabled():
+                return None
+            owner = codex_accounts.binding(session) if session else ts.get("codex_account_preference")
+        else:
+            return None
+        if isinstance(owner, dict):
+            return owner.get("alias") or owner.get("name") or owner.get("email")
+        return str(owner) if owner else None
+    except Exception:  # noqa: BLE001 -- a label never stops a turn
+        return None
 
 
 def _effort_note(ts: dict) -> str:
@@ -1649,7 +1703,8 @@ def _try_steer(inbound: Inbound, key: str, state: dict | None = None) -> bool:
     live = _live_turns.get(key)
     surface = surface_of(address)
     if live is not None:
-        live.emit("input.steered", message=list(inbound.message_ids), step=live._steps,
+        ids = list(inbound.message_ids)
+        live.emit("input.steered", message=ids, message_id=ids[0] if ids else None, step=live._steps,
                   after=snippet or "")
     if surface.capabilities.acknowledge_steer:
         after = f" after: {snippet}" if snippet else " after the current step"
@@ -1982,7 +2037,8 @@ def _dispatch(inbound: Inbound, state: dict) -> None:
             if inbound.owner and inbound.callback is not None:
                 cb = inbound.callback
                 emit(inbound.address, "request.resolved", None,
-                     message=cb.ref.id if cb.ref else None, data=cb.data)
+                     message=cb.ref.id if cb.ref else None, data=cb.data,
+                     answer=(cb.extra or {}).get("label"))
             if data.startswith("limit:"):
                 limits._handle_limit_callback(inbound, state)
             elif data.startswith(questions.CALLBACK + ":"):
@@ -2064,8 +2120,9 @@ def ingest(inbound: Inbound) -> bool:
         return False
     if inbound.owner and inbound.kind == "message" and inbound.message_ids:
         live = _live_turns.get(inbound.key)
+        ids = list(inbound.message_ids)
         emit(inbound.address, "input.received", live.turn if live else None,
-             message=list(inbound.message_ids))
+             message=ids, message_id=ids[0] if ids else None, step=live._steps if live else None)
     threading.Thread(target=_dispatch, args=(inbound, state), daemon=True).start()
     return True
 

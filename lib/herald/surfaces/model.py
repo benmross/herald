@@ -380,23 +380,30 @@ class Capabilities:
 #: (`Capabilities.events`). Every event carries the conversation's key and,
 #: except `notice` and `input.received` outside a turn, the turn id. Data:
 #:
-#:   turn.started      by: [message ids], engine, model, effort, account
+#:   turn.started      by: [message ids], engine, model, effort, account (alias or address, when
+#:                     account routing is on)
 #:   text              segment (0, 1, ...), markdown, interim (False: the turn's answer),
-#:                     agent (a subagent's narration)
+#:                     agent (a subagent's narration). A segment is sent as soon as its text
+#:                     arrives and sent again, under the same number, when it turns out to be
+#:                     the answer or grows into an interim reply: a client replaces it.
 #:   tool.started      id, agent (parent agent id or None), name, summary, input
 #:   tool.finished     id, agent, state (ok|error), ms, output
 #:   thinking          seconds, tokens, text
 #:   agent.started     id, description
 #:   agent.finished    id, state (done|stopped|ended), report
-#:   input.received    message (ids); the event's turn is the running turn, or None
-#:   input.steered     message (id), step (steps the turn had taken), after (what it was doing)
+#:   input.received    message (ids), message_id (the first), step (the running turn's steps
+#:                     so far, or None); the event's turn is the running turn, or None
+#:   input.steered     message (ids), message_id, step (steps the turn had taken), after
+#:                     (what it was doing)
 #:   request           message (id), kind (question|approval|choice), prompt, options [{text, data}]
-#:   request.resolved  message (id), data, answer
+#:   request.resolved  message (id), data, answer (the tapped label, when known)
 #:   notice            kind (model|session|limit|account|provider|resume), text
-#:   turn.ended        state (ok|cancelled|failed), answer (message ids of the reply), ms,
-#:                     cost_usd, model, context_tokens, context_window
-#:   files             path, action (created|edited|sent)
-#:   todos             items [{text, state}]
+#:   turn.ended        state (ok|cancelled|failed), answer (message ids of the reply),
+#:                     segment (the answer's text segment, or None), ms, cost_usd, model,
+#:                     usage {cost_usd, input_tokens, output_tokens, cache_read, cache_write},
+#:                     context {tokens, window}, and context_tokens / context_window as before
+#:   files             path, action (created|edited|sent), file_id (sent files), agent
+#:   todos             items [{text, state: pending|in_progress|completed}], agent
 #:
 #: Events with the same tool or agent id refine earlier ones (a call's summary
 #: arrives first, its full input and then its output later), so a surface

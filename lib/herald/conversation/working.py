@@ -150,6 +150,12 @@ class Working:
         # Groups this turn's status, tool calls and reply for a surface.
         self.turn = turn or uuid.uuid4().hex[:16]
         self._segment = 0                    # text segments emitted so far (event stream)
+        self._pending_seg: int | None = None  # the held text block's segment
+        self._reuse_seg: int | None = None    # a held block that became (part of) a reply
+        self._reply_segs: dict[str, int] = {}  # interim replies' segments, by _key(text)
+        self.answer_segment: int | None = None
+        self.last_segment: int | None = None
+        self.todos: list = []                 # the latest plan, for the context panel
         self._agent_steps: dict[str, int] = {}
         self._thinking_emitted = 0.0
         self._agents: dict[str, AgentCard] = {}  # subagents, by their Agent call
@@ -189,13 +195,34 @@ class Working:
         if self.surface.capabilities.events:
             _core().emit(self.address, type_, self.turn, **data)
 
-    def text_event(self, markdown: str, *, interim: bool, agent: str | None = None) -> int:
-        """One text segment of the turn, in order. Returns its number."""
-        segment = self._segment
-        self._segment += 1
+    def text_event(self, markdown: str, *, interim: bool, agent: str | None = None,
+                   segment: int | None = None) -> int:
+        """One text segment of the turn, in order. Returns its number. A
+        segment given again (a held block that turned out to be the answer,
+        or an interim reply that grew from it) replaces what it showed."""
+        if segment is None:
+            segment = self._segment
+            self._segment += 1
         self.emit("text", segment=segment, markdown=markdown, interim=interim,
                   **({"agent": agent} if agent else {}))
         return segment
+
+    def _take_reuse(self) -> int | None:
+        with self._lock:
+            seg, self._reuse_seg = self._reuse_seg, None
+        return seg
+
+    def answer_event(self, markdown: str) -> int:
+        """The turn's answer as its last text segment. A held block the answer
+        repeats keeps its segment id, so the client replaces it in place."""
+        seg = self.text_event(markdown, interim=False, segment=self._take_reuse())
+        self.answer_segment = seg
+        return seg
+
+    def segment_for(self, reply: str) -> int | None:
+        """The segment an interim reply was shown as (a turn whose answer went
+        out before its background work finished)."""
+        return self._reply_segs.get(self._key(reply))
 
     def _detail_events(self, detail: str) -> None:
         """A structured tool call: its full input and output for the timeline,
@@ -205,26 +232,29 @@ class Working:
         except ValueError:
             return
         tool_id, name, state = str(info.get("id") or ""), info.get("name"), info.get("state")
+        agent = info.get("agent") or None
         if not tool_id:
             return
         if state == "running":
-            self.emit("tool.started", id=tool_id, agent=None, name=name, input=info.get("input"))
+            self.emit("tool.started", id=tool_id, agent=agent, name=name, input=info.get("input"))
             raw = info.get("input")
+            for path, action in _changed_files(name, raw):
+                self.emit("files", path=path, action=action, **({"agent": agent} if agent else {}))
             try:
                 args = json.loads(raw) if isinstance(raw, str) else (raw or {})
             except ValueError:
                 args = {}
             if not isinstance(args, dict):
                 return
-            path = args.get("file_path") or args.get("notebook_path")
-            if path and name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
-                self.emit("files", path=str(path), action="created" if name == "Write" else "edited")
             if name == "TodoWrite" and isinstance(args.get("todos"), list):
-                self.emit("todos", items=[{"text": t.get("content") or t.get("activeForm") or "",
-                                           "state": t.get("status") or "pending"}
-                                          for t in args["todos"] if isinstance(t, dict)])
+                items = [{"text": t.get("content") or t.get("activeForm") or "",
+                          "state": _todo_state(t.get("status"))}
+                         for t in args["todos"] if isinstance(t, dict)]
+                if not agent:
+                    self.todos = items
+                self.emit("todos", items=items, **({"agent": agent} if agent else {}))
         else:
-            self.emit("tool.finished", id=tool_id, agent=None, name=name,
+            self.emit("tool.finished", id=tool_id, agent=agent, name=name,
                       state="error" if state == "error" else "ok",
                       ms=info.get("ms"), output=info.get("output"))
 
@@ -252,8 +282,11 @@ class Working:
             return
         if kind == "thinking_tokens":
             return self._note_thinking(text)
+        if kind == "plan":
+            return self._plan(text)
         if kind.startswith("agent_"):
-            return self._agent_event(kind, getattr(event, "agent", None) or "", text)
+            return self._agent_event(kind, getattr(event, "agent", None) or "", text,
+                                     getattr(event, "tool", None))
         if kind == "tool_done":
             self._last_event = time.monotonic()
             ms = None
@@ -298,8 +331,11 @@ class Working:
             # itself, so a block is held until something follows it. A tool call
             # or another block means it was narration: say it now, as a message.
             self._flush_pending()
+            # Shown on a timeline at once; the same segment is replaced if it
+            # turns out to be the answer (see answer_event).
+            seg = self.text_event(text, interim=True)
             with self._lock:
-                self._pending = text
+                self._pending, self._pending_seg = text, seg
             return
         if kind == "tool":
             self._flush_pending()
@@ -323,11 +359,13 @@ class Working:
                 self._lines.append(f"{TOOL_BULLET} {text}")
             self._dirty = True
 
-    def _agent_event(self, kind: str, agent: str, text: str) -> None:
+    def _agent_event(self, kind: str, agent: str, text: str, tool: str | None = None) -> None:
         """A subagent's step, kept on its card and out of the main transcript.
         It still counts as activity, so the header does not call it quiet."""
         self._last_event = time.monotonic()
-        self._agent_stream(kind, agent, text)
+        self._agent_stream(kind, agent, text, tool)
+        if kind == "agent_tool_done":
+            return
         with self._lock:
             card = self._agents.get(agent)
             if card is None:
@@ -347,7 +385,7 @@ class Working:
         if kind in ("agent_start", "agent_done"):
             self._publish_agent(card)
 
-    def _agent_stream(self, kind: str, agent: str, text: str) -> None:
+    def _agent_stream(self, kind: str, agent: str, text: str, tool: str | None = None) -> None:
         if not self.surface.capabilities.events:
             return
         if kind == "agent_start":
@@ -355,7 +393,10 @@ class Working:
         elif kind == "agent_tool":
             n = self._agent_steps.get(agent, 0) + 1
             self._agent_steps[agent] = n
-            self.emit("tool.started", id=f"{agent}#{n}", agent=agent, summary=text)
+            self.emit("tool.started", id=tool or f"{agent}#{n}", agent=agent, summary=text)
+        elif kind == "agent_tool_done":
+            if tool:
+                self.emit("tool.finished", id=tool, agent=agent, state="error" if text == "error" else "ok")
         elif kind == "agent_text":
             self.text_event(text, interim=True, agent=agent)
         elif kind == "agent_done":
@@ -393,6 +434,17 @@ class Working:
                 card.status, card.ended, card.dirty = "ended with the turn", now, True
             if card.dirty and (final or now - card.last_edit >= AGENT_EDIT_SECONDS):
                 self._publish_agent(card)
+
+    def _plan(self, text: str) -> None:
+        """A Codex plan update: its steps as the turn's todo list."""
+        try:
+            items = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(items, list):
+            self.todos = [{"text": str(i.get("text") or ""), "state": _todo_state(i.get("state"))}
+                          for i in items if isinstance(i, dict)]
+            self.emit("todos", items=self.todos)
 
     def _note_thinking(self, text: str) -> None:
         """A token count from a model thinking without words. Not narration:
@@ -434,8 +486,9 @@ class Working:
         """The held text block turned out to be narration: send it as a message."""
         with self._lock:
             text, self._pending = self._pending, None
+            seg, self._pending_seg = self._pending_seg, None
         if text:
-            self._post(text)
+            self._post(text, segment=seg if seg is not None else True)
 
     def _drop_pending(self, reply: str) -> None:
         """The held block is (part of) the reply that is about to be sent
@@ -448,12 +501,17 @@ class Working:
         if held and whole and (held in whole or whole in held or held[:40] == whole[:40]):
             with self._lock:
                 self._pending = None
+                # The reply that is about to be shown replaces this block's segment.
+                self._reuse_seg, self._pending_seg = self._pending_seg, None
         else:
             self._flush_pending()
 
-    def _post(self, text: str, *, attach: bool = True, segment: bool = True) -> bool:
+    def _post(self, text: str, *, attach: bool = True, segment: bool | int = True) -> bool:
         """Codex commentary stands alone. Other replies can host later steps
-        on a surface that keeps progress beneath the reply it follows."""
+        on a surface that keeps progress beneath the reply it follows.
+        `segment`: True emits a new text segment (or the one a held block
+        left for it), a number means that segment was already emitted, False
+        emits none. Returns whether every piece landed."""
         attach = attach and self._attach
         with self._publish_lock:
             with self._lock:
@@ -461,8 +519,10 @@ class Working:
             if shown:
                 self._publish(done=True)
             sent, anchor, complete = [], "", True
-            if segment:
-                self.text_event(text, interim=True)
+            if segment is True:
+                self.last_segment = self.text_event(text, interim=True, segment=self._take_reuse())
+            elif segment is not False:
+                self.last_segment = segment
             for chunk in self.surface.chunks(text):
                 ids = _core().send(self.address, chunk, kind="interim", turn=self.turn)
                 complete = complete and bool(ids)
@@ -502,6 +562,8 @@ class Working:
         if delivered:
             with self._lock:
                 self._sent_replies.append(text)
+                if self.last_segment is not None:
+                    self._reply_segs[self._key(text)] = self.last_segment
         return delivered
 
     def already_sent(self, reply: str) -> bool:
@@ -689,6 +751,40 @@ class Working:
                 self._publish()
             self._publish_agents()
             self._stop.wait(TYPING_REFRESH)
+
+
+def _todo_state(status) -> str:
+    """pending, in_progress or completed, whichever engine wrote it."""
+    value = str(status or "").replace("-", "").replace("_", "").lower()
+    return {"inprogress": "in_progress", "active": "in_progress",
+            "completed": "completed", "done": "completed"}.get(value, "pending")
+
+
+_CODEX_CHANGE = re.compile(r"^(add|create|update|edit|modify|delete|remove|change)\s+(\S.*)$", re.M)
+
+
+def _changed_files(name, raw) -> list[tuple[str, str]]:
+    """(path, created|edited) for a tool call that writes files: Claude's
+    Write/Edit family (JSON input) or a Codex file change (its summary lines)."""
+    if name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        try:
+            args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except ValueError:
+            args = {}
+        if isinstance(args, dict):
+            path = args.get("file_path") or args.get("notebook_path")
+            if path:
+                return [(str(path), "created" if name == "Write" else "edited")]
+        if name != "Edit" or not isinstance(raw, str):
+            return []
+    if name == "Edit" and isinstance(raw, str):
+        out = []
+        for verb, path in _CODEX_CHANGE.findall(raw):
+            if verb in ("delete", "remove"):
+                continue
+            out.append((path.strip(), "created" if verb in ("add", "create") else "edited"))
+        return out
+    return []
 
 
 def _state_dict(state: Progress) -> dict:

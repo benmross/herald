@@ -610,7 +610,8 @@ class Subagents(unittest.TestCase):
         )
         self.assertEqual([(e.kind, e.agent) for e in seen], [
             ("tool", None), ("agent_start", "toolu_A"), ("tool_done", None),
-            ("agent_text", "toolu_A"), ("agent_tool", "toolu_A"), ("agent_done", "toolu_A")])
+            ("agent_text", "toolu_A"), ("agent_tool", "toolu_A"), ("agent_tool_done", "toolu_A"),
+            ("agent_done", "toolu_A")])
         self.assertEqual(seen[0].text, "Agent: probe echo")
         self.assertEqual(seen[-1].text, "It printed hi.")
         self.assertIsNone(state.get("last_assistant_usage"))
