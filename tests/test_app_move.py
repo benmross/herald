@@ -19,13 +19,8 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from herald import rcresume  # noqa: E402
 
-
-def _bridge():
-    src = (ROOT / "bin" / "herald-telegram").read_text()
-    mod = types.ModuleType("tg")
-    mod.__dict__["__file__"] = str(ROOT / "bin" / "herald-telegram")
-    exec(compile(src.split("def main()")[0], "herald-telegram", "exec"), mod.__dict__)
-    return mod
+sys.path.insert(0, str(ROOT / "tests"))
+import surface_harness as harness  # noqa: E402
 
 
 class ImmediateThread:
@@ -38,13 +33,19 @@ class ImmediateThread:
 
 class MoveToApp(unittest.TestCase):
     def setUp(self):
-        self.mod = _bridge()
+        self.mod = harness.Conversation()
+        harness.reset_core(self)
+        harness.guard_network(self)
         self.sent: list[str] = []
-        self.mod.send = lambda chat_id, text, thread_id=None, **kw: self.sent.append(text) or [len(self.sent)]
-        self.mod._checkpoint = lambda state: None
-        self.mod._remember_turn = mock.Mock()
-        self.mod.tgturns = mock.Mock()
-        self.mod.threading = types.SimpleNamespace(Thread=ImmediateThread)
+        for name, value in (
+                ("send", lambda address, text, **kw: self.sent.append(text) or [len(self.sent)]),
+                ("_checkpoint", lambda state: None),
+                ("_remember_turn", mock.Mock()),
+                ("tgturns", mock.Mock()),
+                ("threading", types.SimpleNamespace(Thread=ImmediateThread))):
+            patcher = mock.patch.object(self.mod, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.ts = {"engine": "claude", "session_id": "abc-123", "turns": 4,
                    "model": "opus", "topic_name": "Bubble Wrap release"}
 
@@ -54,7 +55,7 @@ class MoveToApp(unittest.TestCase):
                            side_effect=error)
         with mock.patch.object(self.mod.activity, "active", return_value=active), \
                 mock.patch.object(rcresume, "move_to_app", launch):
-            self.mod._move_to_app({}, "k", {"message_id": 9}, 1, None, self.ts, pv, raw)
+            self.mod._move_to_app({}, "k", harness.message("/app", chat=1, mid=9), self.ts, pv, raw)
         return launch
 
     def test_moves_the_session_and_detaches_the_topic(self):
@@ -93,8 +94,7 @@ class MoveToApp(unittest.TestCase):
         row = {"topic": "k", "session_id": "abc-123"}
         with mock.patch.object(self.mod.tgsessions, "lookup", return_value=row), \
                 mock.patch.object(self.mod.db, "session"):
-            target = self.mod._reply_target({"reply_to_message": {"message_id": 5},
-                                             "chat": {"id": 1}}, "k", self.ts)
+            target = self.mod._reply_target(harness.message("back", chat=1, reply_to=5), "k", self.ts)
         self.assertIsNone(target)
 
 

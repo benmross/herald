@@ -17,14 +17,14 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 from herald import db, extensions, tgcommands
+from herald.surfaces import Address
+
+sys.path.insert(0, str(ROOT / "tests"))
+import surface_harness as harness  # noqa: E402
 
 
 def bridge():
-    loader = importlib.machinery.SourceFileLoader("tg_commands_test", str(ROOT / "bin/herald-telegram"))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return harness.Conversation()
 
 
 class Registry(unittest.TestCase):
@@ -95,6 +95,8 @@ class Dispatch(unittest.TestCase):
         cls.tg = bridge()
 
     def setUp(self):
+        harness.reset_core(self)
+        harness.telegram(self)
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
         self.con.executescript(db.SCHEMA)
@@ -121,29 +123,29 @@ class Dispatch(unittest.TestCase):
         self.addCleanup(self.tg._private.clear)
 
     def test_command_answers_in_its_topic_without_a_model_turn(self):
-        self.tg._dispatch(self.update, {})
+        self.tg._dispatch(harness.inbound(self.update), {})
         self.handler.assert_called_once_with(self.con, "today")
-        self.tg.send.assert_called_once_with(-100, "Your tasks", 5, markup=False)
+        self.tg.send.assert_called_once_with(Address("telegram", -100, 5), "Your tasks", markup=False)
         self.tg.handle.assert_not_called()
         self.tg.think.think.assert_not_called()
         self.assertEqual(self.tg.unknown_command("/tasks"), "")
 
     def test_another_user_cannot_invoke_the_extension(self):
         self.update["message"]["from"]["id"] = 99
-        self.assertFalse(self.tg._handle_extension_command(self.update, "-100:5"))
+        self.assertFalse(self.tg._handle_extension_command(harness.inbound(self.update), "-100:5"))
         self.handler.assert_not_called()
         self.tg.send.assert_not_called()
 
     def test_private_topics_do_not_invoke_handlers(self):
         self.tg._private["-100:5"] = {}
-        self.assertTrue(self.tg._handle_extension_command(self.update, "-100:5"))
+        self.assertTrue(self.tg._handle_extension_command(harness.inbound(self.update), "-100:5"))
         self.handler.assert_not_called()
         self.assertIn("private session", self.tg.send.call_args.args[1])
 
     def test_connection_refuses_writes_and_failure_never_falls_back_to_a_model(self):
         self.handler.side_effect = lambda con, args: con.execute("DELETE FROM approvals")
         with contextlib.redirect_stderr(io.StringIO()):
-            self.tg._dispatch(self.update, {})
+            self.tg._dispatch(harness.inbound(self.update), {})
         self.assertIn("failed", self.tg.send.call_args.args[1])
         self.tg.handle.assert_not_called()
         self.tg.think.think.assert_not_called()
@@ -152,7 +154,7 @@ class Dispatch(unittest.TestCase):
     def test_builtin_command_does_not_invoke_an_extension(self):
         self.update["message"]["text"] = "/new"
         self.commands["/new"] = tgcommands.Command("bad", self.handler)
-        self.assertFalse(self.tg._handle_extension_command(self.update, "-100:5"))
+        self.assertFalse(self.tg._handle_extension_command(harness.inbound(self.update), "-100:5"))
         self.handler.assert_not_called()
 
 

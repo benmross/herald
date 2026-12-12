@@ -17,11 +17,9 @@ from herald import handoff, routing, transcripts  # noqa: E402
 
 
 def _bridge():
-    loader = importlib.machinery.SourceFileLoader("tg_continuity", str(ROOT / "bin" / "herald-telegram"))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+    sys.path.insert(0, str(ROOT / "tests"))
+    import surface_harness
+    return surface_harness.Conversation()
 
 
 class Renewal(unittest.TestCase):
@@ -60,7 +58,7 @@ class Renewal(unittest.TestCase):
 
     def test_the_session_after_new_reads_the_old_turns_but_not_its_work(self):
         ts = {"handoff_from": "a", "handoff_after_new": True, "scratch": "x"}
-        with mock.patch.object(self.tg._snapshot, "orientation", return_value="card"), \
+        with mock.patch.object(self.tg._snapshot(), "orientation", return_value="card"), \
                 mock.patch.object(self.tg.handoff, "absorb") as absorb, \
                 mock.patch.object(self.tg.handoff, "brief", return_value="") as brief, \
                 mock.patch.object(self.tg.db, "session", return_value=contextlib.nullcontext()):

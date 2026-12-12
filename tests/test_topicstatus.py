@@ -100,11 +100,14 @@ class Guide(unittest.TestCase):
 class Bridge(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        loader = importlib.machinery.SourceFileLoader('tg_status_test', str(ROOT / 'bin/herald-telegram'))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        cls.tg = importlib.util.module_from_spec(spec); loader.exec_module(cls.tg)
+        sys.path.insert(0, str(ROOT / 'tests'))
+        import surface_harness
+        cls.harness = surface_harness
+        cls.tg = surface_harness.Conversation()
 
     def setUp(self):
+        self.harness.reset_core(self)
+        self.surface = self.harness.telegram(self)
         self.key = '-100:9'
         self.state = {'offset': 0, 'threads': {self.key: {
             'engine': 'claude', 'session_id': 'kept', 'turns': 4, 'last_ts': time.time(),
@@ -118,12 +121,12 @@ class Bridge(unittest.TestCase):
                   patch.object(self.tg.think, 'resolve_engine', side_effect=lambda e: e or 'claude'),
                   patch.object(self.tg, '_remember_turn'),
                   patch.object(self.tg, '_sync_topic_name'),
-                  patch.object(self.tg, 'api', return_value={'ok': True, 'result': {'message_id': 77}}),
+                  patch.object(self.surface, 'api', return_value={'ok': True, 'result': {'message_id': 77}}),
                   patch.object(self.tg, 'send', side_effect=lambda c, t, *a, **k: self.sent.append(t) or [78])):
             p.start(); self.addCleanup(p.stop)
 
     def say(self, text):
-        self.tg.handle({'message': self.msg | {'text': text}}, self.state)
+        self.tg.handle(self.harness.inbound({'message': self.msg | {'text': text}}), self.state)
         return self.sent[-1]
 
     def test_new_names_what_is_forgotten_and_what_is_running(self):
@@ -159,7 +162,7 @@ class Bridge(unittest.TestCase):
         for word in ('/help', '/start', '/help@somebot'):
             self.sent.clear()
             with patch.object(self.tg.think, 'think', side_effect=AssertionError('no model turn')):
-                self.tg._handle_help({'message': self.msg | {'text': word}})
+                self.tg._handle_help(self.harness.inbound({'message': self.msg | {'text': word}}))
             self.assertIn('/new  Start a new conversation', self.sent[-1])
         self.assertEqual(self.tg.command_word('/help'), '/help')
         self.assertIn({'command': 'help', 'description': 'How to use these commands'},

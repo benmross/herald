@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 import test_reply_resume as base
+import surface_harness as harness
 
 
 class PrivateTopic(unittest.TestCase):
@@ -22,7 +23,7 @@ class PrivateTopic(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tg = base._load()
+        cls.tg = harness.Conversation()
 
     def setUp(self):
         self.setUp_()

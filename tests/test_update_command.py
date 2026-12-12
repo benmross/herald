@@ -4,6 +4,7 @@ import unittest
 from unittest import mock
 
 import test_reply_resume as reply
+import surface_harness as harness
 
 
 class UpdateCommand(unittest.TestCase):
@@ -38,5 +39,5 @@ class UpdateCommand(unittest.TestCase):
         update = {"message": {"text": "/update@my_bot", "chat": {"id": reply.CHAT},
                               "from": {"id": 42}, "message_thread_id": reply.TOPIC}}
         with mock.patch.object(self.tg.think, "steer") as steer:
-            self.assertFalse(self.tg._try_steer(update, reply.KEY, self.state))
+            self.assertFalse(self.tg._try_steer(harness.inbound(update), reply.KEY, self.state))
         steer.assert_not_called()
