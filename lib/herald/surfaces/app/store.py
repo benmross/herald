@@ -199,6 +199,55 @@ def api_chat(chat) -> int:
         return 0
 
 
+class _Result:
+    """A finished query's rows, read while the lock was held."""
+
+    __slots__ = ("_rows", "rowcount", "lastrowid", "description")
+
+    def __init__(self, rows, rowcount, lastrowid, description):
+        self._rows, self.rowcount, self.lastrowid, self.description = rows, rowcount, lastrowid, description
+
+    def fetchone(self):
+        return self._rows.pop(0) if self._rows else None
+
+    def fetchall(self):
+        rows, self._rows = self._rows, []
+        return rows
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class _Serialized:
+    """One sqlite connection shared by the server's threads, used one query
+    at a time. Some reads ran without the store's lock, and a read racing a
+    write on the same connection raised sqlite3.InterfaceError: on 11 Dec
+    2026 that failed GET /v1/context, so the app showed no live session
+    details or limits. Every statement now runs, and its rows are read, under
+    the lock (re-entrant, so code already holding it is unaffected)."""
+
+    def __init__(self, conn, lock):
+        self._conn, self._lock = conn, lock
+
+    def execute(self, sql, params=()):
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            return _Result(cur.fetchall() if cur.description else [], cur.rowcount, cur.lastrowid,
+                           cur.description)
+
+    def executemany(self, sql, seq):
+        with self._lock:
+            cur = self._conn.executemany(sql, seq)
+            return _Result([], cur.rowcount, cur.lastrowid, None)
+
+    def executescript(self, script):
+        with self._lock:
+            self._conn.executescript(script)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
 class Store:
     def __init__(self, path, *, chat_id=None, user_id=None, updates_thread=None, files_dir=None,
                  on_alert=None, id_floor: int = 0, thread_floor: int = 0, passive: bool = False):
@@ -208,8 +257,9 @@ class Store:
         self.on_alert = on_alert or (lambda alert: None)
         self.lock = threading.RLock()
         self.events_cond = threading.Condition(self.lock)
-        self.db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None, timeout=10)
-        self.db.row_factory = sqlite3.Row
+        raw = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None, timeout=10)
+        raw.row_factory = sqlite3.Row
+        self.db = _Serialized(raw, self.lock)
         self.db.execute("PRAGMA busy_timeout=10000")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
