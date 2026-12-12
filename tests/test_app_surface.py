@@ -37,6 +37,22 @@ def _no_network(*args, **kwargs):
     raise AssertionError("a test reached for the network")
 
 
+class ReplyFormatting(unittest.TestCase):
+    def test_math_guidance_follows_the_surface(self):
+        from herald.conversation import prompts
+        from herald.surfaces.telegram import TelegramSurface
+
+        for options in ({}, {"private": True}, {"document": True}):
+            app = prompts.preamble(appmod.AppSurface(), **options)
+            self.assertIn(r"\(x^2\)", app)
+            self.assertIn(r"\[\frac{a}{b}\]", app)
+            self.assertNotIn("LaTeX", prompts.preamble(TelegramSurface(), **options))
+
+    def test_equations_survive_delivery(self):
+        source = r"Given \(x^2\), compute \[\int_0^1 x^2\,dx\]"
+        self.assertEqual(appmod.render(Outbound(markdown=source))[2], source)
+
+
 class Harness(unittest.TestCase):
     chat = CHAT
 

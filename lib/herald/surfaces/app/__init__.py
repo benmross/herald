@@ -125,6 +125,11 @@ class _ControlHandler(socketserver.StreamRequestHandler):
 class AppSurface(Surface):
     name = NAME
     arrival = "in the Herald app"
+    reply_format = (
+        r"The Herald app renders LaTeX math in replies. Use \(x^2\) for inline math "
+        r"and \[\frac{a}{b}\] for display equations. Keep math outside backticks "
+        "and code blocks unless the user wants the source."
+    )
     private_note = "The app keeps a private conversation's messages in memory only, never on disk."
     capabilities = Capabilities(edits=True, buttons=True, files=True, topics=True, typing=True,
                                 markdown=True, max_text=MAX_TEXT, location=True, tool_calls=True,

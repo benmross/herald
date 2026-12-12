@@ -68,9 +68,14 @@ PRIVATE_ON = (
     "or Herald restarts.")
 
 
-def preamble(surface, private: bool = False) -> str:
+def preamble(surface, private: bool = False, *, document: bool = False) -> str:
     arrival = getattr(surface, "arrival", None) or "over Telegram"
-    return (PRIVATE_PREAMBLE if private else PREAMBLE).format(arrival=arrival)
+    if document and not private:
+        lead = DOCUMENT_PREAMBLE
+    else:
+        lead = (PRIVATE_PREAMBLE if private else PREAMBLE).format(arrival=arrival)
+    note = getattr(surface, "reply_format", "")
+    return lead + ("\n" + note + "\n" if note else "")
 
 
 def private_on(surface) -> str:

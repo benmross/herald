@@ -1000,7 +1000,7 @@ def handle(inbound: Inbound, state: dict) -> None:
     if attachment:
         lead = (preamble(surface, True) + "\nThe user sent a file with this message. It is "
                 "held in memory for this session and is not archived.\n"
-                if pv else DOCUMENT_PREAMBLE)
+                if pv else preamble(surface, document=True))
         body = f"{moved}\n---\n\n" + attachment_request(attachments, text, inbound)
         label = "telegram:document"
         print(f"→ {len(attachments)} file(s) [{key}] (private)" if pv else
@@ -1711,7 +1711,7 @@ def _try_steer(inbound: Inbound, key: str, state: dict | None = None) -> bool:
                           "delivered. Please resend it in a private session.")
             return True
         lead = (preamble(surface_of(address), True) + "\nThe attached files are held in memory for "
-                "this private session and are not archived.\n" if pv else DOCUMENT_PREAMBLE)
+                "this private session and are not archived.\n" if pv else preamble(surface_of(address), document=True))
         message = (lead + "\nThis is a steering update to the active request. "
                    "Read the attached files and incorporate the update before finishing.\n\n---\n\n" +
                    attachment_request(paths, text, inbound))
