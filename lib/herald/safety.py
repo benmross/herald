@@ -813,7 +813,7 @@ def granted(home: str, now: float | None = None) -> set[str]:
     return out
 
 
-def raw_config(root: str, home: str) -> dict:
+def _full_config(root: str, home: str) -> dict:
     import json  # noqa: PLC0415
     cfg: dict = {}
     for path in (os.path.join(root, "config", "defaults.json"),
@@ -823,11 +823,30 @@ def raw_config(root: str, home: str) -> dict:
                 cfg = _merge(cfg, json.load(f))
         except (OSError, ValueError):
             continue
-    return cfg.get("safety") or {}
+    return cfg
+
+
+def raw_config(root: str, home: str) -> dict:
+    return _full_config(root, home).get("safety") or {}
+
+
+def surface_secret_paths(root: str, home: str, cfg: dict | None = None) -> list[str]:
+    """The app surface's device pins and TLS key, wherever its settings put
+    them. Secret even when an install's own `safety.secret_paths` replaces the
+    shipped list, which predates the app surface (v0.6.0 and earlier)."""
+    cfg = _full_config(root, home) if cfg is None else cfg
+    app = (cfg.get("surfaces") or {}).get("app") or {}
+    if not isinstance(app, dict):
+        app = {}
+    data = app.get("data_dir") or "~/.local/share/herald/apple-chat"
+    paths = [os.path.join(str(data), "chat.db"), "$HERALD_HOME/run/apple-chat"]
+    paths += [str(app[k]) for k in ("tls_key", "tls_cert") if isinstance(app.get(k), str) and app.get(k)]
+    return [_expand(x, root, home) for x in paths]
 
 
 def load(root: str, home: str) -> Settings:
-    raw = raw_config(root, home)
+    full = _full_config(root, home)
+    raw = full.get("safety") or {}
     exp = lambda xs: [_expand(x, root, home) for x in xs or [] if isinstance(x, str)]  # noqa: E731
     return Settings(
         rules={k: v for k, v in (raw.get("rules") or {}).items() if not k.startswith("_")},
@@ -836,7 +855,8 @@ def load(root: str, home: str) -> Settings:
         protected_paths=exp(raw.get("protected_paths")),
         # Additional native Codex logins remain secret even if an install's
         # personal secret_paths list replaces the shipped defaults.
-        secret_paths=exp(raw.get("secret_paths")) + [os.path.join(home, 'codex-accounts')],
+        secret_paths=exp(raw.get("secret_paths")) + [os.path.join(home, 'codex-accounts')]
+        + surface_secret_paths(root, home, full),
         self_paths=exp(raw.get("self_paths")),
         allowed=granted(home),
     )

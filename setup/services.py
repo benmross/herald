@@ -156,7 +156,7 @@ SYSTEMD_UNITS = [
     ("herald-collect.timer", "ingestion, every 30 minutes", True),
     ("herald-cycle-dawn.timer", "the morning digest", True),
     ("herald-cycle-scout.timer", "opportunities, twice a day", True),
-    ("herald-telegram.service", "the Telegram bridge", None),      # if configured
+    ("herald-telegram.service", "the surfaces daemon: Telegram, the app", None),  # if a surface is set up
     ("herald-brain.service", "optional Claude Remote Control", False),
     ("herald-watchdog.timer", "restarts anything that stops working", True),
     ("herald-sweep.timer", "daily clean-up of what finished work left running", True),
@@ -387,7 +387,20 @@ def install(labels: list[str] | None = None, force: bool = False) -> dict:
     return {"platform": "none", "written": [], "note": unavailable_reason()}
 
 
+def _surfaces_wanted(telegram_configured: bool) -> bool:
+    """The surfaces daemon (herald-telegram) is wanted for Telegram, and for
+    any other surface an install enabled (the app), with or without Telegram."""
+    if telegram_configured:
+        return True
+    try:
+        from herald import surfaces  # noqa: PLC0415
+        return any(name != "telegram" for name in surfaces.enabled())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def wanted_units(telegram_configured: bool) -> list[str]:
+    telegram_configured = _surfaces_wanted(telegram_configured)
     if platform_name() == "systemd":
         return [u for u, _, default in SYSTEMD_UNITS
                 if default or (default is None and telegram_configured)

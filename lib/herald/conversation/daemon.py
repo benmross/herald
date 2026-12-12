@@ -38,6 +38,28 @@ def _start(surface, state) -> None:
     threading.Thread(target=loop, name=f"surface-{surface.name}", daemon=True).start()
 
 
+#: Migrations the daemon applies itself before it starts, because without them
+#: it would lose something: 0015 moves replies still queued for Telegram by an
+#: older version into the surface outbox, which is the only outbox it drains.
+#: `herald update` runs every migration; this covers an install updated by
+#: other means (a git pull and a restart).
+OWN_MIGRATIONS = ("0015_surface_outbox_and_log",)
+
+
+def adopt_migrations() -> list[str]:
+    from .. import migrations
+    done = []
+    try:
+        for name, path in migrations.pending():
+            if name in OWN_MIGRATIONS:
+                note = migrations.run(name, path)
+                done.append(f"{name}: {note}")
+                print(f"migration {name}: {note}", flush=True)
+    except Exception as exc:  # noqa: BLE001 -- `herald check` reports a pending migration
+        print(f"migrations not applied ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
+    return done
+
+
 def run() -> int:
     # Prevent a second poller or recovery owner from racing the live daemon.
     config.LOGS.mkdir(parents=True, exist_ok=True)
@@ -85,6 +107,7 @@ def run() -> int:
         except Exception as exc:  # noqa: BLE001 -- the menu is a convenience
             print(f"{surface.name}: command menu not set ({type(exc).__name__}: {exc})")
 
+    adopt_migrations()
     state = core.load_state()
     core.state = state
     core._running[:] = running
