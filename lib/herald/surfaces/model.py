@@ -386,8 +386,8 @@ class Capabilities:
 #:                     agent (a subagent's narration). A segment is sent as soon as its text
 #:                     arrives and sent again, under the same number, when it turns out to be
 #:                     the answer or grows into an interim reply: a client replaces it.
-#:   tool.started      id, agent (parent agent id or None), name, summary, input
-#:   tool.finished     id, agent, state (ok|error), ms, output
+#:   tool.started      id, agent (parent agent id or None; also sent as `parent`), name, summary, input
+#:   tool.finished     id, agent, parent, state (ok|error), ms, output
 #:   thinking          seconds, tokens, text
 #:   agent.started     id, description
 #:   agent.finished    id, state (done|stopped|ended), report

@@ -193,6 +193,8 @@ class Working:
     # -- the turn event stream (surfaces.model.EVENTS) -------------------------
     def emit(self, type_: str, **data) -> None:
         if self.surface.capabilities.events:
+            if type_ in ("tool.started", "tool.finished") and "agent" in data:
+                data["parent"] = data["agent"]      # the timeline contract's name for it
             _core().emit(self.address, type_, self.turn, **data)
 
     def text_event(self, markdown: str, *, interim: bool, agent: str | None = None,

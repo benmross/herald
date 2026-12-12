@@ -507,6 +507,20 @@ def changelog_body(groups: dict[str, list[str]]) -> str:
     return "\n\n".join(parts) + "\n"
 
 
+def _take_unreleased(text: str) -> tuple[str, str]:
+    """An `## Unreleased` section written by hand before a release: its own
+    notes (an Upgrading subsection, say) lead the release's entry; its
+    Features and Bug fixes lists give way to the ones built from the commits.
+    Returns (notes, the text without the section)."""
+    match = re.search(r"^## Unreleased\b.*?$\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    if not match:
+        return "", text
+    kept = [part.strip() for part in re.split(r"(?=^### )", match.group(1), flags=re.M)
+            if part.strip() and not re.match(r"### (Features|Bug fixes)\s*$", part.strip().splitlines()[0])]
+    rest = text[:match.start()] + text[match.end():]
+    return ("\n\n".join(kept) + "\n\n" if kept else ""), rest
+
+
 def write_changelog(tag: str, commits: list[str], *, fixes=(), features=()) -> None:
     """Prepend a section for this release: features first, then bug fixes.
 
@@ -524,7 +538,8 @@ def write_changelog(tag: str, commits: list[str], *, fixes=(), features=()) -> N
     if CHANGELOG.exists():
         existing = CHANGELOG.read_text()
         existing = existing.split("\n\n", 2)[-1] if existing.startswith("# Changelog") else existing
-        CHANGELOG.write_text(intro + header + body + "\n" + existing.lstrip())
+        notes, existing = _take_unreleased(existing)
+        CHANGELOG.write_text(intro + header + notes + body + "\n" + existing.lstrip())
     else:
         CHANGELOG.write_text(intro + header + body)
 

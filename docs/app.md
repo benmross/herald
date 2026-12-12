@@ -9,6 +9,10 @@ the same one Telegram uses (see `surfaces.md`), so every command, picker,
 approval, question, quiz, private session, limit choice and recovery works
 the same way in the app.
 
+The iPhone and Mac app itself is not part of this repository and is obtained
+separately; how it is distributed has not been decided yet. Everything on
+this page is the server side, which every install has.
+
 ## Layout
 
 | File | What it does |
@@ -18,6 +22,8 @@ the same way in the app.
 | `store.py` | `native.db`: threads, messages, files, the event sequence, turn events, notification rules |
 | `apns.py` | Phone alerts |
 | `importer.py` | The one-time (and idempotent) import of Telegram history |
+| `pairing.py` | Device pins, one-time pairing codes and the device list (chat.db) |
+| `admin.py` | `herald app setup`, `pair`, `devices` and `forget` |
 
 ## Settings
 
@@ -40,8 +46,11 @@ person's devices, addresses or developer account is in the program.
 
 - `host`: the tailnet address the API listens on. Required.
 - `port`: default 8471.
-- `devices`: each paired device's tailnet address and its name (`phone`,
-  `mac`). Connections from any other address are dropped before TLS.
+- `devices`: optional. Each device's tailnet address and its name (`phone`,
+  `mac`). When set, connections from any other address are dropped before
+  TLS and each listed address pins the first token it presents. When empty
+  (the default), any tailnet address may connect, and a device pairs with a
+  one-time code. See Pairing a device.
 - `tls`: default true. False is accepted only with a loopback `host`, for
   testing.
 - `tls_cert`, `tls_key`: default `$HERALD_HOME/run/apple-chat/server.crt` and
@@ -78,28 +87,40 @@ tailscale cert --cert-file ~/.herald/run/apple-chat/server.crt \
   --key-file ~/.herald/run/apple-chat/server.key <machine>.<tailnet>.ts.net
 ```
 
-The API listens only on the tailnet address, never on a public interface.
-Three checks stand between a connection and a conversation: the source
-address must be in `devices`, the device token must match the digest pinned
-for that device, and a request carrying an `Origin` header (a browser) is
+`herald app setup` runs this for you. The API listens only on the tailnet
+address, never on a public interface. Three checks stand between a
+connection and a conversation: the source address must be a tailnet address
+(or one listed in `devices`, when that is set), the device token must match a
+pinned digest, and a request carrying an `Origin` header (a browser) is
 refused. Keep the port closed on every other interface; with a host firewall,
-allow it only on `tailscale0`. Add the data directory's `chat.db` to
-`safety.secret_paths` so a session cannot read or rewrite device pins.
+allow it only on `tailscale0` (with ufw, `herald root run --why '...' -- ufw
+allow in on tailscale0 to any port 8471 proto tcp`). The data directory's
+`chat.db` and the TLS directory are always secret paths, even when an
+install's own `safety.secret_paths` replaces the shipped list, so a session
+cannot read or rewrite device pins.
 
 ## Pairing a device
 
-A device pairs by presenting its token: the app generates a 64-character hex
-token, keeps it in the Keychain, and sends it as `Authorization: Bearer` on
-every request. The first token a listed address presents is pinned (its
-SHA-256 in `chat.db`, table `devices`); a different token from that address is
-refused from then on. To pair again (a reinstalled app), delete that device's
-row while the daemon is stopped:
+A device presents a token: the app generates a 64-character hex token, keeps
+it in the Keychain, and sends it as `Authorization: Bearer` on every request.
+Only its SHA-256 is kept, in `chat.db` (table `devices`). There are two ways
+to pin one:
 
-```
-sqlite3 ~/.local/share/herald/apple-chat/chat.db "DELETE FROM devices WHERE name='phone'"
-```
+- **A one-time code** (any install). `herald app pair --name phone` prints an
+  eight-character code, valid ten minutes and usable once, with a
+  `herald://pair?url=<https base>&code=<code>` link (drawn as a QR code when
+  `segno`, `qrcode` or `qrencode` is installed). The app sends the code with
+  its token to `POST /v1/pair`. Codes are stored hashed. Five wrong codes in
+  ten minutes lock pairing for ten minutes.
+- **By address** (an install with `surfaces.app.devices`). The first token a
+  listed address presents is pinned under that address's name; a different
+  token from it is refused from then on.
 
-The phone registers for alerts with `POST /v1/push-token`.
+`herald app devices` lists paired devices; `herald app forget <name>` removes
+one and its push token, so a reinstalled app can pair again.
+
+The phone registers for alerts with `POST /v1/push-token`; every registered
+device is alerted.
 
 ## The API
 
@@ -158,8 +179,11 @@ chat id, so the app's thread N has exactly the key its Telegram topic had
 (`"-100…:N"`, General `"-100…:main"`). Every session, model choice, pending
 continuation and saved conversation of that topic continues in the app
 without a migration. The surface marks such keys as adopted (`owns`), so if
-Telegram and the app are both enabled, these keys resolve to the app. Running
-both against the same forum is not useful; keep one of them enabled.
+Telegram and the app are both enabled, these keys resolve to the app. Both
+can run at once: each answers what is sent on it, a topic's session is shared
+under its one key, and anything raised by key from a turn's own process (a
+question, an approval, `herald notify` into the topic) shows in the app. Use
+one of them per topic while both run.
 
 An install that never used Telegram gets the chat `app` and keys `app:N` and
 `app:main`.
@@ -206,6 +230,53 @@ message, file, device pin, push token and notification setting.
 The Telegram bot stays set up. With Telegram disabled, its lifeline answers
 anything sent there with where Herald is, and `/telegram` switches back.
 
+## Switching to the app
+
+For an install that uses Telegram today. Telegram keeps working throughout;
+nothing changes for it until the last, optional step.
+
+1. Get the iPhone or Mac app (obtained separately; see the top of this page).
+2. `herald app setup`. It finds this machine's Tailscale address and name,
+   fetches the certificate with `tailscale cert`, writes `surfaces.app`,
+   enables the app beside Telegram, explains the firewall step, and prints a
+   pairing code. If `tailscale cert` is refused, it says what to do: make
+   this user Tailscale's operator through `herald root run`, or turn on
+   MagicDNS and HTTPS certificates in the Tailscale admin console. Then run it
+   again.
+3. `herald restart herald-telegram.service` (it runs `herald check` first;
+   from inside a conversation turn, add `--defer`).
+4. In the app, pair with the code or scan the QR code. A new code:
+   `herald app pair`.
+5. When the app is where you want digests, alerts, questions and approvals:
+   `herald surfaces primary app`, then restart as in step 3.
+6. Optional: `herald surfaces disable telegram`. Its lifeline then points
+   anyone writing to the bot at the app, and `/telegram` there switches back.
+
+`herald surfaces status` shows what is enabled, which surface is primary and
+why a surface cannot start. Its commands refuse an order that would break
+delivery: a surface that cannot start yet is not enabled, the primary cannot
+be disabled, and a surface must be enabled before it becomes primary.
+
+Conversations continue across the switch. The app adopts the Telegram
+forum's chat id, so each topic's session, model choice and saved
+conversations carry on in the app (see Keys), and Telegram's history is
+imported.
+
+## Keeping Telegram
+
+Nothing requires the app. An install updating from v0.6.0 keeps
+`surfaces.enabled ["telegram"]` (the default), Telegram stays primary, its
+topics keep their keys and sessions, and replies v0.6.0 had queued are moved
+to the surface outbox and delivered (migration 0015, which `herald update`
+runs and the surfaces daemon also applies on start). Running both is fine:
+with the app enabled beside Telegram, unprompted messages go to the primary
+only, and each conversation lives on one surface (with an adopted chat id,
+the app's).
+
+To go back from the app: `herald surfaces enable telegram`, `herald surfaces
+primary telegram`, optionally `herald surfaces disable app`, and restart. Or
+send `/telegram` to the bot while Telegram is disabled.
+
 Rollback: `herald config set surfaces.enabled '["telegram"]'`,
 `herald config set surfaces.primary telegram`, `herald restart`. Messages
 sent in the app stay in `native.db` for the next switch.
@@ -217,7 +288,10 @@ threads from the gateway era stay in the app, read-only.
 ## Additions for the timeline client (11 December 2026)
 
 Designed in the app repository's `docs/UX.md`. All endpoints keep the existing
-auth; old clients ignore what they do not use.
+auth (except `POST /v1/pair`, which has none); old clients ignore what they do
+not use. Built on 11 December 2026; "Changes while building the server" at
+the end lists where the server differs from the first version of this
+section.
 
 ### Pairing any install
 
@@ -235,6 +309,18 @@ also pair with a one-time code, so other installs need no IP configuration:
   set, listed addresses still pair by first token as before.
 - `herald app devices` lists paired devices; `herald app forget <name>` removes one.
 
+```
+POST /v1/pair  {"code": "K7MQ-2WXA", "name": "phone", "token": "<64 hex>"}
+200 {"device": "phone", "bootstrap": {...same as GET /v1/bootstrap...}}
+403 {"error": "that code is wrong, used or expired"}
+400 {"error": "the device token must be 64 lowercase hex characters"}
+429 {"error": "pairing is locked after too many wrong codes", "retry_after": 412}
+```
+
+The code is matched without regard to case, spaces or dashes. A name already
+taken gets a suffix (`phone-2`). A token paired by code is accepted from any
+address the server admits.
+
 ### Session context
 
 `GET /v1/context?thread=` returns what the context panel shows:
@@ -245,6 +331,53 @@ todos: [{text, state}], agents: [{id, description, state}], private}.
 `GET /v1/usage` returns subscription limits as structured data
 {engines: [{engine, account, windows: [{name, used_pct, resets_at}]}]}.
 
+```
+GET /v1/context?thread=1042
+{"engine": "claude", "model": "opus", "effort": "high", "effort_label": "high",
+ "account": null,
+ "session": {"id": "6f1c...", "started": 1765450000.0, "turns": 12},
+ "context": {"tokens": 84211, "window": 200000},
+ "cwd": "/home/user/herald", "machine": "server", "branch": "main",
+ "running": {"turn": "a1b2c3d4e5f60718", "started": 1765465000.2, "step": 6},
+ "private": false,
+ "requests": [{"message": 5120, "kind": "approval", "prompt": "Send it?",
+               "options": [{"text": "Yes, do it", "data": "approve:31"}, {"text": "No", "data": "deny:31"}],
+               "turn": null, "at": 1765465010.0}],
+ "outputs": [{"path": "/home/user/notes.md", "action": "edited", "turn": "a1b2...", "at": 1765465004.1},
+             {"path": "/tmp/report.pdf", "action": "sent", "turn": null, "at": 1765465020.5, "file_id": "N..."}],
+ "todos": [{"text": "Read the syllabus", "state": "completed"}, {"text": "Add the dates", "state": "in_progress"}],
+ "agents": [{"id": "toolu_01...", "description": "Search the mail", "state": "running"}],
+ "queued": [{"id": 3, "thread": 1042, "text": "and the quiz?", "at": 1765465030.0}]}
+```
+
+- `effort` is the level the next turn uses (null when the engine decides);
+  `effort_label` is how /context words it ("Default (high)").
+- `account` is the subscription account's alias or address when account
+  routing is on, else null. `session.started` is null for a session older
+  than this server that has no recorded run.
+- `requests`: questions, approvals and choices still showing buttons.
+  `todos`: the running turn's plan, else the latest one recorded. `agents`:
+  the running turn's subagents, else those of the latest turn that had any.
+  `outputs`: up to 200, oldest first.
+
+```
+GET /v1/usage            (?cached=1: saved readings only, no CLI call)
+{"engines": [
+  {"engine": "claude", "account": "work", "current": true, "sampled_at": 1765464900.0,
+   "windows": [{"name": "5-hour", "used_pct": 38.0, "resets_at": 1765472400.0},
+               {"name": "Weekly", "used_pct": 61.0, "resets_at": 1765800000.0}]},
+  {"engine": "codex", "account": null, "sampled_at": 1765464000.0, "stale": false,
+   "windows": [{"name": "codex 5h", "used_pct": 12.0, "resets_at": 1765470000}]},
+  {"engine": "kiro", "account": null, "sampled_at": null, "stale": false, "windows": [],
+   "error": "no usage reading available"}]}
+```
+
+Entries are per engine, or per account where account routing is on. A
+reading older than five minutes is refreshed through the engine's CLI first,
+as /usage does; `stale` says the reading is older than `usage.max_age_minutes`
+or a window has already reset; `error` says why there are no windows. Kiro's
+monthly window also has `credits_used` and `credits_total`.
+
 ### Session controls (no chat messages)
 
 `POST /v1/session` {thread, model?, effort?, account?, engine?, new?: bool,
@@ -252,6 +385,36 @@ resume?: session_id} applies the same changes as /model, /effort, /account,
 /claude, /codex, /new and /resume, and answers {context}. The change is
 recorded as a `notice` turn event (rendered as a divider), not a message.
 `GET /v1/models` lists {engine, models: [{id, label, efforts}]}.
+
+```
+POST /v1/session {"thread": 1042, "model": "sonnet", "effort": "high"}
+200 {"context": {...as GET /v1/context...}}
+200 {"context": {...}, "pending": true}       a turn is running: applied when it ends
+400 {"error": "nothing to change"}            or "engine", "resume: not a saved conversation of this topic"
+404 {"error": "not found"}                    no such thread
+
+GET /v1/models
+{"engines": [{"engine": "claude", "default": "opus",
+              "models": [{"id": "opus", "label": "Opus", "efforts": ["low", "medium", "high", "max"],
+                          "default_effort": "high"}, ...]}],
+ "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+ "errors": []}
+```
+
+- Changes apply in this order: new or resume, engine and model, effort,
+  account. A model without an engine means the conversation's current engine.
+  A model from `/v1/models` goes through the /models selection (which also
+  records its thinking levels); any other goes through /claude, /codex or
+  /kiro with that model.
+- Each change emits `notice` {kind, text} with kind `session` (new),
+  `resume`, `model` (engine, model, effort) or `account`, and its text is
+  what the typed command would have replied. A refusal (for example /account
+  in a private conversation) is a notice too.
+- While a turn runs in the conversation the change waits for it, exactly as
+  a typed command does; the answer is immediate with `pending: true` and the
+  current context, and the notices arrive when it applies.
+- Typed commands in the app, and every command on Telegram, still reply with
+  messages.
 
 ### Inbox
 
@@ -266,6 +429,32 @@ messages and files) and pending questions and approvals form an inbox:
 - Inbox items still live in the Updates topic for clients that do not know
   the inbox.
 
+```
+GET /v1/inbox?limit=2
+{"items": [
+  {"id": 41, "kind": "request", "title": "Send the email to the landlord?",
+   "markdown": "Send the email to the landlord?", "at": 1765465010.0, "state": "new",
+   "buttons": [[{"text": "Yes, do it", "data": "approve:31"}, {"text": "No", "data": "deny:31"}]],
+   "thread": 9, "message_id": 5120},
+  {"id": 40, "kind": "file", "title": "report.pdf", "markdown": "Weekly report", "at": 1765464000.0,
+   "state": "seen", "files": [{"file_id": "N...", "name": "report.pdf", "mime": "application/pdf",
+                               "size": 18233, "kind": "document"}], "thread": 9, "message_id": 5101}],
+ "needs_you": 1}
+
+PATCH /v1/inbox/40 {"state": "done"}   → {"item": {...}}     400 for another state, 404 for no such item
+```
+
+- `before` is an item id; `limit` defaults to 50 (at most 200). `needs_you`
+  counts requests not yet done.
+- A request item follows its message: tapping it (`POST /v1/tap` with its
+  `message_id` and a button's `data`) or answering it any other way removes
+  its buttons and makes the item `done`. Its markdown follows edits too (an
+  approval's outcome is appended there).
+- Items come from `surfaces.deliver` (everything `herald notify`, digests and
+  alerts send), unprompted files, and every question and approval wherever it
+  was asked. A conversation's own replies, pickers and quizzes are not items;
+  nor is anything in a private conversation.
+
 ### Sending during a turn
 
 `POST /v1/send` takes `queue: true` to hold the message until the running
@@ -274,6 +463,19 @@ turn ends (then it is sent as usual); queued messages are listed in
 Unqueued messages sent during a turn steer it, reported by `input.received`
 and `input.steered` {message_id, step} events.
 
+```
+POST /v1/send {"thread": 1042, "text": "and the quiz?", "queue": true}
+200 {"queued": {"id": 3, "thread": 1042, "text": "and the quiz?", "at": 1765465030.0}}
+    (with reply_to and files when given; nothing running: the usual {"message", "messages"})
+DELETE /v1/queue/3   → {"ok": true, "removed": {...the item...}}   404 when already sent or removed
+stream {"type": "queue", "thread": 1042, "queued": [...the conversation's queue...]}
+```
+
+When the turn ends, each queued message is sent as its own message, oldest
+first, and appears in the stream as any message does. Files are claimed when
+queued, so an upload does not expire while it waits. A private
+conversation's queue is held in memory only.
+
 ### Turn shape
 
 The client groups each turn's events by `turn`: text segments (merged by
@@ -281,3 +483,48 @@ segment id), tool calls (by id, nested under an agent when `parent` is set),
 thinking, agents, requests, and `turn.ended` {state, answer segment, usage,
 context, ms}. Messages with kind `progress` and `interim` are hidden when a
 turn has events; turns from before events existed render from messages.
+
+The data of each event is listed in `lib/herald/surfaces/model.py`
+(`EVENTS`). In particular:
+
+- `text` {segment, markdown, interim, agent?}: a segment is sent as soon as
+  its text arrives and again, under the same number, when it turns out to be
+  the answer (`interim` false) or grows into a reply given before background
+  work finished. Replace by segment.
+- `tool.started` {id, agent, parent, name?, summary?, input?} and
+  `tool.finished` {id, agent, parent, name?, state, ms?, output?}: a call's
+  one-line summary arrives first, then its full input, then its output, all
+  under the call's id; `parent` (and `agent`, the same value) is the id of the
+  subagent that made it, or null.
+- `input.received` {message, message_id, step} and `input.steered`
+  {message, message_id, step, after}: `message` is every id the input
+  merged, `message_id` the first.
+- `files` {path, action: created|edited|sent, file_id?, name?, agent?}: from
+  Write/Edit calls, Codex file changes, and files sent into the conversation
+  (`file_id` downloads with `GET /v1/file/<id>`).
+- `todos` {items: [{text, state: pending|in_progress|completed}], agent?}:
+  Claude's TodoWrite and Codex's plan updates.
+- `turn.ended` {state, answer: [message ids], segment, ms, usage: {cost_usd,
+  input_tokens, output_tokens, cache_read, cache_write, credits?}, context:
+  {tokens, window}, model, cost_usd, context_tokens, context_window, error?}.
+
+### Changes while building the server
+
+- `POST /v1/pair`: 400 for a malformed token or name and 429 {retry_after}
+  while locked; a taken name gets a suffix; codes ignore case, spaces and
+  dashes.
+- `/v1/context` also has `effort_label` and `queued`; `requests` entries are
+  {message, kind, prompt, options, turn, at}.
+- `/v1/usage` entries also have `sampled_at`, `stale` (single-account
+  engines), `current` (Claude accounts) and `error`; `?cached=1` avoids a CLI
+  call.
+- `/v1/models` is {engines: [{engine, default, models: [{id, label, efforts,
+  default_effort}]}], efforts, errors}.
+- `POST /v1/session` answers `pending: true` while a turn runs (the change
+  applies when it ends, as a typed command would).
+- `/v1/inbox` also returns `needs_you`; `PATCH` answers {item}.
+- A queued send answers {queued: item}; `DELETE /v1/queue/<id>` answers {ok,
+  removed}; the stream has `{"type": "queue", thread, queued}`.
+- `input.received` and `input.steered` keep `message` (all ids) beside
+  `message_id`; `turn.ended` keeps `answer`, `context_tokens` and
+  `context_window` beside `segment`, `usage` and `context`.

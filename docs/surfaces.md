@@ -144,19 +144,27 @@ card, narration messages and steering acknowledgement. The list is
 |---|---|
 | `turn.started` | by (message ids), engine, model, effort, account |
 | `text` | segment, markdown, interim (False: the answer), agent |
-| `tool.started` / `tool.finished` | id, agent, name, summary, input / state, ms, output |
+| `tool.started` / `tool.finished` | id, agent (= parent), name, summary, input / state, ms, output |
 | `thinking` | seconds, tokens, text |
 | `agent.started` / `agent.finished` | id, description / state, report |
-| `input.received` / `input.steered` | message ids / step, after |
-| `request` / `request.resolved` | message, kind, prompt, options / message, data |
+| `input.received` / `input.steered` | message ids, message_id, step / step, after |
+| `request` / `request.resolved` | message, kind, prompt, options / message, data, answer |
 | `notice` | kind (model, session, limit, account, provider, resume), text |
-| `turn.ended` | state, answer (message ids), ms, cost_usd, model, context tokens and window |
-| `files` | path, action (created, edited, sent) |
-| `todos` | items |
+| `turn.ended` | state, answer (message ids), segment, ms, usage, context {tokens, window}, model |
+| `files` | path, action (created, edited, sent), file_id |
+| `todos` | items [{text, state}] |
 
 Events with the same tool or agent id refine earlier ones (a summary first,
-then the full input, then the output), so a surface merges by id. Every
-event carries `private`; a private conversation's events must stay in memory.
+then the full input, then the output), so a surface merges by id; a text
+segment is sent when it arrives and again, under the same number, when it
+turns out to be the answer. Every event carries `private`; a private
+conversation's events must stay in memory.
+
+A surface can also change a conversation's session without chat messages:
+`conversation/control.py` runs the typed commands' code (/models, /effort,
+/account, /claude, /codex, /new, /resume) and records what they would have
+said as `notice` events. The app's `POST /v1/session` uses it; Telegram's
+typed commands are unchanged.
 The core emits `request.resolved`; the surface that shows a request emits
 `request`, because it knows the message id.
 
@@ -201,6 +209,34 @@ filters it.
 Telegram's own settings stay under the top-level `telegram` key. `herald
 check` fails when an enabled surface does not load, when the primary is not
 enabled, or when the conversation core calls the Bot API itself.
+
+`herald surfaces status` shows each surface, whether it can start here and
+which is primary. `herald surfaces enable|disable|primary <name>` change
+them in an order that keeps delivery working: a surface that cannot start is
+not enabled (without `--force`), enabling never moves the primary, the
+primary and the last surface cannot be disabled, and only an enabled surface
+can become primary. Changes apply when the daemon restarts (`herald restart
+herald-telegram.service`).
+
+## Switching to the app
+
+`herald app setup` sets the app surface up beside Telegram: Tailscale
+address and certificate, `surfaces.app`, the app enabled with Telegram still
+primary, the firewall step explained, and a pairing code. After a restart
+and pairing, `herald surfaces primary app` moves digests, alerts, questions
+and approvals there, and `herald surfaces disable telegram` is optional. The
+app itself is obtained separately. Step by step: `app.md`, "Switching to the
+app".
+
+## Keeping Telegram
+
+A Telegram-only install needs nothing: `surfaces.enabled` defaults to
+`["telegram"]`, Telegram's keys and stored sessions are unchanged, and
+replies an older version had queued are moved to the surface outbox
+(migration 0015; `herald update` runs it and the daemon applies it on start)
+and delivered. `lib/herald/tgoutbox.py` remains as a shim over the outbox for
+code outside the program that imported it. Telegram and the app can run at
+once; `app.md`, "Keeping Telegram", has the details and the way back.
 
 ## Adding a surface
 
@@ -252,9 +288,11 @@ button's data.
 ## Security
 
 Owner authorization belongs to the adapter: Telegram compares the sender with
-`telegram.user_id`; the app serves only paired devices on configured tailnet
-addresses. A surface's device pins and TLS key are secret paths
-(`safety.secret_paths`), so a session cannot read or forge them, and a tap
+`telegram.user_id`; the app serves only devices whose token is paired, over
+the tailnet (and only from listed addresses when `surfaces.app.devices` is
+set). A surface's device pins and TLS key are secret paths (always, even when
+an install's own `safety.secret_paths` replaces the shipped list), so a
+session cannot read or forge them, and a tap
 can arrive only through the surface's own inbound path. Root approvals keep
 their own Telegram bot (`herald-rootd`): a surface run by the same user could
 otherwise approve its own root commands. Private conversations are unrecorded

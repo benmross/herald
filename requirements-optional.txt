@@ -13,3 +13,8 @@ playwright>=1.62
 # lib/herald/places.py -- reads OpenStreetMap .osm.pbf extracts into a local
 # places index (`herald places update`).
 osmium>=4.0
+
+# `herald app pair` and `herald app setup` -- draw the pairing link as a QR
+# code in the terminal. Without it (or the qrencode command) only the code and
+# link are printed.
+segno>=1.6

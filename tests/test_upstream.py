@@ -189,6 +189,21 @@ class Releases(unittest.TestCase):
         self.assertLess(text.index("v0.2.0"), text.index("v0.1.0"))
         self.assertIn("first release", text)
 
+    def test_an_unreleased_section_becomes_the_releases_lead(self):
+        self.up.write_changelog("v0.1.0", ["aaa first release"])
+        path = self.repo / "CHANGELOG.md"
+        intro, rest = path.read_text().split("## v0.1.0", 1)
+        path.write_text(intro + "## Unreleased\n\n### Upgrading\n\n- Run the thing.\n\n"
+                        "### Features\n\n- A draft list\n\n## v0.1.0" + rest)
+        self.up.write_changelog("v0.2.0", ["bbb second release"])
+        text = path.read_text()
+        self.assertNotIn("## Unreleased", text)
+        self.assertNotIn("A draft list", text, "the commits make the lists")
+        section = self.up.changelog_section("v0.2.0")
+        self.assertTrue(section.startswith("### Upgrading\n\n- Run the thing."))
+        self.assertIn("second release", section)
+        self.assertIn("first release", self.up.changelog_section("v0.1.0"))
+
     def test_available_finds_a_newer_tag_that_is_ahead(self):
         git("tag", "v0.1.0", "HEAD~2", cwd=self.repo)
         git("checkout", "-q", "HEAD~2", cwd=self.repo)

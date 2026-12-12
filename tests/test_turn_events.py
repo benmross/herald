@@ -84,7 +84,7 @@ class ToolsAndAgents(_Turn):
         started = self.events("tool.started")
         finished = self.events("tool.finished")
         self.assertEqual({e["id"] for e in started + finished}, {"toolu_B"})
-        self.assertTrue(all(e["agent"] == "A" for e in started + finished))
+        self.assertTrue(all(e["agent"] == e["parent"] == "A" for e in started + finished))
         self.assertEqual(started[-1]["input"], "echo hi")
         self.assertEqual(finished[-1]["output"], "hi")
 

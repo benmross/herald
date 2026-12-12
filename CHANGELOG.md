@@ -2,6 +2,27 @@
 
 What each release changed, from the commit messages. `herald update` shows the entry for whatever it is about to install.
 
+## Unreleased
+
+### Upgrading
+
+- A Telegram-only install needs no action. Telegram stays the enabled and primary surface, topics keep their keys and sessions, and replies v0.6.0 had queued are moved to the new outbox and delivered (migration 0015; the surfaces daemon also applies it on start). `lib/herald/tgoutbox.py` remains as a shim for code that imported it.
+- To try the Herald app beside Telegram: `herald app setup`, restart, pair. See "Switching to the app" in docs/app.md. The iPhone and Mac app is obtained separately.
+
+### Features
+
+- Talk to Herald through surfaces: Telegram and the Herald app share one conversation core, and an extension can add another
+- Serve the Herald app from the surfaces daemon over HTTPS on the tailnet, with history imported from Telegram
+- Give the turn event stream everything the timeline client renders from
+- Serve the timeline client's pairing, context, controls, inbox and queue
+- Add a guided switch to the app that leaves Telegram running (`herald app setup`, `herald surfaces`)
+- Pair app devices with a one-time code (`herald app pair`), so no install needs an address list
+
+### Bug fixes
+
+- Keep a v0.6.0 Telegram install working through the update, with no action
+- Keep the app's device pins and TLS key secret when an install replaces the shipped secret paths
+
 ## v0.6.0: 8 December 2026
 
 ### Features

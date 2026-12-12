@@ -295,7 +295,7 @@
       "lifeline": null
     },
     "app": {
-      "_comment": "The Herald app (docs/app.md): an HTTPS API on your tailnet for the iPhone and Mac apps. host is the address to serve on (the server's Tailscale IP) and port its port. devices maps each paired device's tailnet address to its name (phone or mac); nothing else is answered. tls_cert and tls_key null use $HERALD_HOME/run/apple-chat/server.crt and .key; cert_name, the machine's tailnet name, renews them with `tailscale cert`. tls false is for a loopback host only. data_dir null is ~/.local/share/herald/apple-chat (native.db, chat.db with device pins). chat_id null adopts the Telegram chat id, so conversations continue under their Telegram keys. apns holds the push team id, bundle id and host (sandbox or production); the key is the secret apple.apns.",
+      "_comment": "The Herald app (docs/app.md): an HTTPS API on your tailnet for the iPhone and Mac apps. `herald app setup` fills these in. host is the address to serve on (the server's Tailscale IP) and port its port. devices is optional: empty lets any tailnet address pair with a one-time code (`herald app pair`); set, it maps each device's tailnet address to its name and nothing else is answered. tls_cert and tls_key null use $HERALD_HOME/run/apple-chat/server.crt and .key; cert_name, the machine's tailnet name, renews them with `tailscale cert`. tls false is for a loopback host only. data_dir null is ~/.local/share/herald/apple-chat (native.db, chat.db with device pins). chat_id null adopts the Telegram chat id, so conversations continue under their Telegram keys. apns holds the push team id, bundle id and host (sandbox or production); the key is the secret apple.apns.",
       "host": null,
       "port": 8471,
       "devices": {},
