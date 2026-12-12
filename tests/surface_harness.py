@@ -196,6 +196,12 @@ class FakeSurface(Surface):
         return [out.markdown for _, out in self.sent]
 
 
+def tgtext_html(markdown: str) -> str:
+    """What the Telegram surface sends for a Markdown body."""
+    from herald import tgtext
+    return tgtext.to_html(markdown)
+
+
 def message(text: str = "", *, surface: str = "telegram", chat=-100, thread=None, mid: int = 10,
             reply_to=None, owner: bool = True, general: bool | None = None, **kw) -> Inbound:
     """An Inbound message from the owner."""
