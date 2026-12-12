@@ -25,6 +25,9 @@ sys.path.insert(0, str(ROOT))
 
 from herald import db, think  # noqa: E402
 
+sys.path.insert(0, str(ROOT / "tests"))
+import surface_harness as harness  # noqa: E402
+
 
 def _load(name: str, path: pathlib.Path):
     """Import one of the extensionless scripts in bin/ as a module."""
@@ -65,9 +68,9 @@ class CheckpointTests(unittest.TestCase):
     """The checkpoint runs on the bridge's main loop. An exception there does
     not fail one checkpoint, it exits main() and kills every live turn."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.tg = _load("tg_under_test", ROOT / "bin" / "herald-telegram")
+    def setUp(self):
+        self.tg = harness.Conversation()
+        harness.reset_core(self)
 
     def test_a_locked_ledger_does_not_take_the_bridge_down(self):
         with mock.patch.object(self.tg, "save_state", side_effect=LOCKED), \
@@ -81,15 +84,16 @@ class CheckpointTests(unittest.TestCase):
         save.assert_called_once_with({"offset": 7, "threads": {}})
 
     def test_offset_is_capped_at_the_oldest_update_still_in_flight(self):
-        self.tg._inflight.add(4)
-        self.tg._inflight.add(9)
-        try:
-            with mock.patch.object(self.tg, "save_state") as save:
-                self.tg._checkpoint({"offset": 12, "threads": {}})
-        finally:
-            self.tg._inflight.discard(4)
-            self.tg._inflight.discard(9)
+        surface = harness.telegram(self)
+        surface._inflight.update({4, 9})
+        self.tg._running[:] = [surface]
+        with mock.patch.object(self.tg, "save_state") as save:
+            self.tg._checkpoint({"offset": 12, "threads": {}})
         self.assertEqual(save.call_args.args[0]["offset"], 4)
+        surface._inflight.clear()
+        with mock.patch.object(self.tg, "save_state") as save:
+            self.tg._checkpoint({"offset": 12, "threads": {}})
+        self.assertEqual(save.call_args.args[0]["offset"], 12)
 
 
 class RestartGuardTests(unittest.TestCase):
@@ -199,12 +203,10 @@ class SplitMessageTests(unittest.TestCase):
     them back together, or it answers half of what was said and then answers
     the other half separately."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.tg = _load("tg_split_under_test", ROOT / "bin" / "herald-telegram")
-
     def setUp(self):
-        self.tg._splits.clear()
+        self.tg = harness.Conversation()
+        harness.reset_core(self)
+        self.surface = harness.telegram(self)
         self.handled = []
         self.patches = [
             mock.patch.object(self.tg.config, "secret",
@@ -220,10 +222,10 @@ class SplitMessageTests(unittest.TestCase):
             p.start()
         self.addCleanup(lambda: [p.stop() for p in self.patches])
 
-    def _update(self, uid, text):
-        return {"update_id": uid,
-                "message": {"chat": {"id": 7, "type": "private"},
-                            "from": {"id": 42}, "text": text}}
+    def _update(self, uid, text, **message):
+        return harness.inbound({"update_id": uid,
+                                "message": {"chat": {"id": 7, "type": "private"},
+                                            "from": {"id": 42}, "text": text, **message}})
 
     def _settle(self):
         deadline = time.time() + 5
@@ -238,13 +240,11 @@ class SplitMessageTests(unittest.TestCase):
         self.assertFalse(self.tg._collect_split(self._update(1, long_cmd), {}))
 
     def test_an_attachment_is_never_held(self):
-        u = self._update(1, "x" * 4000)
-        u["message"]["document"] = {"file_id": "f"}
+        u = self._update(1, "x" * 4000, document={"file_id": "f"})
         self.assertFalse(self.tg._collect_split(u, {}))
 
     def test_a_message_from_a_stranger_is_never_held(self):
-        u = self._update(1, "x" * 4000)
-        u["message"]["from"] = {"id": 999}
+        u = self._update(1, "x" * 4000, **{"from": {"id": 999}})
         self.assertFalse(self.tg._collect_split(u, {}))
 
     def test_two_parts_become_one_turn(self):
@@ -253,7 +253,7 @@ class SplitMessageTests(unittest.TestCase):
         self.assertTrue(self.tg._collect_split(self._update(2, tail), {}))
         self._settle()
         self.assertEqual(len(self.handled), 1)
-        self.assertEqual(self.handled[0]["message"]["text"], f"{head}\n{tail}")
+        self.assertEqual(self.handled[0].text, f"{head}\n{tail}")
 
     def test_a_paste_split_three_ways_still_arrives_whole(self):
         a, b, c = "A" * 4000, "B" * 4000, "C"
@@ -261,21 +261,22 @@ class SplitMessageTests(unittest.TestCase):
             self.assertTrue(self.tg._collect_split(self._update(i, part), {}))
         self._settle()
         self.assertEqual(len(self.handled), 1)
-        self.assertEqual(self.handled[0]["message"]["text"], f"{a}\n{b}\n{c}")
+        self.assertEqual(self.handled[0].text, f"{a}\n{b}\n{c}")
 
     def test_a_lone_long_message_is_handled_by_itself(self):
         solo = "S" * 4000
         self.assertTrue(self.tg._collect_split(self._update(1, solo), {}))
         self._settle()
         self.assertEqual(len(self.handled), 1)
-        self.assertEqual(self.handled[0]["message"]["text"], solo)
+        self.assertEqual(self.handled[0].text, solo)
 
     def test_every_part_is_released_from_flight(self):
-        with self.tg._inflight_lock:
-            self.tg._inflight.update({1, 2})
+        with self.surface._inflight_lock:
+            self.surface._inflight.update({1, 2})
         self.tg._collect_split(self._update(1, "L" * 4000), {})
         self.tg._collect_split(self._update(2, "tail"), {})
         self._settle()
-        with self.tg._inflight_lock:
-            self.assertNotIn(1, self.tg._inflight)
-            self.assertNotIn(2, self.tg._inflight)
+        time.sleep(0.05)  # the release follows the handler on the same thread
+        with self.surface._inflight_lock:
+            self.assertNotIn(1, self.surface._inflight)
+            self.assertNotIn(2, self.surface._inflight)

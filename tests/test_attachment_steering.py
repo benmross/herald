@@ -6,13 +6,14 @@ import unittest
 from unittest import mock
 
 import test_reply_resume as base
+import surface_harness as harness
 from herald import think
 
 
 class Attachments(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tg = base._load()
+        cls.tg = harness.Conversation()
 
     setUp_ = base.ReplyResume.setUp
 
@@ -23,11 +24,13 @@ class Attachments(unittest.TestCase):
         self.addCleanup(self.tg._private.clear)
         self.root = pathlib.Path(self.tmp.name)
         self.downloads = []
-        def download(identity, suggested, folder=None):
-            self.downloads.append((identity, suggested, folder))
-            return (folder or self.root) / suggested
+        def download(attachment, folder):
+            self.downloads.append((attachment.file_id, attachment.name, folder))
+            return self.root / attachment.name if folder == self.tg.config.LEDGER / self.tg.INBOX \
+                else folder / attachment.name
+        self.download = mock.Mock(side_effect=download)
         for patch in (
-            mock.patch.object(self.tg, 'download', side_effect=download),
+            mock.patch.object(self.surface, 'fetch', self.download),
             mock.patch.object(self.tg.think, 'steering_target', return_value=mock.sentinel.active_run),
             mock.patch.object(self.tg.think, 'steer', return_value=True),
             mock.patch.object(self.tg.think, 'current_progress', return_value='working'),
@@ -35,9 +38,9 @@ class Attachments(unittest.TestCase):
         ):
             patch.start();self.addCleanup(patch.stop)
 
-    def update(self, **extra):
-        return {'update_id':17,'message':{'message_id':17,'chat':{'id':base.CHAT,'type':'supergroup'},
-                'message_thread_id':base.TOPIC,'from':{'id':42},'date':1700000000,**extra}}
+    def update(self, sender=42, **extra):
+        return harness.inbound({'update_id':17,'message':{'message_id':17,'chat':{'id':base.CHAT,'type':'supergroup'},
+                'message_thread_id':base.TOPIC,'from':{'id':sender},'date':1700000000,**extra}})
 
     def test_photo_caption_and_largest_image_reach_active_turn(self):
         update=self.update(caption='Fix what this screenshot shows',photo=[{'file_id':'small','file_size':1},{'file_id':'large','file_size':20}])
@@ -58,7 +61,7 @@ class Attachments(unittest.TestCase):
     def test_album_is_one_steer_with_all_files_and_the_caption(self):
         first=self.update(photo=[{'file_id':'one'}])
         second=self.update(caption='Read both images',photo=[{'file_id':'two'}])
-        merged=dict(first,_album=[first['message'],second['message']])
+        merged=self.tg.merge([first,second])
         self.assertTrue(self.tg._try_steer(merged,base.KEY,self.state))
         prompt=self.tg.think.steer.call_args.args[1]
         self.assertIn('one.jpg',prompt);self.assertIn('two.jpg',prompt)
@@ -80,12 +83,12 @@ class Attachments(unittest.TestCase):
         self.assertEqual(self.downloads,[])
 
     def test_unauthorized_sender_is_checked_before_download(self):
-        update=self.update(photo=[{'file_id':'one'}]);update['message']['from']['id']=999
+        update=self.update(sender=999,photo=[{'file_id':'one'}])
         self.assertFalse(self.tg._try_steer(update,base.KEY,self.state))
         self.assertEqual(self.downloads,[])
 
     def test_download_failure_reports_once_and_never_injects(self):
-        self.tg.download.side_effect=None;self.tg.download.return_value=None
+        self.download.side_effect=None;self.download.return_value=None
         self.assertTrue(self.tg._try_steer(self.update(photo=[{'file_id':'one'}]),base.KEY,self.state))
         self.tg.think.steer.assert_not_called()
         self.assertEqual(len(self.sent),1)
@@ -102,7 +105,7 @@ class Attachments(unittest.TestCase):
         def download(*args):
             self.tg._private.pop(base.KEY)
             return self.root/'scratch'/'inbox'/'image.jpg'
-        self.tg.download.side_effect=download
+        self.download.side_effect=download
         self.assertTrue(self.tg._try_steer(self.update(photo=[{'file_id':'private'}]),base.KEY,self.state))
         self.tg.think.steer.assert_not_called()
         self.assertIn('private session ended',self.sent[0])
