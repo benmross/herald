@@ -1863,6 +1863,108 @@ def cmd_telegram(args) -> int:
     return 0
 
 
+def cmd_surfaces(args) -> int:
+    """Which surfaces the daemon runs and where unprompted messages go. See
+    lib/herald/surfaces/manage.py for the ordering rules."""
+    from herald.surfaces import manage  # noqa: PLC0415
+    if args.op == "status":
+        info = manage.status()
+        if args.json:
+            print(json.dumps(info, indent=1))
+            return 0
+        for row in info["surfaces"]:
+            flags = [f for f, on in (("primary", row["primary"]), ("fallback", row["fallback"])) if on]
+            state = "enabled" if row["enabled"] else "off"
+            line = f"  {row['name']:<10} {_c(f'{state:<8}', OK if row['enabled'] else DIM)}"
+            if flags:
+                line += " " + ", ".join(flags)
+            if row["problem"]:
+                line += _c(f"  cannot start: {row['problem']}", WARN)
+            print(line)
+        print(f"  unprompted messages go to {info['primary']}"
+              + (f", then {', '.join(info['fallback'])}" if info["fallback"] else ""))
+        if info["lifeline"]:
+            print("  Telegram lifeline: on (the bot points to where Herald is; /telegram switches back)")
+        print(_c(f"  surfaces daemon (herald-telegram.service): {info['daemon']}", DIM))
+        return 0
+    try:
+        if args.op == "enable":
+            lines = manage.enable(args.name, force=args.force)
+        elif args.op == "disable":
+            lines = manage.disable(args.name)
+        else:
+            lines = manage.primary(args.name)
+    except manage.Refused as exc:
+        print(_c(f"  not changed: {exc}", BAD), file=sys.stderr)
+        return 1
+    for line in lines:
+        print(f"  {line}")
+    print(_c("  " + manage.NEXT, DIM))
+    return 0
+
+
+def cmd_app(args) -> int:
+    """The Herald app surface: pairing, devices and the guided setup. See
+    docs/app.md and lib/herald/surfaces/app/admin.py."""
+    from herald.surfaces.app import admin  # noqa: PLC0415
+
+    def show_pair(paired: dict) -> None:
+        print(f"  pairing code: {_c(paired['code'], OK)}  (one use, valid {paired['minutes']} minutes)")
+        if paired.get("link"):
+            print(f"  link: {paired['link']}")
+            if paired.get("qr"):
+                print(paired["qr"])
+        else:
+            print(_c("  no link yet: set surfaces.app.host (`herald app setup`)", WARN))
+        print(_c("  In the Herald app, choose Pair and scan the code or enter it with this "
+                 "machine's address.", DIM))
+
+    if args.op == "pair":
+        try:
+            show_pair(admin.pair(args.name))
+        except ValueError as exc:
+            print(_c(f"  {exc}", BAD), file=sys.stderr)
+            return 2
+        return 0
+    if args.op == "devices":
+        rows = admin.devices()
+        if args.json:
+            print(json.dumps(rows, indent=1))
+            return 0
+        if not rows:
+            print(_c("  no paired devices: `herald app pair`", DIM))
+        for d in rows:
+            when = (dt.datetime.fromtimestamp(d["paired"]).strftime("%-d %b %Y")
+                    if d.get("paired") else "not yet")
+            how = f"by address {d['address']}" if d["via"] == "address" and d.get("address") else f"by {d['via']}"
+            print(f"  {d['name']:<16} paired {when}, {how}")
+        return 0
+    if args.op == "forget":
+        if admin.forget(args.name):
+            print(f"  forgot {args.name}; it has to pair again")
+            return 0
+        print(_c(f"  no paired device named {args.name}", WARN), file=sys.stderr)
+        return 1
+    # setup
+    try:
+        steps = admin.setup(port=args.port, device=args.name)
+    except admin.SetupError as exc:
+        print(_c(f"  {exc}", BAD), file=sys.stderr)
+        return 1
+    marks = {"ok": _c("ok  ", OK), "warn": _c("warn", WARN), "todo": _c("todo", WARN), "info": "    "}
+    for status, line in steps:
+        if status == "pair":
+            show_pair(json.loads(line))
+            continue
+        print(f"  {marks.get(status, '    ')} {line}")
+    print(_c("  Telegram keeps working beside the app and stays where digests go until you run "
+             "`herald surfaces primary app`.", DIM))
+    print(_c("  The iPhone and Mac app is obtained separately; see docs/app.md.", DIM))
+    from herald.surfaces import manage  # noqa: PLC0415
+    print(_c("  " + manage.NEXT, DIM))
+    return 0
+
+
 def cmd_safety(args) -> int:
     """Herald's own safety rules: see them, test a command, lift one on a tap.
 
@@ -3721,6 +3823,32 @@ def main() -> int:
     rl.add_argument("--minor", action="store_true")
     rl.add_argument("--major", action="store_true")
     rl.set_defaults(fn=cmd_release)
+
+    sf = sub.add_parser("surfaces", help="which surfaces run (Telegram, the app) and which is primary")
+    sf_sub = sf.add_subparsers(dest="op", required=True)
+    st = sf_sub.add_parser("status", help="each surface, whether it can start, and the primary")
+    st.add_argument("--json", action="store_true")
+    for op, text in (("enable", "run this surface too (the primary does not change)"),
+                     ("disable", "stop running it (not the primary or the last one)"),
+                     ("primary", "send digests, alerts, questions and approvals here")):
+        one = sf_sub.add_parser(op, help=text)
+        one.add_argument("name")
+        if op == "enable":
+            one.add_argument("--force", action="store_true", help="enable even if it cannot start yet")
+    sf.set_defaults(fn=cmd_surfaces)
+
+    ap = sub.add_parser("app", help="the Herald app: set it up, pair devices, list or forget them")
+    ap_sub = ap.add_subparsers(dest="op", required=True)
+    pr = ap_sub.add_parser("pair", help="a one-time code (and link, and QR code) for a device")
+    pr.add_argument("--name", help="the device's name, e.g. phone")
+    dv = ap_sub.add_parser("devices", help="paired devices")
+    dv.add_argument("--json", action="store_true")
+    fg = ap_sub.add_parser("forget", help="unpair a device")
+    fg.add_argument("name")
+    asu = ap_sub.add_parser("setup", help="Tailscale address, certificate, settings, then a pairing code")
+    asu.add_argument("--port", type=int, help="default 8471")
+    asu.add_argument("--name", help="name for the first device, e.g. phone")
+    ap.set_defaults(fn=cmd_app)
 
     dg = sub.add_parser("debug", help="serve the read-only session observatory on loopback")
     dg.add_argument("--port", type=int)
