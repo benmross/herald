@@ -314,8 +314,28 @@ CREATE TABLE IF NOT EXISTS telegram_outbox (
 CREATE INDEX IF NOT EXISTS idx_telegram_outbox_due
     ON telegram_outbox (state, next_attempt, id);
 
--- What was sent to Telegram and what arrived, with Telegram's answer
--- (lib/herald/tglog.py). A private topic's rows carry no text.
+-- Replies and final progress waiting to reach a surface (lib/herald/outbox.py).
+-- `bot` jobs are raw Telegram calls migrated from telegram_outbox. Private
+-- conversations never enter this table.
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    surface TEXT NOT NULL,
+    op TEXT NOT NULL,
+    topic TEXT,
+    payload TEXT NOT NULL,
+    session_id TEXT,
+    dedupe_key TEXT UNIQUE,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt REAL NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'pending',
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox (state, next_attempt, id);
+
+-- What was sent to each surface and what arrived, with the surface's answer
+-- (lib/herald/tglog.py). A private topic's rows carry no text. The table keeps
+-- its first name; `surface` says which surface a row belongs to.
 CREATE TABLE IF NOT EXISTS telegram_log (
     id INTEGER PRIMARY KEY,
     ts TEXT NOT NULL,
@@ -328,12 +348,14 @@ CREATE TABLE IF NOT EXISTS telegram_log (
     error TEXT,
     text TEXT,
     extra TEXT,
-    private INTEGER NOT NULL DEFAULT 0
+    private INTEGER NOT NULL DEFAULT 0,
+    surface TEXT NOT NULL DEFAULT 'telegram'
 );
 CREATE INDEX IF NOT EXISTS idx_telegram_log_ts ON telegram_log (ts);
 -- Each tool call of a turn, in full, for a native client that shows what ran.
--- Written by the bridge only when telegram.api_base is a native gateway, never
--- for a private topic. Input and output are redacted and truncated by think.py.
+-- Written by the conversation core only for a surface that shows tool calls
+-- (the app), never for a private topic. chat_id and thread_id are the
+-- conversation's address (lib/herald/surfaces/model.py). Input and output are redacted and truncated by think.py.
 CREATE TABLE IF NOT EXISTS native_tools (
     chat_id INTEGER NOT NULL,
     thread_id INTEGER,
@@ -555,6 +577,7 @@ def _migrate(con: sqlite3.Connection) -> None:
     _add_column_if_missing(con, "actions", "approval_id", "INTEGER")
     _add_column_if_missing(con, "actions", "account", "TEXT")
     _add_column_if_missing(con, "questions", "waiter", "TEXT")
+    _add_column_if_missing(con, "telegram_log", "surface", "TEXT NOT NULL DEFAULT 'telegram'")
     for col in ("announced_at", "confirmed_at", "asked_at"):
         _add_column_if_missing(con, "commitments", col, "TEXT")
     for col in ("watch_url", "watch_for", "watch_hash", "watch_checked",
