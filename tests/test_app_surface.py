@@ -603,3 +603,95 @@ class Import(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CoreTurn(Harness):
+    """A whole turn of the conversation core through this surface: what the
+    app shows is the core's own reply, progress and event stream, with no
+    Telegram-era acknowledgement of a steered message."""
+
+    def setUp(self):
+        super().setUp()
+        import contextlib
+        import types
+        from herald import claude_accounts, codex_accounts, db, surfaces, think
+        from herald.conversation import core
+        sys.path.insert(0, str(ROOT / "tests"))
+        import surface_harness as harness
+        self.core, self.think = core, think
+        state = {"offset": 0, "threads": {}}
+        harness.reset_core(self, state)
+        self.state = state
+        surfaces.reset()
+        surfaces.register(self.surface)
+        self.addCleanup(surfaces.reset)
+        self.surface.private = core.is_private
+        con = sqlite3.connect(":memory:", check_same_thread=False)
+        con.row_factory = sqlite3.Row
+        con.executescript(db.SCHEMA)
+        self.addCleanup(con.close)
+
+        @contextlib.contextmanager
+        def session():
+            with con:
+                yield con
+
+        real_get = core.config.get
+        values = {"surfaces.enabled": ["app"], "surfaces.primary": "app", "surfaces.fallback": []}
+
+        def think_(prompt, **kw):
+            kw["on_progress"](think.Progress("text", "Checking the calendar."))
+            kw["on_progress"](think.Progress("tool", "Bash: herald db", tool="c1"))
+            kw["on_progress"](think.Progress("tool_done", "ok", tool="c1"))
+            return types.SimpleNamespace(ok=True, cancelled=False, rate_limited=False, text="Nothing today.",
+                                         session_id="sess-1", cost_usd=0.0, error=None, model="opus",
+                                         context_tokens=10, context_window=100)
+        for p in (mock.patch.object(core.config, "get", lambda p, d=None: values.get(p, real_get(p, d))),
+                  mock.patch.object(core.config, "default_engine", return_value="claude"),
+                  mock.patch.object(db, "session", session),
+                  mock.patch.object(think, "think", think_),
+                  mock.patch.object(core.routing, "enabled", return_value=False),
+                  mock.patch.object(claude_accounts, "enabled", return_value=False),
+                  mock.patch.object(codex_accounts, "enabled", return_value=False),
+                  mock.patch.object(core, "delta_for", return_value=""),
+                  mock.patch.object(core, "orientation_for", return_value="card"),
+                  mock.patch.object(core.activity, "Turn", lambda *a, **k: contextlib.nullcontext()),
+                  mock.patch.object(core.handoff, "begin", lambda *a, **k: None),
+                  mock.patch("builtins.print")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_message_from_the_app_gets_a_turn_and_its_reply(self):
+        thread = self.topic()
+        status, body = self.app("POST", "/v1/send", {"thread": thread, "text": "anything today?"})
+        self.assertEqual(status, 200, body)
+        inbound = self.inbound[-1]
+        self.assertEqual(inbound.key, f"{CHAT}:{thread}", "the app keeps the Telegram key shape")
+        self.core.handle(inbound, self.state)
+        messages = self.app("GET", f"/v1/messages?thread={thread}&limit=20")[1]["messages"]
+        by_kind = {}
+        for m in messages:
+            by_kind.setdefault(m["kind"], []).append(m)
+        self.assertEqual([m["markdown"] for m in by_kind["reply"]], ["Nothing today."])
+        self.assertEqual([m["markdown"] for m in by_kind["interim"]], ["Checking the calendar."])
+        turn = by_kind["reply"][0]["turn"]
+        events = self.app("GET", f"/v1/events?thread={thread}&turn={turn}")[1]["events"]
+        kinds = [e["event"] for e in events]
+        self.assertEqual(kinds[0], "turn.started")
+        self.assertEqual(kinds[-1], "turn.ended")
+        self.assertIn("tool.finished", kinds)
+        self.assertEqual(events[-1]["data"]["answer"], [by_kind["reply"][0]["id"]])
+
+    def test_a_steered_message_is_marked_not_answered(self):
+        thread = self.topic()
+        self.app("POST", "/v1/send", {"thread": thread, "text": "and tomorrow?"})
+        inbound = self.inbound[-1]
+        live = self.core.Working(self.address(thread), surface=self.surface, turn="t-live")
+        self.core._live_turns[inbound.key] = live
+        with mock.patch.object(self.think, "steer", return_value=True), \
+             mock.patch.object(self.think, "current_progress", return_value=""):
+            self.assertTrue(self.core._try_steer(inbound, inbound.key, self.state))
+        messages = self.app("GET", f"/v1/messages?thread={thread}&limit=20")[1]["messages"]
+        self.assertFalse([m for m in messages if m["from"] == "bot"], "no acknowledgement message")
+        events = self.app("GET", f"/v1/events?thread={thread}&turn=t-live")[1]["events"]
+        self.assertEqual([e["event"] for e in events], ["input.steered"])
