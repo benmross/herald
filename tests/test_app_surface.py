@@ -216,14 +216,17 @@ class Api(Harness):
         path = self.surface.fetch(got.attachments[0], self.dir / "inbox")
         self.assertEqual(path.read_bytes(), b"syllabus bytes")
         # Several files are one Inbound with every attachment.
-        ids = [self.app("POST", "/v1/upload", raw=b"\xff\xd8\xff" + bytes(20),
-                        headers={"X-Filename": f"p{i}.jpg", "Content-Type": "image/jpeg"})[1]["file_id"]
+        ids = [self.app("POST", "/v1/upload", raw=b"\xff\xd8\xff" + bytes([i]) * 20,
+                        headers={"X-Filename": "same.jpg", "Content-Type": "image/jpeg"})[1]["file_id"]
                for i in range(2)]
         status, sent = self.app("POST", "/v1/send", {"thread": thread, "text": "two", "files": ids})
         self.assertEqual(len(sent["messages"]), 2)
         both = self.inbound[-1]
         self.assertEqual([a.kind for a in both.attachments], ["photo", "photo"])
         self.assertEqual(both.message_ids, [m["id"] for m in sent["messages"]])
+        paths = [self.surface.fetch(a, self.dir / "inbox") for a in both.attachments]
+        self.assertNotEqual(*paths)
+        self.assertEqual([p.read_bytes() for p in paths], [b"\xff\xd8\xff" + bytes([i]) * 20 for i in range(2)])
         # Herald sends a file; the app downloads it, in ranges too.
         report = self.dir / "r.txt"
         report.write_bytes(b"report body")

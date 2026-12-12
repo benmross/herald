@@ -595,12 +595,24 @@ class AppSurface(Surface):
         dest = pathlib.Path(folder) / f"{time.strftime('%Y-%m-%d')}-{safe}"
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            if data is not None:
-                dest.write_bytes(data)
-            else:
-                with open(path, "rb") as src, dest.open("wb") as fh:
-                    while chunk := src.read(1 << 20):
-                        fh.write(chunk)
+            # Multiple uploads can have the same name, even in one message.
+            # Reserve atomically across concurrent turns and never truncate.
+            base = dest
+            number = 1
+            while True:
+                try:
+                    output = dest.open("xb")
+                    break
+                except FileExistsError:
+                    number += 1
+                    dest = base.with_name(f"{base.stem}-{number}{base.suffix}")
+            with output:
+                if data is not None:
+                    output.write(data)
+                else:
+                    with open(path, "rb") as src:
+                        while chunk := src.read(1 << 20):
+                            output.write(chunk)
         except OSError as exc:
             print(f"app: attachment not copied ({type(exc).__name__})", file=sys.stderr)
             return None
