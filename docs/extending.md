@@ -228,10 +228,20 @@ shape there.
 
 ## Adding a surface
 
-`notify.tell(title, body)` reaches the user once, on Telegram, and returns
-`"nowhere"` if that failed. `notify.push` does the same and returns a bool.
+A new place to talk to Herald (Signal, Messages, Discord) is one adapter
+implementing `lib/herald/surfaces/base.py`, built in or provided by an
+extension as `surfaces/<name>.py`. `docs/surfaces.md` has the interface, the
+key rules and a minimal example.
 
-`notify.telegram_document(path)` sends an attachment to the active topic.
+## Reaching the user
+
+`notify.tell(title, body)` reaches the user once, on the primary surface
+(then each fallback), and returns the surface it landed on, or `"nowhere"`.
+`notify.push` does the same and returns a bool. `notify.send(markdown)` is
+the neutral form; the older names remain as wrappers.
+
+`notify.telegram_document(path)` sends an attachment to the active topic
+(the neutral form is `notify.send_file`).
 For UTF-8 `.md` and `.markdown` files, it adapts the upload for Telegram's
 built-in viewer: deeper headings become level two, checkboxes become visible
 symbols, HTML tags become visible source, and display math becomes a code block.

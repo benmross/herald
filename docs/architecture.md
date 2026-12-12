@@ -53,13 +53,14 @@ onto metered billing while appearing to work perfectly.
 ## The layers
 
 ```
-L4  surfaces     Telegram (herald-telegram), the primary one · optional Claude app/web
-                 (herald-brain, Remote Control) · a terminal
-                 (herald attach)
+L4  surfaces     Telegram and the Herald app, run by herald-telegram, or one
+                 an extension adds (docs/surfaces.md) · optional Claude app/web
+                 (herald-brain, Remote Control) · a terminal (herald attach)
 
 L3  brain        herald-brain      persistent session server, one session per
                                    conversation, spawned on demand
-                 herald-telegram   one session per forum topic, persistent
+                 herald-telegram   the conversation core: one session per
+                                   topic on every surface, persistent
                  cycles/dawn       06:30, the morning briefing
                  cycles/scout      twice a day, opportunities
 
@@ -86,7 +87,7 @@ loop can do.
 
 **3. One agent is not one session.** The memory is the ledger, not a context
 window. A session is scratch paper: the brain spawns one per conversation, the
-Telegram bridge keeps one per topic, and every cycle is a fresh process that knew
+conversation core keeps one per topic, and every cycle is a fresh process that knew
 nothing a minute ago. None of them is a different Herald, because none of them
 carried the knowledge in the first place.
 
@@ -406,6 +407,19 @@ queues an explicitly chosen continuation. New messages and `/stop` cancel it;
 old or repeated taps cannot revive newer work. Both the choice and the queue
 live in the topic's saved cursor. The interrupted session, including a failed
 first turn, remains available for resuming or a transcript handoff.
+
+## Surfaces
+
+The conversation core (`lib/herald/conversation/`) was the Telegram bridge
+until 11 December 2026. It now consumes surface-neutral `Inbound` events and
+talks to every platform through one `Surface` interface, so Telegram, the
+Herald app and anything added later share one implementation of topics,
+turns, commands, pickers, approvals, questions, quizzes, private sessions,
+limits, recovery and the outbox. Unprompted messages go to the primary
+surface with fallbacks. Topic keys did not change, and the app adopts the
+Telegram chat id it continues from. A surface that renders turns as
+timelines receives a turn event stream. See `docs/surfaces.md` and, for the
+app, `docs/app.md`.
 
 ## Topics and sessions
 

@@ -1,136 +1,278 @@
 # Surfaces
 
 A surface is somewhere the person talks to Herald: Telegram, the Herald app,
-later Signal, Messages, Discord. Herald's conversation core does not know which
-one it is talking through. Each surface is an adapter that turns its platform's
-events into Herald's inbound events and renders Herald's outbound messages in
-whatever its platform supports.
+later Signal, Messages or Discord. Herald's conversation core does not know
+which one it is talking through. Each surface is an adapter that turns its
+platform's events into Herald's inbound events and renders Herald's outbound
+messages in whatever its platform supports.
 
-Status: design for the refactor begun 11 December 2026. Before it, the
-conversation core lived inside `bin/herald-telegram` and spoke Telegram's Bot
-API directly (HTML bodies, inline keyboards, `message_thread_id`, Update dicts).
+Status: built on 11 December 2026. Telegram and the app (`docs/app.md`) are
+built in; an extension can add others. Before this, the conversation core
+lived inside `bin/herald-telegram` and spoke Telegram's Bot API directly, and
+the app worked by pretending to be Telegram's Bot API server.
 
 ## Goals
 
-- Adding a surface means writing one adapter module and its settings. The
+- Adding a surface means writing one adapter and its settings. The
   conversation core, notify, questions, approvals, quizzes, private mode,
   limits, recovery and the outbox need no change.
 - Several surfaces can run at once. Each conversation belongs to one surface.
   Unprompted messages (digests, alerts, approvals, questions, files from
-  `herald notify`) go to the configured primary surface, with an optional
-  fallback list.
-- Telegram keeps working throughout and after; turning it off is a setting.
-- Existing installs keep their topics, sessions and history (stable keys,
-  migrations where shapes change).
+  `herald notify`) go to the primary surface, then to each fallback.
+- A Telegram-only install behaves exactly as before: the same Bot API calls,
+  the same topic keys, the same stored state.
 
 ## Layers
 
 ```
-surfaces daemon (bin/herald-telegram for now; one process, one thread per surface)
-  ├─ registry: enabled surfaces, primary, fallbacks        lib/herald/surfaces/__init__.py
-  ├─ conversation core: topics, turns, commands, pickers,  lib/herald/conversation/*.py
-  │    steering, limits, private, recovery, outbox
-  └─ adapters                                              lib/herald/surfaces/<name>.py
-       telegram  (Bot API long-poll; HTML; inline keyboards; forum topics)
-       app       (HTTPS + SSE server for the iPhone and Mac app; native.db)
+herald-telegram.service (bin/herald-telegram → lib/herald/conversation/daemon.py)
+  ├─ conversation core        lib/herald/conversation/
+  │    core.py      topics, turns, commands, approvals, steering, recovery, dispatch
+  │    working.py   a running turn: progress, narration, the turn event stream
+  │    pickers.py   model, effort, account and session pickers
+  │    limits.py    usage-limit cards and continuations
+  │    commands.py, prompts.py
+  ├─ registry                  lib/herald/surfaces/__init__.py
+  └─ adapters                  lib/herald/surfaces/<name>.py or <name>/
+       telegram   Bot API long-poll, HTML, inline keyboards, forum topics (tgapi.py is its transport)
+       app        HTTPS + SSE for the iPhone and Mac apps, native.db, APNs
+       lifeline   while Telegram is off: answers its bot and offers /telegram to switch back
 
-notify / questions / approvals / study / red / cycles  →  surfaces.deliver(...)
+notify / questions / approvals / study / red / cycles / collectors → the registry
 ```
 
-The systemd unit and process keep the name `herald-telegram` in this change so
-restart, watchdog, worker-parent and activity logic keep working; renaming the
-unit is a later migration.
+The unit, process and lock keep the name `herald-telegram`, so restarts, the
+watchdog, worker-parent tracking and deferred restarts work unchanged. Turns
+keep the run label `telegram` and the activity service `telegram`: both mean
+"a conversation turn" to the code that reads them (the engine profile, the
+safety mode for `safety.surfaces.telegram`, `herald latency`), whichever
+surface the turn came from.
+
+## Keys
+
+A conversation is `Address(surface, chat, thread)`; `thread` None is the
+surface's main conversation (Telegram's General). The core stores a topic's
+session, state, turn journal, approval waits and reply-to-resume records
+under `address.key`, which is `"{chat}:{thread or 'main'}"`.
+
+- Telegram: `chat` is the chat id, so keys are byte-identical to the keys
+  stored before surfaces (`-1001234567890:57`, `-1001234567890:main`).
+- Other surfaces: `chat` is the surface's name (`app:57`, `signal:main`).
+- A surface may adopt another surface's chat id so its conversations keep
+  their stored keys. The app does this with the Telegram chat id it imported
+  its history from, so app thread 57 is key `-1001234567890:57` and every
+  session continues after moving from Telegram. `Surface.owns(key)` says a
+  key is adopted; `surfaces.for_key` asks owners first, so with both Telegram
+  and the app enabled, adopted keys go to the app.
 
 ## The model (lib/herald/surfaces/model.py)
 
-- `Address(surface, conversation)`. `conversation` is opaque to the core.
-  The core's topic key is `address.key`: for Telegram it stays exactly the
-  existing `"{chat_id}:{thread_id or 'main'}"`-style key, so stored topic state,
-  sessions, turns and journals keep working without migration. Other surfaces
-  use `"{surface}:{conversation}"`.
-- `MessageRef(address, id)`: a surface's handle to a message it sent or
-  received (Telegram message id; app message id).
-- `Inbound`: `kind` (`message`, `callback`, `location`, `topic`), `address`,
-  `ref`, `owner` (bool: authorized as the person), `text`, `attachments`
-  (`Attachment(name, mime, kind: photo|document|voice|audio|video, size,
-  fetch() -> path)`), `reply_to` (ref + text), `quote`, `location`
-  (lat, lon, accuracy, live), `callback` (`id`, `data`, `ref`), `topic_name`,
-  `date`, `group` (media group id), and `raw` (the surface's own record, for
-  journaling and recovery only; the core never reads into it).
-- `Outbound`: `markdown` (the source, always present; surfaces render it),
-  `kind` (`reply`, `interim`, `progress`, `request`, `notice`, `system`),
-  `turn`, `buttons` (`[[Button(text, data=None, url=None)]]`), `files`,
-  `reply_to`, `silent`, `verbatim_html` (only for the Telegram progress card
-  and other pre-rendered HTML; other surfaces ignore it and use `markdown`).
-- `Progress`: the structured state of a running turn (status line, elapsed,
-  steps with state, subagent cards, thinking) that a surface renders. Telegram
-  renders it as today's HTML card; the app renders native rows plus the full
-  tool calls from `native_tools`.
+- `Inbound`: `kind` (`message` or `callback`), `address`, `owner` (the
+  surface's verdict that the person sent it), `ref`, `text`, `attachments`
+  (fetched by `Surface.fetch`), `reply_to`, `quote`, `location`, `callback`
+  (`id`, `data`, `ref`, the tapped text), `topic_name`, `date`, `group` (a
+  multi-file message), `edited`, `general`, `uid` (for the turn journal) and
+  `meta` (the core's bookkeeping; a surface never sets it). It serializes to
+  the turn journal and back, so a turn interrupted by a restart resumes.
+- `Outbound`: `markdown` (always the source), `kind`, `turn`, `buttons`
+  (`[[Button(text, data | url)]]`), `reply_to`, `silent`, and two escapes:
+  `html` (already rendered Telegram-style HTML, used only by Telegram) and
+  `plain` (literal text, never formatted). Files go through
+  `Surface.send_file`, not `Outbound`.
+- Kinds: `reply` (a turn's answer or failure), `interim` (narration and
+  mid-turn replies), `progress` (status cards), `request` (questions,
+  approvals, pickers), `notice` (digests, alerts, `herald notify`) and
+  `system` (answers to commands). Each surface decides how a kind notifies.
+- `Progress` and `AgentProgress`: a running turn's status and a subagent's
+  card as data. Telegram renders them as the edited HTML card it always had.
+- `Capabilities`: `edits`, `buttons`, `files`, `topics`, `typing`,
+  `markdown`, `max_text`, `location`, `rename`, `tool_calls` (wants each tool
+  call in full), `progress_under_reply` (continues the progress card beneath
+  the last interim reply), `events` (wants the turn event stream) and
+  `acknowledge_steer` (a steered message gets a "folding this in" reply;
+  without it the surface shows `input.steered` on the message instead).
 
-## The adapter interface (lib/herald/surfaces/base.py)
+## The interface (lib/herald/surfaces/base.py)
 
 ```python
 class Surface:
     name: str
-    capabilities: Capabilities   # edits, buttons, files, topics, typing,
-                                 # markdown, max_text, reactions, location
-    def start(self, dispatch: Callable[[Inbound], None]) -> None  # run inbound loop
+    capabilities: Capabilities
+    def start(self, ingest, core) -> None        # run the inbound loop; ingest(Inbound) -> bool
     def stop(self) -> None
-    def send(self, address, out: Outbound) -> list[MessageRef]
-    def edit(self, ref, out: Outbound) -> bool
+    def ready(self) -> str | None                # why it cannot run here, or None
+    def send(self, address, out) -> list[MessageRef]          # raises SurfaceError
+    def edit(self, ref, out) -> bool
+    def clear_buttons(self, ref) -> bool
     def delete(self, ref) -> bool
-    def typing(self, address, action="typing") -> None
+    def send_file(self, address, path, *, caption, kind, out=None, blob=None) -> list[MessageRef]
+    def typing(self, address) -> None
     def answer(self, callback, text=None, alert=False) -> None
-    def progress(self, address, turn, state: Progress, ref=None) -> MessageRef | None
-    def turn_done(self, address, turn, state) -> None
-    def rename(self, address, name) -> None
+    def progress(self, address, turn, state, ref=None) -> MessageRef | None
+    def agent(self, address, turn, card, ref=None, under=None) -> MessageRef | None
+    def turn_done(self, address, turn, state) -> None         # ok | cancelled | failed
+    def event(self, address, event: TurnEvent) -> None       # when capabilities.events
+    def tool_detail(self, address, turn, detail) -> None      # when capabilities.tool_calls
+    def rename(self, address, name) -> bool
     def set_commands(self, commands) -> None
     def unprompted_address(self, purpose="updates") -> Address | None
-    def private_marker(...)  # whether this conversation is private, for logging
+    def address_for(self, key) -> Address | None
+    def owns(self, key) -> bool
+    def scope(self, address)                     # namespace message ids are unique in
+    def fetch(self, attachment, folder) -> Path | None
+    def deliver_queued(self, op, payload)        # one durable outbox job
 ```
 
-A surface lacking a capability degrades in the adapter, never in the core:
-no edits means progress is sent once at the end; no buttons means numbered
-choices that the adapter maps a reply back to a callback.
+`ingest` journals an event before the surface acknowledges it, so a crash
+afterwards resumes the turn; it returns False when the event was already
+handled. The daemon sets `surface.private` to the core's private-session test,
+so a surface can keep a private conversation off disk.
 
-Durable delivery: the outbox stores `(surface, op, payload)` where payload is
-the serialized `Outbound` plus target; `tgoutbox` becomes the generic outbox
-with a migration for queued rows. The message log (`telegram_log`) becomes a
-surface log with a `surface` column (migration: existing rows are telegram).
+A surface lacking a capability degrades in the adapter, never in the core. A
+send that lands nowhere raises `SurfaceError`; `transient=True` asks the
+outbox to retry later.
 
-## Notifications
+## The turn event stream
 
-Every outbound carries `kind`. A surface decides how each kind notifies its
-person; the app exposes per-kind and per-conversation settings (default:
-reply, request and notice notify; interim, progress and system do not). The
-core signals `turn_done` so a turn whose answer went out as narration still
-counts as ended.
+A surface with `capabilities.events` receives each turn as data through
+`Surface.event`, so it can render a turn as one timeline (docs in the app
+project: `UX.md`). Telegram does not take the stream; it keeps its progress
+card, narration messages and steering acknowledgement. The list is
+`surfaces.model.EVENTS`, documented beside it:
+
+| Event | Data |
+|---|---|
+| `turn.started` | by (message ids), engine, model, effort, account |
+| `text` | segment, markdown, interim (False: the answer), agent |
+| `tool.started` / `tool.finished` | id, agent, name, summary, input / state, ms, output |
+| `thinking` | seconds, tokens, text |
+| `agent.started` / `agent.finished` | id, description / state, report |
+| `input.received` / `input.steered` | message ids / step, after |
+| `request` / `request.resolved` | message, kind, prompt, options / message, data |
+| `notice` | kind (model, session, limit, account, provider, resume), text |
+| `turn.ended` | state, answer (message ids), ms, cost_usd, model, context tokens and window |
+| `files` | path, action (created, edited, sent) |
+| `todos` | items |
+
+Events with the same tool or agent id refine earlier ones (a summary first,
+then the full input, then the output), so a surface merges by id. Every
+event carries `private`; a private conversation's events must stay in memory.
+The core emits `request.resolved`; the surface that shows a request emits
+`request`, because it knows the message id.
+
+## Unprompted messages
+
+`surfaces.deliver(out, purpose, address=None)` sends to `address`, or to the
+primary surface's place for `purpose` (`updates`, `general`), then to each
+fallback until one lands. notify.py's neutral API is `send`, `send_file`,
+`ask_approval` and `send_buttons`; the older names (`telegram`, `push`,
+`tell`, `ask`, `buttons`, `telegram_photo`, `telegram_document`) are
+wrappers over it, kept because cycles and extensions call them. A message
+raised from inside a turn goes to that turn's conversation, which the turn's
+process knows from `HERALD_TOPIC` (`HERALD_TELEGRAM_TOPIC` is kept too).
+
+Callback data strings are unchanged (`approve:`, `deny:`, `question:`,
+`model:`, `effort:`, `limit:`, `study:`, extension taps), so a button sent
+before the change still works after it.
+
+## Durable delivery and the log
+
+The outbox (`lib/herald/outbox.py`, table `outbox`) stores `(surface, op,
+payload)`: `send` and `edit` carry an Address or MessageRef and a serialized
+Outbound, `progress` a final progress state, and `bot` a raw Bot API call
+migrated from `telegram_outbox` (migration 0015, which leaves the originals
+marked `migrated`). The daemon retries jobs for the surfaces it runs. Private
+conversations never enter it. The message log keeps its table name,
+`telegram_log`, with a `surface` column; `herald telegram log --surface app`
+filters it.
 
 ## Settings
 
 ```json
 "surfaces": {
   "enabled": ["telegram"],
-  "primary": "telegram",
+  "primary": null,
   "fallback": [],
-  "telegram": {...existing telegram.* keys stay where they are...},
-  "app": {"port": 8471, "allowed_ips": [], "tls": "tailscale"}
+  "telegram": {"lifeline": null},
+  "app": {"host": null, "port": 8471, "devices": {}, "...": "see docs/app.md"}
 }
 ```
 
+Telegram's own settings stay under the top-level `telegram` key. `herald
+check` fails when an enabled surface does not load, when the primary is not
+enabled, or when the conversation core calls the Bot API itself.
+
 ## Adding a surface
 
-1. `lib/herald/surfaces/<name>.py` implementing `Surface`, or an extension
-   providing one (`extensions/<x>/surfaces/<name>.py`, discovered the same way).
-2. Its settings under `surfaces.<name>` and secrets under `<name>.*`.
-3. Add it to `surfaces.enabled`. Make it primary if unprompted messages should
-   go there.
+1. Write the adapter: `lib/herald/surfaces/<name>.py` (add it to `BUILTIN`
+   in `surfaces/__init__.py`), or in an extension as
+   `extensions/<x>/surfaces/<name>.py` defining `SURFACE`. A built-in name
+   wins, so an extension cannot replace Telegram or the app.
+2. Put its settings under `surfaces.<name>` and its secrets under `<name>.*`.
+3. Add it to `surfaces.enabled`, and make it primary if unprompted messages
+   should go there. `herald check`, then restart `herald-telegram`.
+
+A minimal adapter, for a line-based chat service with one conversation:
+
+```python
+from herald.surfaces import (Address, Capabilities, Inbound, MessageRef,
+                             Surface, SurfaceError)
+
+class EchoSurface(Surface):
+    name = "echo"
+    capabilities = Capabilities(edits=False, buttons=False, files=False, topics=False,
+                                typing=False, max_text=2000, rename=False)
+
+    def address_for(self, key):
+        return Address("echo", "echo", None) if key == "echo:main" else None
+
+    def unprompted_address(self, purpose="updates"):
+        return Address("echo", "echo", None)
+
+    def start(self, ingest, core):
+        for n, line in enumerate(client.lines()):        # the platform's own loop
+            address = Address("echo", "echo", None)
+            ingest(Inbound(kind="message", address=address, owner=client.is_owner(line),
+                           ref=MessageRef(address, n), text=line.text, uid=f"echo:{n}"))
+
+    def send(self, address, out):
+        if not client.post(out.markdown):
+            raise SurfaceError("echo is down", transient=True)
+        return [MessageRef(address, client.last_id())]
+
+SURFACE = EchoSurface
+```
+
+Everything else (commands, private mode, limits, recovery) works through it.
+The core always sends pickers, approvals and quiz answers as buttons, so an
+adapter without buttons has to render them itself, for example as numbered
+choices whose typed number it turns into an `Inbound` callback carrying that
+button's data.
 
 ## Security
 
-Owner authorization belongs to the adapter (Telegram: `telegram.user_id`;
-app: paired device tokens, Tailscale allowlist). A surface's message store
-holding approval taps is protected like a secret (`safety.secret_paths`), so a
-session cannot forge a tap. Root approvals keep their own Telegram bot
-(`herald-rootd`): a surface run by the same user could otherwise approve its
-own root commands. Private conversations are unrecorded on every surface.
+Owner authorization belongs to the adapter: Telegram compares the sender with
+`telegram.user_id`; the app serves only paired devices on configured tailnet
+addresses. A surface's device pins and TLS key are secret paths
+(`safety.secret_paths`), so a session cannot read or forge them, and a tap
+can arrive only through the surface's own inbound path. Root approvals keep
+their own Telegram bot (`herald-rootd`): a surface run by the same user could
+otherwise approve its own root commands. Private conversations are unrecorded
+on every surface.
+
+## What the build changed in the first design
+
+The first version of this document predated the code. These parts turned out
+differently:
+
+- An address has a chat and a thread, not one opaque conversation string,
+  because forum threads, approval waits and quiz rows are stored as
+  (chat, thread) pairs and Telegram's keys had to stay byte-identical.
+- `start` takes the core's `ingest` and a handle to shared state (Telegram
+  persists its update offset with the core's checkpoint).
+- Pre-rendered HTML is `Outbound.html`, and literal text is `Outbound.plain`;
+  files are sent with `send_file`.
+- The core marks a conversation private for surfaces through a callable the
+  daemon sets, not a method each surface implements.
+- Requests are announced by the surface that shows them, since only it knows
+  the message id.

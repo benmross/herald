@@ -20,7 +20,7 @@ herald debug           # read-only session dashboard; see docs/debug.md
 |---|---|
 | `herald-brain.service` | Optional `claude remote-control` in tmux, enabled only when selected in setup, with sessions on demand from the Claude app and claude.ai/code. |
 | `herald-watchdog.timer` | every 5 min; probes fd pressure and heartbeats as well as liveness |
-| `herald-telegram.service` | the Telegram bridge, one session per forum topic |
+| `herald-telegram.service` | the conversation core and every enabled surface (Telegram, the app), one session per topic |
 | `herald-collect.timer` | every 30 min; each collector runs on its own cadence |
 | `herald-cycle-dawn.timer` | 06:30, the morning briefing |
 | `herald-cycle-scout.timer` | 08:15 and 16:45, opportunities |
@@ -121,16 +121,24 @@ network failures use bounded backoff. These failures do not trigger the
 plain-text formatting fallback. See Telegram's
 [response parameters](https://core.telegram.org/bots/api#responseparameters).
 
-Completed replies are saved in `telegram_outbox` before delivery. A worker
-retries pending replies and failed terminal progress edits after recovery,
-including across bridge restarts, without rerunning the model or its tools.
-Chunks stay in order within a topic, and delivered message IDs retain their
-original session for reply-to-message continuation. Private conversations are
-never queued. Permanent rejections remain marked `failed` for inspection:
+Completed replies are saved in the surface outbox (`outbox`) before delivery.
+A worker retries pending replies and failed terminal progress edits after
+recovery, including across restarts, without rerunning the model or its
+tools, for every surface the daemon runs. Chunks stay in order within a
+topic, and delivered message IDs retain their original session for
+reply-to-message continuation. Private conversations are never queued.
+Permanent rejections remain marked `failed` for inspection. Rows queued in
+`telegram_outbox` before surfaces were moved here as `bot` jobs (migration
+0015):
 
 ```bash
-herald db "select id, created_at, method, attempts, state, last_error from telegram_outbox order by id"
+herald db "select id, created_at, surface, op, attempts, state, last_error from outbox order by id"
 ```
+
+**The app silent.** The app is a surface of the same daemon, so start with
+`journalctl --user -u herald-telegram` and look for `app: serving on` or
+`app: not started (...)`, which names the missing setting. See
+`docs/app.md` for TLS, pairing and alerts.
 
 ### What was actually sent
 

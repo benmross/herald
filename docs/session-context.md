@@ -20,7 +20,7 @@ mode and `ledger/identity/constitution.md`. `herald constitution` regenerates
 mechanics. Do not remove Herald's authorization or privacy rules just because a
 harness currently contains a similar generic instruction.
 
-`bin/herald-telegram:orientation_for` builds the card on a new session;
+`lib/herald/conversation/core.py:orientation_for` builds the card on a new session;
 `session_input` places it after the static Telegram preamble and before the
 request, in the first user input. The card includes current facts, not schema inventories,
 SQL examples, personal histories or general instructions. Per-turn changes carry

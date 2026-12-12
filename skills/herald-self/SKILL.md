@@ -151,7 +151,8 @@ sends a notification; the snapshot is free and silent.
 
 ## Never restart the bridge you are answering through
 
-A Telegram turn runs as a child of `herald-telegram`. `herald restart
+A conversation turn, from Telegram or the app, runs as a child of
+`herald-telegram`, which runs every surface. `herald restart
 herald-telegram` from inside that turn kills the turn with it: the live
 message stops updating, the typing indicator goes, and nothing after the
 restart reaches the user. It happened on 23 Sep 2026 at the last step of a long
@@ -290,7 +291,9 @@ Never attribute another provider's work to Claude or Codex.
 ```
 bin/herald            the CLI. Subcommands are cmd_* functions.
 bin/herald-brain      optional Claude Remote Control, in tmux
-bin/herald-telegram   the Telegram bridge; sessions keyed per topic
+bin/herald-telegram   the surfaces daemon: lib/herald/conversation/ (the core,
+                      sessions keyed per topic) and lib/herald/surfaces/
+                      (Telegram, the app, the registry); docs/surfaces.md
 lib/herald/think.py   the only place an engine is launched
 lib/herald/db.py      schema and helpers. Change the schema here.
 lib/herald/collector.py  the scaffolding every collector shares

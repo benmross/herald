@@ -77,7 +77,7 @@ reply and never fall back to a model turn.
 Names follow Telegram's lowercase command convention and cannot replace a
 built-in command or `/compact`. If two enabled extensions claim the same name,
 neither gets it. A broken import affects only its extension. Commands are
-loaded once when the bridge starts; restart it after changing or enabling an
+loaded once when the surfaces daemon (`herald-telegram`) starts; restart it after changing or enabling an
 extension. They are unavailable inside a private conversation because their
 code runs outside its sandbox.
 
@@ -122,10 +122,12 @@ empty list removes them). The message is edited in place, so it stays in the
 topic. Keep state in a table of the extension's own; the tap does not start a
 model.
 
-The bridge checks the tapper is the owner, routes only `x:<extension>:` data to
+The conversation core checks the tapper is the owner (on any surface), routes only `x:<extension>:` data to
 that extension, and refuses taps in a private session. The handler runs as
 soon as the tap arrives, even mid-turn, so it must be quick. Handlers load once
-when the bridge starts. Like commands, this is trusted installed code.
+when the daemon starts. Like commands, this is trusted installed code.
+An extension can also provide a whole surface (`surfaces/<name>.py`; see
+`docs/surfaces.md`).
 
 ```bash
 herald ext new tides          # scaffold one
