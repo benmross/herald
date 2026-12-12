@@ -118,11 +118,14 @@ def _spawn(engine: str, cmd: list[str], **kwargs) -> subprocess.Popen:
     # Opaque invocation correlation for additional context lookups. Never a
     # user prompt or topic name; private retrievals never persist measurements.
     env['HERALD_RETRIEVAL_TURN'] = uuid.uuid4().hex
-    # Which Telegram topic this run answers, so `herald notify --file` and
+    # Which conversation this run answers, so `herald notify --file` and
     # `herald quiz` can land in it exactly instead of guessing from whichever
-    # turn happens to be live. Only a bridge turn passes a "<chat>:<thread>" key.
+    # turn happens to be live. Only a conversation turn passes a
+    # "<chat>:<thread>" key. HERALD_TELEGRAM_TOPIC is its first name, kept for
+    # anything that still reads it.
     topic = getattr(_private, "topic", None)
     if topic:
+        env["HERALD_TOPIC"] = topic
         env["HERALD_TELEGRAM_TOPIC"] = topic
     scratch = _private_scratch()
     if engine == "kiro":
@@ -279,8 +282,7 @@ def codex_account_login(home: str, *, notify_device: bool = False) -> int:
                 message = ('Sign in to your second ChatGPT account at https://auth.openai.com/codex/device '
                            'and enter this one-time code: ' + code[0]
                            + '. Use the account with your other Plus benefit. This code expires shortly.')
-                sent = notify.telegram(message, record=False,
-                    thread_id=notify._resolve(notify._own_topic_thread()))
+                sent = notify.send(message, to=notify.own_address(), record=False)
                 if not sent:
                     raise RuntimeError('Could not deliver the Codex sign-in instructions')
         return proc.wait()

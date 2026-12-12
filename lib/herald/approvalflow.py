@@ -1,6 +1,6 @@
 """Durable lifetimes and answers for dedicated red-action requests.
 
-The bridge queues an answer for the original session, never executes an action.
+The conversation core queues an answer for the original session, never executes an action.
 Legacy approvals without this metadata retain their existing behavior.
 """
 from __future__ import annotations
@@ -22,14 +22,16 @@ def prepare(approval_id: int, timeout: int, *, wait: bool = False) -> None:
                     (approval_id, time.time() + timeout, token))
 
 
-def sent(approval_id: int, chat: int, thread: int | None, message: int) -> None:
+def sent(approval_id: int, chat, thread, message) -> None:
+    """Where the request landed. Its answer is queued for the asking session
+    only when it was asked from that session's own conversation."""
     from . import notify
-    own = notify._own_topic_thread(chat)
+    own = notify.own_address()
     topic = f'{chat}:{thread or "main"}'
     with db.session() as con:
         rows = con.execute("SELECT session_id FROM telegram_turns WHERE topic=? AND status='running' "
                            'AND session_id IS NOT NULL', (topic,)).fetchall()
-        session = rows[0][0] if own is not None and notify._resolve(own) == thread and len(rows) == 1 else None
+        session = rows[0][0] if own is not None and own.key == topic and len(rows) == 1 else None
         con.execute('UPDATE approval_waits SET chat_id=?,thread_id=?,message_id=?,session_id=? WHERE approval_id=?',
                     (chat, thread, message, session, approval_id))
 
@@ -61,16 +63,17 @@ def ready() -> list[dict]:
     return [dict(row) for row in rows if not questions.waiter_alive(row['waiter'])]
 
 
-def matches(approval_id: int, message: dict) -> bool:
+def matches(approval_id: int, chat, thread, message_id) -> bool:
+    """The tap came from the very message the request was sent as."""
     with db.session() as con:
         row = con.execute('SELECT * FROM approval_waits WHERE approval_id=?', (approval_id,)).fetchone()
     # Legacy cards did not save delivery coordinates.
-    return row is None or (row['chat_id'] == (message.get('chat') or {}).get('id')
-                           and row['thread_id'] == (message.get('message_thread_id') or None)
-                           and row['message_id'] == message.get('message_id'))
+    return row is None or (str(row['chat_id']) == str(chat)
+                           and (row['thread_id'] or None) == (thread or None)
+                           and row['message_id'] == message_id)
 
 
-def queue(row: dict, update: dict | None) -> bool:
+def queue(row: dict, inbound=None) -> bool:
     """Persist the answer and consume its delivery together, once across restarts."""
     identifier = f"approval:{row['approval_id']}"
     with db.session() as con:
@@ -79,9 +82,9 @@ def queue(row: dict, update: dict | None) -> bool:
                           (row['approval_id'], row['approval_id'], row['state'])).rowcount
         if not won:
             return False
-        if update is not None:
-            update['_turn_ids'] = [identifier]
+        if inbound is not None:
+            inbound.meta['turn_ids'] = [identifier]
             topic = f"{row['chat_id']}:{row['thread_id'] or 'main'}"
             con.execute('INSERT INTO telegram_turns(id,topic,payload,created_at,updated_at) VALUES(?,?,?,?,?)',
-                        (identifier, topic, json.dumps(update), time.time(), time.time()))
+                        (identifier, topic, json.dumps(inbound.to_dict()), time.time(), time.time()))
     return True

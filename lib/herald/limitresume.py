@@ -69,7 +69,7 @@ def reset_at(con, engine: str, now: float) -> float | None:
     return max(resets) if resets else None
 
 
-def schedule(ts: dict, at: float, engine: str, chat_id: int, thread_id: int | None) -> bool:
+def schedule(ts: dict, at: float, engine: str, chat_id, thread_id) -> bool:
     """Note a continuation on the topic. False once it has tried too often."""
     attempts = int(ts.get(ATTEMPTS, 0)) + 1
     if attempts > MAX_ATTEMPTS:
@@ -136,12 +136,12 @@ def import_requests(threads: dict) -> bool:
                 and ts.get("engine") == record["engine"]
                 and ts.get("last_ts", 0) == record["last_ts"]
                 and (current_target if target is not None else KEY not in ts)):
-            chat, thread = key.split(":", 1)
+            from .surfaces.model import split_key
+            chat, thread = split_key(key)
             if target is not None and KEY in ts:
                 ts[KEY] = {**ts[KEY], "at": record["at"], "target": target}
                 imported = True
-            elif schedule(ts, record["at"], record["engine"], int(chat),
-                          None if thread == "main" else int(thread)):
+            elif schedule(ts, record["at"], record["engine"], chat, thread):
                 if target is not None:
                     ts[KEY]["target"] = target
                 imported = True

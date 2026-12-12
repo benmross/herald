@@ -1,4 +1,4 @@
-"""Quizzes on Telegram, answered without a model in the loop.
+"""Quizzes in a conversation, answered without a model in the loop.
 
 Asked for on 14 Sep 2026: the user wanted to be taught and quizzed on their
 courses, and wanted it to cost as few model round trips as possible. A turn is
@@ -10,7 +10,7 @@ So the model runs twice per set, not once per answer:
 1. A session writes the whole set up front as JSON -- the questions, what
    counts as right, feedback per multiple-choice option, and a worked solution
    for everything. `herald quiz start <file>` loads it and sends question one.
-2. The bridge delivers it. A tap or a typed reply in that topic is caught here
+2. The conversation core delivers it, on whatever surface the topic is on. A tap or a typed reply in that topic is caught here
    before any session starts, checked deterministically where it can be, and
    answered with the feedback already written.
 3. When the set ends, the bridge hands the whole transcript to the topic's
@@ -39,7 +39,6 @@ import json
 import re
 import sqlite3
 import unicodedata
-from typing import Callable
 
 from herald import db, tgtext
 
@@ -47,9 +46,17 @@ KINDS = ("choice", "short", "open")
 LETTERS = "ABCDEFGH"
 RATINGS = {"g": "got it", "p": "partial", "m": "missed"}
 
-# The bridge's `api(method, **params) -> dict | None`, injected so the same
-# code runs from the CLI, the bridge and the tests.
-Api = Callable[..., "dict | None"]
+
+
+def deliver(row, out) -> bool:
+    """Send one quiz message to the set's conversation, on its surface.
+    Replaced in tests."""
+    from . import surfaces
+    key = f"{row['chat_id']}:{row['thread_id'] or 'main'}"
+    try:
+        return bool(surfaces.send_to(key, out))
+    except surfaces.SurfaceError:
+        return False
 
 
 class SetError(ValueError):
@@ -139,12 +146,11 @@ def is_correct(item: dict, answer: str) -> bool:
 
 # -- rendering ----------------------------------------------------------------
 
-def _kb(*rows) -> dict:
-    return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row]
-                                for row in rows if row]}
+def _kb(*rows) -> list:
+    return [list(row) for row in rows if row]
 
 
-def question(row: sqlite3.Row, idx: int) -> tuple[str, dict]:
+def question(row: sqlite3.Row, idx: int) -> tuple[str, list]:
     spec = json.loads(row["spec"])
     item = spec["items"][idx]
     sid, total = row["id"], len(spec["items"])
@@ -155,43 +161,36 @@ def question(row: sqlite3.Row, idx: int) -> tuple[str, dict]:
         body += [""] + [f"{LETTERS[i]}. {o}" for i, o in enumerate(item["options"])]
         letters = [(LETTERS[i], f"study:{sid}:{idx}:c:{i}")
                    for i in range(len(item["options"]))]
-        return tgtext.to_html("\n".join(body)), _kb(letters, tail)
+        return "\n".join(body), _kb(letters, tail)
     if item["kind"] == "short":
         body += ["", "_Reply with your answer._"]
-        return tgtext.to_html("\n".join(body)), _kb(tail)
+        return "\n".join(body), _kb(tail)
     body += ["", "_Reply with your attempt, or just look at the solution._"]
-    return tgtext.to_html("\n".join(body)), _kb(
+    return "\n".join(body), _kb(
         [("Show solution", f"study:{sid}:{idx}:o")], tail)
 
 
-def _send(api: Api, row: sqlite3.Row, html: str, markup: dict | None = None) -> None:
-    extra = {"message_thread_id": row["thread_id"]} if row["thread_id"] else {}
-    if markup:
-        extra["reply_markup"] = markup
-    resp = api("sendMessage", chat_id=row["chat_id"], text=html, parse_mode="HTML",
-               link_preview_options={"is_disabled": True}, **extra)
-    if not (resp and resp.get("ok")):
-        # A question that fails to render must still arrive, or the quiz
-        # stalls with nothing on screen to answer.
-        plain = _html.unescape(re.sub(r"<[^>]+>", "", html))
-        api("sendMessage", chat_id=row["chat_id"], text=plain,
-            link_preview_options={"is_disabled": True}, **extra)
+def _send(row: sqlite3.Row, markdown: str, rows: list | None = None) -> None:
+    """A question or verdict. A surface that cannot render it sends it plain,
+    so the quiz never stalls with nothing on screen to answer."""
+    from .surfaces.model import Outbound
+    deliver(row, Outbound(markdown=markdown, buttons=rows, kind="request" if rows else "system"))
 
 
-def send_current(api: Api, con: sqlite3.Connection, set_id: int) -> None:
+def send_current(con: sqlite3.Connection, set_id: int) -> None:
     row = con.execute("SELECT * FROM study_sets WHERE id = ?", (set_id,)).fetchone()
-    html, kb = question(row, row["pos"])
-    _send(api, row, html, kb)
+    text, kb = question(row, row["pos"])
+    _send(row, text, kb)
 
 
-def start(api: Api, con: sqlite3.Connection, set_id: int) -> None:
+def start(con: sqlite3.Connection, set_id: int) -> None:
     row = con.execute("SELECT * FROM study_sets WHERE id = ?", (set_id,)).fetchone()
     spec = json.loads(row["spec"])
     intro = spec.get("intro")
     n = len(spec["items"])
     lead = f"**{row['title']}**, {n} question{'s' if n != 1 else ''}."
-    _send(api, row, tgtext.to_html(f"{lead}\n{intro}" if intro else lead))
-    send_current(api, con, set_id)
+    _send(row, f"{lead}\n{intro}" if intro else lead)
+    send_current(con, set_id)
 
 
 # -- answering ----------------------------------------------------------------
@@ -223,7 +222,7 @@ def _solution_block(item: dict) -> str:
     return f"\n\n**Solution**\n{item['solution']}" if item.get("solution") else ""
 
 
-def _advance(api: Api, con, set_id: int, idx: int) -> dict | None:
+def _advance(con, set_id: int, idx: int) -> dict | None:
     """Past the last item this closes the set and returns the review the
     caller should hand to a session; otherwise it sends the next question."""
     row = con.execute("SELECT * FROM study_sets WHERE id = ?", (set_id,)).fetchone()
@@ -232,12 +231,12 @@ def _advance(api: Api, con, set_id: int, idx: int) -> dict | None:
         con.execute("UPDATE study_sets SET pos = ?, awaiting = 'answer' WHERE id = ?",
                     (idx + 1, set_id))
         con.commit()
-        send_current(api, con, set_id)
+        send_current(con, set_id)
         return None
-    return finish(api, con, set_id)
+    return finish(con, set_id)
 
 
-def on_callback(api: Api, con: sqlite3.Connection, data: str) -> tuple[str, dict | None]:
+def on_callback(con: sqlite3.Connection, data: str) -> tuple[str, dict | None]:
     """Returns (toast text, a review to hand to a session or None)."""
     parts = data.split(":")
     if len(parts) < 3 or not parts[1].isdigit():
@@ -247,7 +246,7 @@ def on_callback(api: Api, con: sqlite3.Connection, data: str) -> tuple[str, dict
     if not row or row["state"] != "active":
         return "That quiz is over", None
     if parts[2] == "x":
-        return "Ended", finish(api, con, set_id, ended_early=True)
+        return "Ended", finish(con, set_id, ended_early=True)
 
     idx, action = int(parts[2]), parts[3] if len(parts) > 3 else ""
     items = json.loads(row["spec"])["items"]
@@ -257,7 +256,7 @@ def on_callback(api: Api, con: sqlite3.Connection, data: str) -> tuple[str, dict
         if not _claim(con, set_id, idx, row["awaiting"], None):
             return "", None
         _record(con, set_id, idx, rating="skipped")
-        return "Skipped", _advance(api, con, set_id, idx)
+        return "Skipped", _advance(con, set_id, idx)
 
     if action == "c" and item["kind"] == "choice":
         if not _claim(con, set_id, idx, "answer", None):
@@ -267,22 +266,22 @@ def on_callback(api: Api, con: sqlite3.Connection, data: str) -> tuple[str, dict
         _record(con, set_id, idx, answer=LETTERS[pick], correct=int(right))
         fb = (item.get("feedback") or [""] * len(item["options"]))[pick]
         verdict = "Right." if right else f"Not quite, it's {LETTERS[item['answer']]}."
-        _send(api, row, tgtext.to_html(
+        _send(row, (
             f"{'✅' if right else '❌'} {verdict}" + (f" {fb}" if fb else "")
             + ("" if right else _solution_block(item))))
-        return ("Right" if right else "Not quite"), _advance(api, con, set_id, idx)
+        return ("Right" if right else "Not quite"), _advance(con, set_id, idx)
 
     if action == "o" and item["kind"] == "open":
         if not _claim(con, set_id, idx, "answer", "rating"):
             return "", None
-        _reveal(api, row, idx, item)
+        _reveal(row, idx, item)
         return "", None
 
     if action == "r" and item["kind"] == "open":
         if not _claim(con, set_id, idx, "rating", None):
             return "Already rated", None
         _record(con, set_id, idx, rating=RATINGS.get(parts[4], parts[4]))
-        return RATINGS.get(parts[4], ""), _advance(api, con, set_id, idx)
+        return RATINGS.get(parts[4], ""), _advance(con, set_id, idx)
 
     if action == "n":
         # "That wasn't an answer." A typed message is the answer by default,
@@ -319,7 +318,7 @@ def on_callback(api: Api, con: sqlite3.Connection, data: str) -> tuple[str, dict
     return "", None
 
 
-def _reveal(api: Api, row, idx: int, item: dict, attempted: bool = False) -> None:
+def _reveal(row, idx: int, item: dict, attempted: bool = False) -> None:
     sid = row["id"]
     rows = [[("Got it", f"study:{sid}:{idx}:r:g"), ("Partial", f"study:{sid}:{idx}:r:p"),
              ("Missed", f"study:{sid}:{idx}:r:m")]]
@@ -327,10 +326,10 @@ def _reveal(api: Api, row, idx: int, item: dict, attempted: bool = False) -> Non
         rows.append([("Check my answer now", f"study:{sid}:{idx}:k")])
         rows.append([("That wasn't an answer", f"study:{sid}:{idx}:n")])
     text = f"**Solution**\n{item['solution']}\n\n_How did you do?_"
-    _send(api, row, tgtext.to_html(text), _kb(*rows))
+    _send(row, (text), _kb(*rows))
 
 
-def on_text(api: Api, con: sqlite3.Connection, chat_id: int, thread_id: int | None,
+def on_text(con: sqlite3.Connection, chat_id, thread_id,
             text: str) -> tuple[bool, dict | None]:
     """A typed message in a topic with a live set. Returns (handled, review).
 
@@ -344,9 +343,9 @@ def on_text(api: Api, con: sqlite3.Connection, chat_id: int, thread_id: int | No
         return False, None
     cmd = text.strip().lower().split("@")[0]
     if cmd == "/endquiz":
-        return True, finish(api, con, row["id"], ended_early=True)
+        return True, finish(con, row["id"], ended_early=True)
     if cmd == "/skip":
-        toast, review = on_callback(api, con, f"study:{row['id']}:{row['pos']}:s")
+        toast, review = on_callback(con, f"study:{row['id']}:{row['pos']}:s")
         return True, review
     if text.startswith("/") or row["awaiting"] != "answer":
         return False, None
@@ -356,7 +355,7 @@ def on_text(api: Api, con: sqlite3.Connection, chat_id: int, thread_id: int | No
     if item["kind"] == "choice":
         letter = text.strip().upper()[:1]
         if len(text.strip()) == 1 and letter in LETTERS[:len(item["options"])]:
-            _, review = on_callback(api, con,
+            _, review = on_callback(con,
                                     f"study:{row['id']}:{idx}:c:{LETTERS.index(letter)}")
             return True, review
         return False, None
@@ -368,22 +367,22 @@ def on_text(api: Api, con: sqlite3.Connection, chat_id: int, thread_id: int | No
         _record(con, row["id"], idx, answer=text, correct=int(right))
         fb = item.get("feedback_right" if right else "feedback_wrong") or ""
         shown = "" if right else f" Expected: {item.get('display') or item['accept'][0]}"
-        _send(api, row, tgtext.to_html(
+        _send(row, (
             f"{'✅ Right.' if right else '❌ Not quite.'}{shown}"
             + (f"\n{fb}" if fb else "") + _solution_block(item)),
             None if right else _kb([("That wasn't an answer", f"study:{row['id']}:{idx}:n")]))
-        return True, _advance(api, con, row["id"], idx)
+        return True, _advance(con, row["id"], idx)
 
     if not _claim(con, row["id"], idx, "answer", "rating"):
         return True, None
     _record(con, row["id"], idx, answer=text)
-    _reveal(api, row, idx, item, attempted=True)
+    _reveal(row, idx, item, attempted=True)
     return True, None
 
 
 # -- finishing ----------------------------------------------------------------
 
-def finish(api: Api, con: sqlite3.Connection, set_id: int,
+def finish(con: sqlite3.Connection, set_id: int,
            ended_early: bool = False) -> dict | None:
     cur = con.execute("UPDATE study_sets SET state = 'done', finished = ?, awaiting = NULL "
                       "WHERE id = ? AND state = 'active'", (db.now(), set_id))
@@ -413,7 +412,7 @@ def finish(api: Api, con: sqlite3.Connection, set_id: int,
     con.execute("UPDATE study_sets SET summary = ? WHERE id = ?", (summary, set_id))
     con.commit()
     row = con.execute("SELECT * FROM study_sets WHERE id = ?", (set_id,)).fetchone()
-    _send(api, row, tgtext.to_html(
+    _send(row, (
         summary + ("\n\n_Herald is reading your written answers now._" if answers else "")))
     if not answers:
         return None

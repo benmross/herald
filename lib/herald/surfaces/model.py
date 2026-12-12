@@ -190,6 +190,7 @@ class Inbound:
     location: Location | None = None
     callback: Callback | None = None
     topic_name: str | None = None
+    topic_name_soft: bool = False    # learned from a reply's root: only if nothing better is known
     date: float | None = None
     group: str | None = None         # a multi-file message's group id
     edited: bool = False
@@ -226,7 +227,8 @@ class Inbound:
                 "reply_to": dataclasses.asdict(self.reply_to) if self.reply_to else None,
                 "quote": self.quote,
                 "location": dataclasses.asdict(self.location) if self.location else None,
-                "callback": None, "topic_name": self.topic_name, "date": self.date,
+                "callback": None, "topic_name": self.topic_name,
+                "topic_name_soft": self.topic_name_soft, "date": self.date,
                 "group": self.group, "edited": self.edited, "general": self.general,
                 "uid": self.uid, "meta": _jsonable(self.meta)}
         if self.callback:
@@ -248,7 +250,8 @@ class Inbound:
             location=Location(**data["location"]) if data.get("location") else None,
             callback=Callback(cb["id"], cb["data"], MessageRef.from_dict(cb.get("ref")),
                               cb.get("text") or "", cb.get("extra") or {}) if cb else None,
-            topic_name=data.get("topic_name"), date=data.get("date"), group=data.get("group"),
+            topic_name=data.get("topic_name"), topic_name_soft=bool(data.get("topic_name_soft")),
+            date=data.get("date"), group=data.get("group"),
             edited=bool(data.get("edited")), general=bool(data.get("general")),
             uid=data.get("uid"), meta=dict(data.get("meta") or {}))
 
@@ -283,7 +286,7 @@ class Outbound:
     `html`, a body already rendered as Telegram-style HTML by its author
     (only Telegram uses it; others render `markdown`), and `plain`, meaning
     `markdown` is literal text that must not be formatted.
-    `buttons` None leaves a message's buttons alone on edit; [] removes them.
+    An edit replaces the whole message: `buttons` None or [] leaves none.
     """
     markdown: str = ""
     kind: str = "system"

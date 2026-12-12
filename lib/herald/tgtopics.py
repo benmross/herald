@@ -39,11 +39,12 @@ def observe(topic: dict, message: dict) -> None:
             topic.setdefault("topic_name", name)
 
 
-def sync(topic: dict, key: str, api, *, enabled: bool, default_engine: str) -> bool:
-    """Edit only a known name; callers keep private topics out of this path."""
+def sync(topic: dict, key: str, rename, *, enabled: bool, default_engine: str) -> bool:
+    """Rename only a known name; callers keep private topics out of this path.
+    `rename(name)` is the surface's, true once the conversation has the name."""
     if not enabled or not topic.get("topic_name"):
         return False
-    chat, _, thread = key.partition(":")
+    chat, _, thread = key.rpartition(":")
     if not thread.isdecimal() or int(thread) == 1:
         return False
     engine = topic.get("engine") or default_engine
@@ -52,11 +53,7 @@ def sync(topic: dict, key: str, api, *, enabled: bool, default_engine: str) -> b
     name = marked_name(topic["topic_name"], engine)
     if name == topic["topic_name"]:
         return False
-    response = api("editForumTopic", chat_id=int(chat), message_thread_id=int(thread), name=name)
-    unchanged = (response or {}).get("error_code") == 400 and any(
-        text in (response or {}).get("description", "").lower()
-        for text in ("topic_not_modified", "topic is not modified"))
-    if (response or {}).get("ok") or unchanged:
+    if rename(name):
         topic["topic_name"] = name
         return True
     return False

@@ -38,11 +38,23 @@ class Surface:
         return None
 
     # -- sending -----------------------------------------------------------
+    def chunks(self, markdown: str) -> list[str]:
+        """Split a long message into pieces this surface accepts."""
+        from .. import tgtext
+        return tgtext.chunks(markdown, self.capabilities.max_text)
+
+    def render_progress(self, state: Progress) -> str:
+        """A plain rendering, used to tell whether anything changed."""
+        return "\n".join([state.anchor, state.header, *state.lines]).strip()
+
+    def render_agent(self, card: AgentProgress) -> str:
+        return "\n".join([card.description, card.status, *card.lines, card.report]).strip()
+
     def send(self, address: Address, out: Outbound) -> list[MessageRef]:
         raise NotImplementedError
 
     def edit(self, ref: MessageRef, out: Outbound) -> bool:
-        """Replace a message's body (and buttons, unless `out.buttons` is None)."""
+        """Replace a message's body and buttons (none unless `out.buttons` has some)."""
         raise SurfaceError("edits unsupported")
 
     def clear_buttons(self, ref: MessageRef) -> bool:
@@ -53,8 +65,10 @@ class Surface:
         return False
 
     def send_file(self, address: Address, path: pathlib.Path, *, caption: str = "",
-                  kind: str = "document", out: Outbound | None = None) -> list[MessageRef]:
-        """`kind` is document, photo or video; a surface may degrade it."""
+                  kind: str = "document", out: Outbound | None = None,
+                  blob: bytes | None = None) -> list[MessageRef]:
+        """`kind` is document, photo or video; a surface may degrade it.
+        `blob`, when given, is the content to send under `path`'s name."""
         raise SurfaceError("files unsupported")
 
     def typing(self, address: Address) -> None:

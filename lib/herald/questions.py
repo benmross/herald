@@ -1,8 +1,9 @@
-"""Questions in the asking Telegram topic, with durable answers and consent.
+"""Questions in the asking conversation, with durable answers and consent.
 
 An answer goes back to the session that asked and to no other. A question
-asked from a Telegram turn may wake that same topic; any other asker reads its
-answer with `result` or `wait`.
+asked from a conversation turn may wake that same topic; any other asker reads
+its answer with `result` or `wait`. Questions go through the surface layer:
+`chat_id` and `thread_id` are the conversation's address (surfaces/model.py).
 
 Ordinary answers are choices or explicit replies to the question message.
 Consent requires the owner's Approve button. Neither grants a safety override
@@ -16,6 +17,7 @@ import os
 import time
 
 from . import approvals, config, db, notify, private, red, tgtext
+from .surfaces.model import Button, Outbound
 
 CALLBACK = "question"
 
@@ -58,24 +60,24 @@ def result(question_id: int) -> dict:
     return row
 
 
-def asked_from(own: object | None, thread_id: int | None) -> bool:
-    """Whether the question lands in the asking process's own Telegram topic.
+def asked_from(own, address) -> bool:
+    """Whether the question lands in the asking process's own conversation.
 
-    Only then may an answer re-enter that topic as a message. A terminal,
-    remote or scheduled session has no topic: its question is shown in Updates
-    (or wherever `--telegram-thread` says), which is somebody else's
+    Only then may an answer re-enter that conversation as a message. A
+    terminal, remote or scheduled session has no topic: its question is shown
+    in Updates (or wherever `--telegram-thread` says), which is somebody else's
     conversation. Waking it hands the answer to a session that never asked. On
     25 Nov 2026 that session read an approval for a deploy and performed it
     from the question text, while the session that had asked was still
     waiting to do the same thing from its own working tree.
     """
-    return own is not None and notify._resolve(own) == thread_id
+    return own is not None and address is not None and own.key == address.key
 
 
 def request(question: str, *, options: list[str] | None = None, approval: bool = False,
             actor: str = "session", timeout: int = 86400, wake: bool = True,
-            thread_id: int | None = None) -> dict:
-    private.refuse("A Telegram question")
+            thread_id=None) -> dict:
+    private.refuse("A question")
     if not isinstance(question, str) or not question.strip():
         raise ValueError("a question needs text")
     if not 1 <= timeout <= 604800:
@@ -93,40 +95,34 @@ def request(question: str, *, options: list[str] | None = None, approval: bool =
     if not approval:
         text += "\n\nTap a choice or reply to this message." if options else "\n\nReply to this message."
     if len(text.encode("utf-16-le")) // 2 > tgtext.LIMIT - 100:
-        raise ValueError("the complete question must fit one Telegram message")
-    chat = notify._telegram_chat_id()
-    if not chat:
-        raise RuntimeError("Telegram is not configured")
-    own = notify._own_topic_thread(chat)
-    if thread_id is None:
-        thread_id = notify._resolve(own)
-    wake = wake and asked_from(own, thread_id)
+        raise ValueError("the complete question must fit one message")
+    own = notify.own_address()
+    address = notify.target(thread_id) if thread_id is not None else (own or notify.unprompted_address())
+    if address is None:
+        raise RuntimeError("no surface is configured to ask on")
+    wake = wake and asked_from(own, address)
     with db.session() as con:
         approval_id = None
         if approval:
             approval_id = con.execute(
                 "INSERT INTO approvals (ts,actor,kind,target,summary,payload,state)"
                 " VALUES (?,?,'consent',?,?,?,'pending')",
-                (db.now(), actor, f"telegram:{chat}:{thread_id or 'main'}", question,
+                (db.now(), actor, f"{address.surface}:{address.key}", question,
                  json.dumps({"question": question}))).lastrowid
         question_id = con.execute(
             "INSERT INTO questions (ts,actor,question,options,chat_id,thread_id,approval_id,wake,expires_at)"
             " VALUES (?,?,?,?,?,?,?,?,?)",
-            (db.now(), actor, question, json.dumps(options), chat, thread_id,
+            (db.now(), actor, question, json.dumps(options), address.chat, address.thread,
              approval_id, int(wake), time.time() + timeout)).lastrowid
-    extra = {"message_thread_id": thread_id} if thread_id else {}
     try:
-        response = notify._telegram_api(
-            "sendMessage", chat_id=chat, text=text,
-            link_preview_options={"is_disabled": True},
-            reply_markup={"inline_keyboard": [
-                [{"text": option, "callback_data": f"{CALLBACK}:{question_id}:{i}"}]
-                for i, option in enumerate(options)]}, **extra)
-        if not response or not response.get("ok") or not response.get("result", {}).get("message_id"):
-            raise RuntimeError("could not deliver the question to Telegram")
+        from . import surfaces
+        refs = surfaces.get(address.surface).send(address, Outbound(
+            markdown=text, plain=True, kind="request",
+            buttons=[[Button(option, f"{CALLBACK}:{question_id}:{i}")] for i, option in enumerate(options)]))
+        if not refs or refs[0].id is None:
+            raise RuntimeError("could not deliver the question")
         with db.session() as con:
-            con.execute("UPDATE questions SET message_id=? WHERE id=?",
-                        (response["result"]["message_id"], question_id))
+            con.execute("UPDATE questions SET message_id=? WHERE id=?", (refs[0].id, question_id))
     except Exception:
         with db.session() as con:
             con.execute("UPDATE questions SET state='expired' WHERE id=?", (question_id,))
@@ -137,15 +133,22 @@ def request(question: str, *, options: list[str] | None = None, approval: bool =
     return get(question_id)
 
 
-def answer(question_id: int, text: str, *, sender: int, message: dict,
+def _by(surface: str) -> str:
+    """Who answered, as recorded: Telegram's owner by user id, as before."""
+    if surface == "telegram":
+        return f"telegram:{config.secret('telegram.user_id')}"
+    return f"{surface}:owner"
+
+
+def answer(question_id: int, text: str, *, by: str, owner: bool, chat, thread, message_id,
            choice: int | None = None) -> dict | None:
-    """Called by the bridge only. Bind the owner, chat, topic and message."""
-    if sender != config.secret("telegram.user_id"):
+    """Called by the conversation core only. Binds the owner (as the surface
+    authorised them), the conversation and the message."""
+    if not owner:
         return None
     row = get(question_id)
-    if ((message.get("chat") or {}).get("id") != row["chat_id"]
-            or message.get("message_id") != row["message_id"]
-            or (message.get("message_thread_id") or None) != row["thread_id"]):
+    if (str(chat) != str(row["chat_id"]) or message_id != row["message_id"]
+            or (thread or None) != (row["thread_id"] or None)):
         return None
     if choice is not None:
         if not 0 <= choice < len(row["options"]):
@@ -155,34 +158,31 @@ def answer(question_id: int, text: str, *, sender: int, message: dict,
         return None  # A text reply, including "yes", cannot grant consent.
     if not text.strip():
         return None
+    who = _by(by)
     with db.session() as con:
         won = con.execute(
             "UPDATE questions SET state='answered',answer=?,answered_at=?,answered_by=?"
             " WHERE id=? AND state='pending' AND expires_at>?",
-            (text, db.now(), f"telegram:{sender}", question_id, time.time())).rowcount
+            (text, db.now(), who, question_id, time.time())).rowcount
         if not won:
             return None
         if row["approval_id"]:
             state = approvals.APPROVED if choice == 0 else approvals.DENIED
             won = con.execute(
                 "UPDATE approvals SET state=?,decided_at=?,decided_by=? WHERE id=? AND state='pending'",
-                (state, db.now(), f"telegram:{sender}", row["approval_id"])).rowcount
+                (state, db.now(), who, row["approval_id"])).rowcount
             if not won:
                 raise PermissionError("the consent request is no longer pending")
     return result(question_id)
 
 
-def reply(msg: dict) -> dict | None:
-    original = msg.get("reply_to_message") or {}
-    chat = (msg.get("chat") or {}).get("id")
-    rows = db.query("SELECT id FROM questions WHERE chat_id=? AND message_id=?",
-                    (chat, original.get("message_id")))
+def reply(chat, thread, reply_to, text: str, *, by: str, owner: bool) -> dict | None:
+    """A typed reply to a question's message answers it."""
+    rows = db.query("SELECT id FROM questions WHERE chat_id=? AND message_id=?", (chat, reply_to))
     if not rows:
         return None
-    original = {**original, "chat": msg.get("chat"),
-                "message_thread_id": msg.get("message_thread_id")}
-    return answer(rows[0]["id"], msg.get("text") or "",
-                  sender=(msg.get("from") or {}).get("id"), message=original)
+    return answer(rows[0]["id"], text or "", by=by, owner=owner, chat=chat, thread=thread,
+                  message_id=reply_to)
 
 
 def _process_token(pid: int) -> str:

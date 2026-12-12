@@ -1,4 +1,4 @@
-"""What Herald actually sent to Telegram and what it received, in order.
+"""What Herald actually sent to each surface and what it received, in order.
 
 Before this existed (23 Nov 2026) the only records were message ids on a turn
 row and an outbox that forgets a message once it is delivered. The user asked
@@ -44,17 +44,19 @@ def _is_private(chat_id, thread_id) -> bool:
         return True
 
 
-def _write(direction, method, chat_id, thread_id, message_id, ok, error, text, extra, hidden) -> None:
+def _write(direction, method, chat_id, thread_id, message_id, ok, error, text, extra, hidden,
+           surface: str = "telegram") -> None:
     try:
         with db.session() as con:
             con.execute(
                 """INSERT INTO telegram_log
-                   (ts, direction, method, chat_id, thread_id, message_id, ok, error, text, extra, private)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                   (ts, direction, method, chat_id, thread_id, message_id, ok, error, text, extra, private, surface)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (dt.datetime.now(config.tz()).isoformat(timespec="milliseconds"), direction, method,
                  chat_id, thread_id, message_id, None if ok is None else int(bool(ok)), error,
                  None if hidden else text,
-                 None if hidden or not extra else json.dumps(extra, ensure_ascii=False), int(hidden)))
+                 None if hidden or not extra else json.dumps(extra, ensure_ascii=False), int(hidden),
+                 surface))
     except Exception as exc:  # noqa: BLE001
         print(f"telegram log skipped ({type(exc).__name__})", file=sys.stderr, flush=True)
 
@@ -93,6 +95,14 @@ def sent(method: str, params: dict, response, *, filename: str | None = None) ->
         extra["file"] = filename
     _write("out", method, chat_id, thread_id, message_id, ok, error,
            None if text is None else str(text), extra, _is_private(chat_id, thread_id))
+
+
+def record(surface: str, direction: str, method: str, chat_id, thread_id, message_id, *,
+           ok=None, error=None, text=None, extra=None) -> None:
+    """One message to or from a surface other than Telegram (whose Bot API
+    calls are logged by `sent` and `received`)."""
+    _write(direction, method, chat_id, thread_id, message_id, ok, error, text, extra,
+           _is_private(chat_id, thread_id), surface)
 
 
 def received(update: dict) -> None:
@@ -148,11 +158,13 @@ def since(value: str) -> str:
 
 
 def rows(*, since_ts: str | None = None, until_ts: str | None = None, chat_id=None, thread_id=None,
-         message_id=None, direction: str | None = None, grep: str | None = None, limit: int = 50) -> list[dict]:
+         message_id=None, direction: str | None = None, grep: str | None = None, limit: int = 50,
+         surface: str | None = None) -> list[dict]:
     """Matching rows, oldest first; the newest `limit` of them."""
     where, args = [], []
     for clause, value in (("ts >= ?", since_ts), ("ts <= ?", until_ts), ("chat_id = ?", chat_id),
-                          ("message_id = ?", message_id), ("direction = ?", direction)):
+                          ("message_id = ?", message_id), ("direction = ?", direction),
+                          ("surface = ?", surface)):
         if value is not None:
             where.append(clause)
             args.append(value)
