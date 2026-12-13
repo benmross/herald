@@ -400,7 +400,62 @@ class Privacy(Harness):
         self.assertFalse(again.topic(thread)["private"])
 
 
+class PushPayloads(unittest.TestCase):
+    def test_replacement_and_sound(self):
+        def push(kind, mid, quiet=False, thread=4):
+            with mock.patch.object(apns, "post") as post:
+                apns.deliver("test", {"thread": thread, "kind": kind, "quiet": quiet,
+                                      "info": {"thread_id": thread, "message_id": mid}})
+                return post.call_args.kwargs["collapse"], post.call_args.args[1]
+
+        first, start = push("interim", 10)
+        update, later = push("interim", 11, True)
+        final, answer = push("reply", 12)
+        self.assertEqual(first, update)
+        self.assertEqual(first, final)
+        self.assertEqual(start["aps"]["sound"], "default")
+        self.assertEqual(later["aps"]["interruption-level"], "passive")
+        self.assertNotIn("sound", later["aps"])
+        self.assertEqual(answer["aps"]["sound"], "default")
+        self.assertEqual(answer["message_id"], 12)
+        self.assertEqual(len({first, push("request", 13)[0], push("request", 14)[0],
+                              push("notice", 15)[0], push("reply", 16, thread=5)[0]}), 5)
+
+    def test_clear_is_a_background_push(self):
+        with mock.patch.object(apns, "settings", return_value={"bundle": "test", "team": "", "host": "test"}), \
+                mock.patch.object(apns, "_bearer", return_value="test"), mock.patch("httpx.Client") as client:
+            apns.deliver("a" * 64, {"thread": 4, "clear": {"thread": 4, "through": 15, "resolved": []}})
+            sent = client.return_value.__enter__.return_value.post.call_args.kwargs
+            self.assertEqual(sent["headers"]["apns-push-type"], "background")
+            self.assertEqual(sent["headers"]["apns-priority"], "5")
+            self.assertEqual(sent["headers"]["apns-collapse-id"], "read-4")
+            self.assertEqual(sent["json"]["aps"], {"content-available": 1})
+
+
 class Notifications(Harness):
+    def test_phone_updates_and_read_receipts(self):
+        self.store.phone_interim = True
+        thread = self.topic()
+        a = self.address(thread)
+        for kind, turn in [("interim", "t1"), ("interim", "t1"), ("request", "t1"),
+                           ("reply", "t1"), ("interim", "t2")]:
+            self.surface.send(a, Outbound(markdown=kind, kind=kind, turn=turn))
+        self.wait_alerts(5)
+        self.assertEqual([x["quiet"] for x in self.alerts], [False, True, False, False, False])
+        self.assertFalse(self.store.settings()["notify"]["interim"])
+        ids = [x["info"]["message_id"] for x in self.alerts]
+        self.store.save_push_token("phone", "a" * 64)
+        self.store.mark_read(thread, ids[0], device="phone")
+        self.assertFalse(self.store._clears)
+        self.store.mark_read(thread, ids[1], device="desktop")
+        self.store.mark_read(thread, ids[3], device="desktop")
+        self.store.turn_event(thread, {"type": "request.resolved", "data": {"message": ids[2]}}, private=False)
+        self.store._clears[thread]["due"] = 0
+        self.store.flush_clears()
+        self.wait_alerts(6)
+        self.assertEqual(self.alerts[-1]["clear"], {"thread": thread, "through": ids[3], "resolved": [ids[2]]})
+
+
     def test_notifications(self):
         thread = self.topic()
         a = self.address(thread)

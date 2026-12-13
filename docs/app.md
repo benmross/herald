@@ -158,6 +158,18 @@ request. A turn whose answer went out only as narration notifies at its end
 with its last narration. A private conversation's alert says only "New
 message".
 
+On iPhone, set `surfaces.app.apns.interim` to true to include mid-turn
+messages in the phone defaults. Explicit notification settings and topic
+modes take precedence. Progress, mid-turn messages and replies share a
+collapse identifier per topic. The first update of a turn and its answer
+request sound. Updates in between are passive. Requests, notices and
+command responses each keep their own identifier.
+
+The phone removes delivered alerts through the last message read in each
+topic. A request stays until resolved. The server batches read receipts
+from computers and request resolutions into background pushes. iOS may
+delay or drop these, so the phone also checks read positions on reconnect.
+
 ## Private conversations
 
 A private conversation is unrecorded on this surface too. Its messages,

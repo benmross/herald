@@ -254,7 +254,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 sf.observe_name(thread, topic["name"])
             return {"topic": topic}
         if verb == "POST" and path == "/v1/read":
-            topic = s.mark_read(int(body.get("thread") or 0), int(body["message_id"]))
+            topic = s.mark_read(int(body.get("thread") or 0), int(body["message_id"]), device=device)
             return {"ok": True, "unread": topic["unread"]}
         if verb == "POST" and path == "/v1/location":
             lat, lon = float(body["latitude"]), float(body["longitude"])

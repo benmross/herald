@@ -201,6 +201,7 @@ class AppSurface(Surface):
                                     user_id=config.secret("telegram.user_id"),
                                     updates_thread=config.secret("telegram.updates_thread_id"),
                                     files_dir=self.root / "native-files", on_alert=self.alerts.put,
+                                    phone_interim=setting("apns.interim", False),
                                     id_floor=floors[0], thread_floor=floors[1])
             self.serving = True
             return self._store
@@ -844,6 +845,7 @@ class AppSurface(Surface):
         while not self._stop.is_set():
             try:
                 self.store.announce_pending()
+                self.store.flush_clears()
                 for thread in self.store.queued_threads():
                     self._flush_queue(thread)
                 if time.monotonic() - swept > 30:

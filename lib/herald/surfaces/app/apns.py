@@ -61,6 +61,8 @@ def post(device_token: str, payload: dict, collapse: str | None = None) -> bool:
         import httpx
         headers = {"authorization": "bearer " + token, "apns-push-type": "alert", "apns-topic": s["bundle"],
                    "apns-expiration": str(int(time.time()) + 3600)}
+        if payload["aps"].get("content-available") and "alert" not in payload["aps"]:
+            headers.update({"apns-push-type": "background", "apns-priority": "5"})
         if collapse:
             headers["apns-collapse-id"] = collapse[:64]
         with httpx.Client(http2=True, timeout=8, trust_env=False) as client:
@@ -76,9 +78,19 @@ def deliver(token: str | None, alert: dict) -> bool:
     by conversation, with the ids the app needs to open it."""
     if not token:
         return False
+    thread = alert.get("thread", 0)
+    if "clear" in alert:
+        return post(token, {"aps": {"content-available": 1}, "clear": alert["clear"]},
+                    collapse=f"read-{thread}")
     aps = {"alert": {"title": (alert.get("title") or "Herald")[:120], "body": (alert.get("body") or "")[:180]},
-           "sound": "default", "thread-id": str(alert.get("thread", 0)), "mutable-content": 1}
+           "thread-id": str(thread), "mutable-content": 1}
+    if alert.get("quiet"):
+        aps["interruption-level"] = "passive"
+    else:
+        aps["sound"] = "default"
     if alert.get("badge") is not None:
         aps["badge"] = int(alert["badge"])
     info = alert.get("info") or {}
-    return post(token, dict(info, aps=aps), collapse=f"m{info.get('message_id', '')}")
+    kind = alert.get("kind")
+    collapse = f"topic-{thread}" if kind in ("interim", "progress", "reply") else f"m{info['message_id']}"
+    return post(token, dict(info, kind=kind, aps=aps), collapse=collapse)

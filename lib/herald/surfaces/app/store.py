@@ -250,10 +250,13 @@ class _Serialized:
 
 class Store:
     def __init__(self, path, *, chat_id=None, user_id=None, updates_thread=None, files_dir=None,
-                 on_alert=None, id_floor: int = 0, thread_floor: int = 0, passive: bool = False):
+                 on_alert=None, phone_interim: bool = False, id_floor: int = 0, thread_floor: int = 0, passive: bool = False):
         self.path = Path(path)
         self.passive = passive
         self.files_dir = Path(files_dir or self.path.parent / "native-files")
+        self.phone_interim = phone_interim
+        self._notified_turns = set()
+        self._clears = {}
         self.on_alert = on_alert or (lambda alert: None)
         self.lock = threading.RLock()
         self.events_cond = threading.Condition(self.lock)
@@ -519,7 +522,7 @@ class Store:
             self._topic_event(thread)
             return self._topic_json(self.db.execute("SELECT * FROM topics WHERE thread=?", (thread,)).fetchone())
 
-    def mark_read(self, thread: int, message_id: int) -> dict:
+    def mark_read(self, thread: int, message_id: int, *, device=None) -> dict:
         with self.lock:
             row = self.db.execute("SELECT read_id FROM topics WHERE thread=?", (thread,)).fetchone()
             if not row:
@@ -529,7 +532,26 @@ class Store:
             topic = self._topic_json(self.db.execute("SELECT * FROM topics WHERE thread=?", (thread,)).fetchone())
             self._event({"type": "read", "thread": thread, "message_id": topic["read"],
                          "unread": topic["unread"]}, persist=True)
+            if topic["read"] > row["read_id"] and device and not self.push_token(device):
+                self._queue_clear(thread, through=topic["read"])
             return topic
+
+    def _queue_clear(self, thread, *, through=0, resolved=None):
+        # Coalesce bursts of read receipts before waking a sleeping phone.
+        clear = self._clears.setdefault(thread, {"thread": thread, "through": 0, "resolved": [],
+                                                 "due": time.monotonic() + 4})
+        clear["through"] = max(through, clear["through"])
+        if resolved is not None and resolved not in clear["resolved"]:
+            clear["resolved"].append(resolved)
+
+    def flush_clears(self):
+        with self.lock:
+            for thread, clear in list(self._clears.items()):
+                if clear["due"] <= time.monotonic():
+                    del self._clears[thread]
+                    del clear["due"]
+                    if self.push_tokens():
+                        self.on_alert({"thread": thread, "clear": clear})
 
     def resolve_thread(self, thread) -> int:
         """A conversation the core addresses. A Telegram-era topic that nothing
@@ -1070,6 +1092,7 @@ class Store:
         """A turn ended. If its answer went out as narration only, notify for
         the end of the turn as a reply would."""
         with self.lock:
+            self._notified_turns.discard((thread, turn))
             self.turn_done[turn] = state
             self._event({"type": "turn", "thread": thread, "turn": turn, "state": state}, persist=True)
             self._event({"type": "tools", "thread": thread, "turn": turn}, persist=False)
@@ -1093,6 +1116,8 @@ class Store:
         with self.lock:
             out = {"type": "turn_event", "thread": thread, "turn": ev.get("turn"), "event": ev["type"],
                    "data": ev.get("data") or {}, "at": ev.get("at") or time.time()}
+            if ev["type"] == "request.resolved" and isinstance(out["data"].get("message"), int):
+                self._queue_clear(thread, resolved=out["data"]["message"])
             seq = self._event(out, persist=False)
             out["seq"] = seq
             if private or self.is_private(thread):
@@ -1320,7 +1345,10 @@ class Store:
 
     def _alert_for(self, m: dict, private: bool, *, edit: bool, old_kind=None) -> dict | None:
         topic = self.db.execute("SELECT name, notify FROM topics WHERE thread=?", (m["thread"],)).fetchone()
-        if not topic or not should_notify(m["kind"], topic["notify"], self.settings()["notify"],
+        defaults = self.settings()["notify"]
+        if self.phone_interim and not self._meta("notify_defaults"):
+            defaults["interim"] = True
+        if not topic or not should_notify(m["kind"], topic["notify"], defaults,
                                           edit=edit, old_kind=old_kind):
             return None
         if private:
@@ -1328,7 +1356,12 @@ class Store:
         else:
             body = preview(m["plain"] or self._files_preview(m["files"]) or "New message", 180)
         badge = self.db.execute("SELECT coalesce(sum(unread),0) FROM topics WHERE archived=0").fetchone()[0]
-        return {"title": topic["name"], "body": body, "thread": m["thread"], "badge": badge,
+        quiet = False
+        if m["turn"] and m["kind"] in ("progress", "interim"):
+            key = (m["thread"], m["turn"])
+            quiet = key in self._notified_turns
+            self._notified_turns.add(key)
+        return {"kind": m["kind"], "quiet": quiet, "title": topic["name"], "body": body, "thread": m["thread"], "badge": badge,
                 "info": {"chat_id": api_chat(self.chat_id), "thread_id": m["thread"], "message_id": m["id"]}}
 
     # ------------------------------------------------------------- push tokens
