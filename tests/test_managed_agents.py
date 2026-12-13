@@ -1,0 +1,196 @@
+"""Real conversation lifecycle with deterministic engine boundaries and no network."""
+from types import SimpleNamespace as Args
+from unittest import mock
+
+from test_surfaces_e2e import Fixture, KEY, ADDRESS
+from herald import agents, capacity, config, think
+from herald.conversation import core, workers
+
+
+class Managed(Fixture):
+    def setUp(self):
+        super().setUp()
+        engines = mock.patch.object(config, "enabled_engines", return_value=["claude", "kiro", "codex"])
+        engines.start()
+        self.addCleanup(engines.stop)
+        catalog = mock.patch.object(think, "available_models", return_value=[dict(model="exact", efforts=["high"])])
+        catalog.start()
+        self.addCleanup(catalog.stop)
+        self.ts = core.thread_state(self.state, KEY)
+        self.ts.update(agent_generation="g", engine="codex", session_id="original")
+        self.ctx = dict(topic=KEY, generation="g", address=ADDRESS.to_dict(), turn="t")
+
+    def launch(self, name="review", engine="claude", write=False, ctx=None):
+        args = Args(engine=engine, model="exact", effort="high", name=name, key=None, cwd=".",
+                    write=write, brief="review changes", brief_file=None)
+        return agents.start(ctx or self.ctx, args)
+
+    def rows(self):
+        return [dict(r) for r in self.con.execute("SELECT * FROM agent_jobs")]
+
+    def test_delivery_matrix(self):
+        for parent in config.enabled_engines():
+            for child in config.enabled_engines():
+                with self.subTest(parent=parent, child=child):
+                    self.ts.update(engine=parent, session_id="original")
+                    calls = []
+                    def engine(prompt, **kw):
+                        ctx = think.agent_scope.get()
+                        calls.append(kw["engine"])
+                        if ctx.get("worker"):
+                            self.assertEqual((kw["model"], kw["effort"]), ("exact", "high"))
+                            self.assertEqual(kw["permission_mode"], "plan")
+                            kw["on_progress"](think.Progress("session", "child"))
+                            return think.Result(ok=True, text="worker evidence", session_id="child")
+                        if "Internal worker reports" in prompt:
+                            self.assertIn("worker evidence", prompt)
+                            self.assertIn("No new user message", prompt)
+                            self.assertEqual(kw["resume"], "original")
+                            agents.operate(ctx, Args(operation="ack", ids=[self.rows()[-1]["id"]]))
+                        elif "launch now" in prompt:
+                            self.launch(parent + child, child, ctx=ctx)
+                            agents.operate(ctx, Args(operation="yield", checkpoint="merge evidence"))
+                        return think.Result(ok=True, text="handled", session_id="original")
+                    with mock.patch.object(think, "think", engine):
+                        self.say("launch now")
+                        job = workers.claim(self.con, 1)
+                        self.say("follow up", mid=22)
+                        workers.run(job)
+                        workers.recover(self.con)
+                        workers.deliver(self.state, [self.rows()[-1]])
+                        workers.deliver(self.state, [self.rows()[-1]])
+                    self.assertEqual(calls, [parent, parent, child, parent])
+                    self.assertIsNotNone(self.rows()[-1]["acknowledged"])
+                    self.assertEqual(self.rows()[-1]["session"], "child")
+
+    def test_idempotence_and_conflicting_writers(self):
+        job = self.launch(write=True)
+        self.assertEqual(self.launch(write=True)["id"], job["id"])
+        self.launch("other", write=True)
+        self.assertEqual(workers.claim(self.con, 2)["id"], job["id"])
+        self.assertIsNone(workers.claim(self.con, 2))
+        workers.recover(self.con)
+        self.assertEqual(self.rows()[0]["state"], "lost")
+        self.assertNotEqual(workers.claim(self.con, 2)["id"], job["id"])
+
+    def test_cancel_and_topic_reset(self):
+        a = self.launch()
+        b = self.launch("another")
+        workers.claim(self.con, 2)
+        agents.operate(self.ctx, Args(operation="cancel", id=b["id"]))
+        self.say("/new")
+        workers.finish(a["id"], "done", "late report")
+        workers.deliver(self.state, self.rows())
+        self.assertFalse(self.thinks)
+        self.assertTrue(all(r["state"] == "cancelled" and r["suppressed"] for r in self.rows()))
+
+    def test_steer_race_and_batch(self):
+        for name in ("one", "two"):
+            workers.finish(self.launch(name)["id"], "done", name)
+        with core._lock_for(KEY), mock.patch.object(think, "steering_target", return_value=object()), \
+                mock.patch.object(think, "steer", return_value=False):
+            workers.deliver(self.state, self.rows())
+        self.assertTrue(all(not r["offered"] for r in self.rows()))
+        workers.deliver(self.state, self.rows())
+        self.assertEqual(len(self.thinks), 1)
+        for r in self.rows():
+            self.assertIn(r["id"], self.thinks[0]["prompt"])
+            self.assertIsNone(r["acknowledged"])
+
+    def test_accepted_steer_is_not_ack(self):
+        workers.finish(self.launch()["id"], "quota", "partial")
+        with core._lock_for(KEY), mock.patch.object(think, "steering_target", return_value=object()), \
+                mock.patch.object(think, "steer", return_value=True):
+            workers.deliver(self.state, self.rows())
+        self.assertEqual(self.rows()[0]["deliveries"], 1)
+        self.assertIsNone(self.rows()[0]["acknowledged"])
+        workers.recover(self.con)
+        self.assertIsNone(self.rows()[0]["offered"])
+
+    def test_scope_and_validation(self):
+        job = self.launch()
+        with self.assertRaises(ValueError):
+            agents.operate(dict(self.ctx, generation="elsewhere"), Args(operation="result", id=job["id"]))
+        with self.assertRaises(ValueError):
+            agents.resolve("claude", "exact", "max")
+        with self.assertRaises(ValueError):
+            agents.resolve("codex", "missing", "high")
+        core._ingress_private.add(KEY)
+        workers.finish(job["id"], "done", "secret")
+        workers.deliver(self.state, self.rows())
+        self.assertFalse(self.thinks)
+
+    def test_reset_pressure(self):
+        self.assertGreater(capacity.urgency([(85, 300)], now=0), capacity.urgency([(20, 18000)], now=0))
+        self.assertLess(capacity.urgency([(10, 300), (100, 10000)], now=0), 0)
+        self.assertLess(capacity.urgency([(92, 300)], reserved=9, now=0), 0)
+
+    def test_supervisor_steers_and_finishes_card_after_parent_exit(self):
+        job = self.launch()
+        agents.operate(self.ctx, Args(operation="steer", id=job["id"], message="new constraint"))
+        supervisor = workers.Supervisor(self.state)
+        supervisor.tick(self.con)
+        supervisor.running[job["id"]].join(3)
+        self.assertIn("new constraint", self.thinks[0]["prompt"])
+        with self.con:
+            self.con.execute("UPDATE agent_jobs SET finished=finished-1")
+        supervisor.tick(self.con)
+        supervisor.delivering[KEY].join(3)
+        self.assertIn("agent.started", self.types())
+        self.assertIn("agent.finished", self.types())
+        self.assertEqual(self.rows()[0]["deliveries"], 1)
+        self.assertIn("Internal worker reports", self.thinks[-1]["prompt"])
+
+    def test_queued_device_conflict_then_release(self):
+        job = self.launch(write=True)
+        with self.con:
+            self.con.execute("UPDATE agent_jobs SET device='machine'")
+        with mock.patch.object(workers.devices, "claim", return_value=(None, ["busy"])):
+            self.assertIsNone(workers.claim(self.con, 1))
+        with mock.patch.object(workers.devices, "claim", return_value=({"id": "lease"}, [])), \
+                mock.patch.object(workers.devices, "release") as release:
+            workers.run(workers.claim(self.con, 1))
+            release.assert_called_once_with("lease")
+        self.assertEqual(self.rows()[0]["id"], job["id"])
+
+    def test_quota_does_not_retry_worker_or_interrupt_parent_limit_choice(self):
+        job = self.launch()
+        with mock.patch.object(think, "think", return_value=think.Result(
+                ok=False, rate_limited=True, error="quota", text="partial")) as launch:
+            workers.run(workers.claim(self.con, 1))
+        self.assertEqual(self.rows()[0]["state"], "quota")
+        self.assertIn("partial", self.rows()[0]["report"])
+        self.assertEqual(launch.call_count, 1)
+        self.ts["limit_choice"] = {"waiting": True}
+        workers.deliver(self.state, self.rows())
+        self.assertFalse(self.thinks)
+        self.assertIn("limit_choice", self.ts)
+        self.assertEqual(self.rows()[0]["id"], job["id"])
+
+    def test_expiring_account_beats_lower_used_later_account(self):
+        import time
+        from herald import codex_accounts as ca
+        now = time.time()
+        def row(name, pct, seconds):
+            return dict(name=name, email=name, plan="plus", sampled_at=now, windows=[
+                dict(used_percent=pct, resets_at=now+seconds, window_minutes=300)])
+        rows = [row("later", 5, 17000), row("sooner", 80, 600), row("full", 100, 80)]
+        with mock.patch.object(ca, "enabled", return_value=True), \
+                mock.patch.object(ca, "configured", return_value=rows), \
+                mock.patch.object(ca, "accounts", return_value=rows):
+            self.assertEqual(ca.select()["name"], "sooner")
+            rows[1]["sampled_at"] -= 500
+            self.assertEqual(ca.select()["name"], "later")
+
+    def test_auto_uses_fresh_verified_windows(self):
+        import time
+        now = time.time()
+        def snapshot(con, kind, engine):
+            if kind == "status":
+                return {"ok": True}
+            return dict(sampled_at=now, windows=[dict(used_percent=40,
+                        resets_at=now+{"codex": 1400, "claude": 200, "kiro": 100}[engine])])
+        with mock.patch.object(agents.usage, "_saved", snapshot):
+            self.assertEqual(agents.select_engine(), "claude")
+            with self.assertRaises(ValueError):
+                agents.resolve("auto", "exact", None)

@@ -16,6 +16,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
+from . import capacity as quotas
 from . import config
 
 
@@ -169,13 +170,15 @@ def select(session=None, preferred=None):
         row = sample(matches[0])
         if pressure(row) is None:
             raise AccountError('Cannot verify the owning Codex account: ' + (row.get('error') or 'usage unavailable'))
+        if preferred and not session and pressure(row) >= 100:
+            raise AccountError("The selected Codex account has reached its limit")
         if session and owner is None:
             bind(session, row)
         if (session and pressure(row) >= 100
                 and config.get('engines.codex.accounts.switching_enabled', False)):
             ready = [r for r in accounts() if pressure(r) is not None and pressure(r) < 100]
             if ready:
-                target_row = min(ready, key=lambda r: pressure(r))
+                target_row = min(ready, key=lambda r: (-quotas.rank(quotas.codex(r)), pressure(r)))
                 switch(session, identity(row), target_row)
                 return target_row
         return row
@@ -183,8 +186,8 @@ def select(session=None, preferred=None):
     ready = [r for r in rows if pressure(r) is not None and pressure(r) < 100]
     if not ready:
         raise AccountError('No Codex account has verified subscription capacity; check herald usage codex')
-    # Prefer the least-used short window, then the least-used weekly window.
-    return min(ready, key=lambda r: tuple(w['used_percent'] for w in sorted(r['windows'], key=lambda w: w['window_minutes'])))
+    # Use expiring room first, then the least-used short and weekly windows.
+    return min(ready, key=lambda r: (-quotas.rank(quotas.codex(r)),) + tuple(w['used_percent'] for w in sorted(r['windows'], key=lambda w: w['window_minutes'])))
 
 
 def snapshot(session=None, *, cached_only=False):

@@ -41,9 +41,10 @@ def _start(surface, state) -> None:
 #: Migrations the daemon applies itself before it starts, because without them
 #: it would lose something: 0015 moves replies still queued for Telegram by an
 #: older version into the surface outbox, which is the only outbox it drains.
+#: 0016 prepares the worker queue before recovery.
 #: `herald update` runs every migration; this covers an install updated by
 #: other means (a git pull and a restart).
-OWN_MIGRATIONS = ("0015_surface_outbox_and_log",)
+OWN_MIGRATIONS = ("0015_surface_outbox_and_log", "0016_agent_jobs")
 
 
 def adopt_migrations() -> list[str]:
@@ -120,6 +121,9 @@ def run() -> int:
     threading.Thread(target=core._retry_deliveries, args=([s.name for s in running],), daemon=True).start()
     threading.Thread(target=core._refresh_topic_names, args=(state,), daemon=True).start()
     core._recover_turns(state)
+    if config.get("engines.delegation.enabled", True):
+        from .workers import Supervisor
+        threading.Thread(target=Supervisor(state).serve, name="managed-workers", daemon=True).start()
     threading.Thread(target=core._approval_answers, args=(state,), daemon=True).start()
     for surface in running:
         _start(surface, state)

@@ -13,6 +13,7 @@ import subprocess
 import time
 from contextlib import contextmanager
 
+from . import capacity as quotas
 from . import config
 
 
@@ -251,7 +252,9 @@ def switch_plan(con, ts, *, hard=False):
     if not choices:
         result['reason'] = 'No other account has verified room for the cold resume plus a continuation reserve.'
         return result
-    pct, target, available, drift = min(choices, key=lambda item: (item[0], item[1]['number']))
+    pct, target, available, drift = min(choices, key=lambda item: (
+        -quotas.rank(quotas.claude(item[1], model, reserved(item[1], session=ts.get('session_id')))),
+        item[0], item[1]['number']))
     result['candidate'] = dict(budget, source={k:source[k] for k in ('email','organizationUuid')},
                                target={k:target[k] for k in ('email','organizationUuid')},
                                target_label=target.get('alias') or target['email'], source_pressure=current,
@@ -366,18 +369,14 @@ def select(resume: str | None, model: str | None, *, preferred: dict | None = No
     if not candidates:
         raise AccountError("No Claude subscription has verified capacity for a new conversation; check herald usage claude")
     preferred_plan = config.get("engines.claude.accounts.preferred_plan")
-    if preferred_plan:
-        candidates = [(pct, row) for pct, row in candidates
-                      if row["plan"].get("label") == preferred_plan] or candidates
-    # New conversations have no established conversation cache to preserve.
-    # Give each the most absolute five-hour room: percentages scaled by plan
-    # size, so equal plans balance and a Max plan carries most new work
-    # until its remaining room falls to a smaller plan's. Weekly room must
-    # exist on both.
+    # A plan preference breaks ties after reset pressure. Cold moves
+    # still need to pass all existing budget and cooldown checks.
     def room(item):
         five = float(((item[1].get("usage") or {}).get("fiveHour") or {}).get("pct", 0))
         return capacity(item[1]) * (100 - five - reserved(item[1], session=resume))
     return target(min(candidates, key=lambda item: (
+        -quotas.rank(quotas.claude(item[1], model, reserved(item[1], session=resume))),
+        bool(preferred_plan and item[1]["plan"].get("label") != preferred_plan),
         -room(item), item[0], not item[1].get("active", False), item[1]["number"]))[1])
 
 

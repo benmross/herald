@@ -123,9 +123,10 @@ class Upgrade(unittest.TestCase):
 
     def test_migrations_move_queued_replies_and_label_the_log(self):
         notes = self.migrate()
-        self.assertEqual(sorted(n[:4] for n in notes), ["0014", "0015"])
+        self.assertEqual(sorted(n[:4] for n in notes), ["0014", "0015", "0016"])
         self.assertIn("2 queued Telegram replies moved", notes["0015_surface_outbox_and_log"])
         with db.session() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM agent_jobs").fetchone()[0], 0)
             jobs = con.execute("SELECT surface, op, topic, state, payload FROM outbox ORDER BY id").fetchall()
             old = [r[0] for r in con.execute("SELECT state FROM telegram_outbox ORDER BY id")]
             log = con.execute("SELECT surface FROM telegram_log").fetchall()
@@ -139,7 +140,7 @@ class Upgrade(unittest.TestCase):
     def test_the_daemon_applies_the_outbox_migration_itself(self):
         from herald.conversation import daemon
         done = daemon.adopt_migrations()
-        self.assertEqual([d.split(":")[0] for d in done], ["0015_surface_outbox_and_log"])
+        self.assertEqual([d.split(":")[0] for d in done], ["0015_surface_outbox_and_log", "0016_agent_jobs"])
         self.assertEqual([n for n, _ in migrations.pending()], ["0014_durable_approval_answers"],
                          "only the migration it needs; herald update runs the rest")
 

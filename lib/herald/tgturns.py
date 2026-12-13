@@ -111,6 +111,10 @@ def answer(root: str, result: dict, snapshot: dict) -> None:
 
 def finish_in(con, root: str, *, paused: bool = False) -> None:
     """Commit in the same transaction as queuing the answer, before network I/O."""
+    if not paused:
+        con.execute("""UPDATE agent_jobs SET acknowledged=? WHERE reviewed=? AND acknowledged IS NULL
+                       AND EXISTS (SELECT 1 FROM telegram_turns WHERE id=? AND json_extract(answer,'$.ok')=1)""",
+                    (time.time(), root, root))
     con.execute("""UPDATE telegram_turns SET status=?,payload='{}',answer=NULL,
         updated_at=? WHERE (id=? OR parent_id=?) AND status!='done'""",
                 ('paused' if paused else 'done', time.time(), root, root))

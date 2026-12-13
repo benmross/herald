@@ -279,6 +279,20 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 CREATE INDEX IF NOT EXISTS idx_notif_ts ON notifications (ts DESC);
 
+-- One row owns the assignment and the report pending parent acknowledgement.
+CREATE TABLE IF NOT EXISTS agent_jobs (
+    id TEXT PRIMARY KEY, topic TEXT NOT NULL, generation TEXT NOT NULL,
+    address TEXT, parent_turn TEXT NOT NULL, assignment TEXT NOT NULL,
+    name TEXT NOT NULL, brief TEXT NOT NULL, cwd TEXT NOT NULL, writable INTEGER NOT NULL, device TEXT,
+    engine TEXT NOT NULL, model TEXT, effort TEXT NOT NULL, account TEXT, session TEXT,
+    state TEXT NOT NULL DEFAULT 'queued', created REAL NOT NULL, started REAL,
+    heartbeat REAL, finished REAL, report TEXT, checkpoint TEXT, steering TEXT,
+    attempt INTEGER DEFAULT 0, suppressed INTEGER DEFAULT 0, offered REAL,
+    deliveries INTEGER DEFAULT 0, reviewed TEXT, acknowledged REAL, card TEXT, alerted REAL,
+    UNIQUE(topic, generation, assignment)
+);
+CREATE INDEX IF NOT EXISTS agent_queue ON agent_jobs(state, created);
+CREATE INDEX IF NOT EXISTS agent_inbox ON agent_jobs(topic, generation, acknowledged);
 -- Completed replies and terminal progress edits awaiting Telegram recovery.
 -- Private conversations never enter this table.
 CREATE TABLE IF NOT EXISTS telegram_turns (

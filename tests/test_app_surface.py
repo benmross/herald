@@ -531,6 +531,10 @@ class OtherProcesses(Harness):
         self.assertEqual(self.store.message(fref.id)["plain"], "here")
 
     def test_send_while_the_daemon_is_down_is_announced_later(self):
+        # The daemon is supposed to be down. Its one-second sweep can
+        # otherwise announce the message before the test opens the stream.
+        announce = self.store.announce_pending
+        self.enterContext(mock.patch.object(self.store, "announce_pending", return_value=0))
         self.surface._control.shutdown()
         self.surface._control.server_close()
         (self.dir / appmod.SOCKET).unlink()
@@ -539,11 +543,11 @@ class OtherProcesses(Harness):
         self.assertEqual(self.store.message(ref.id)["plain"], "while down")
         boot = self.app("GET", "/v1/bootstrap")[1]
         events = self.stream(boot["seq"])
-        self.assertEqual(self.store.announce_pending(), 1)
+        self.assertEqual(announce(), 1)
         self.wait_for(events, "message", pred=lambda e: e["message"]["id"] == ref.id)
         self.wait_alerts(1)
         self.assertEqual(self.alerts[0]["body"], "while down")
-        self.assertEqual(self.store.announce_pending(), 0)
+        self.assertEqual(announce(), 0)
         # Ids from both writers never collide.
         mine = self.surface.send(other.unprompted_address(), Outbound(markdown="mine"))[0]
         self.assertGreater(mine.id, ref.id)

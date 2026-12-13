@@ -1,0 +1,25 @@
+---
+name: herald-agents
+description: Delegate independent work through Herald, choose model and effort, and recover worker reports.
+---
+
+Use only when the task and host allow delegation. Keep small or tightly
+coupled changes local. Read the full help for each unfamiliar operation.
+Use `herald agent models` for enabled choices. Choose an explicit engine,
+model and effort for specialized tasks. Use `--engine auto` when any enabled
+provider can do the assignment. Herald picks a login. Never change providers
+to retry a failed worker without authorization.
+
+Give each worker a unique name, scope, evidence to return and stopping point.
+Use a stable --key across recovery. Prefer read-only. Give writers separate
+working directories and respect device claims. Do not duplicate assignments
+with native tools. Keep approval, integration, verification and delivery with
+the parent.
+
+In chat, work independently until blocked, then save the objective, outstanding
+results and next steps with `herald agent yield 'checkpoint'`. End the turn
+with a progress update. Follow-ups can resume you. Reports arrive automatically.
+Read long reports with `herald agent result ID`. Check evidence and partial
+writes, then run `herald agent ack ID [ID ...]`. Use status, steer and cancel
+for intervention. A terminal has an inbox only and requires a running surfaces
+daemon as described in `docs/delegation.md`.

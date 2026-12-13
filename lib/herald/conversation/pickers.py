@@ -159,6 +159,7 @@ def _move_to_app(state: dict, key: str, inbound: Inbound, ts: dict, pv, raw_name
         c.send(address, "I'm still working on this topic. Wait for the reply or /stop, then send /app.")
         return
     name = rcresume.app_name(raw_name, tgtopics.base_name(ts.get("topic_name") or "") or f"telegram-{key}")
+    c.agents.abandon(key, ts)
     tgturns.cancel(key)
     turns = ts.get("turns", 0)
     moved = dict(ts.get("moved_to_app") or {})

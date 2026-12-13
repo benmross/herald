@@ -744,7 +744,8 @@ class AppSurface(Surface):
             (e["turn"] for e in reversed(events) if e["event"].startswith("agent.")), None)
         agents: dict = {}
         for e in events:
-            if not e["event"].startswith("agent.") or e["turn"] != last_turn:
+            if not e["event"].startswith("agent.") or e["turn"] != last_turn and not str(
+                    e["data"].get("id")).startswith("managed-"):
                 continue
             a = agents.setdefault(e["data"].get("id"), {"id": e["data"].get("id"), "description": "",
                                                         "state": "running"})
@@ -752,6 +753,8 @@ class AppSurface(Surface):
                 a["description"] = e["data"].get("description") or a["description"]
             else:
                 a["state"] = e["data"].get("state") or "done"
+                if e["turn"] != last_turn:
+                    agents.pop(e["data"].get("id"), None)
         return {**info, "requests": requests, "outputs": outputs[-200:], "todos": todos,
                 "agents": list(agents.values()), "queued": store.queued(thread),
                 "private": bool(info.get("private")) or store.is_private(thread)}

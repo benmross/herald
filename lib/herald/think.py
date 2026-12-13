@@ -45,6 +45,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextvars import ContextVar
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -72,6 +73,8 @@ ENGINES = config.ENGINE_NAMES
 # where an oversized prompt is staged, and whether the run is booked at all.
 # `think()` runs each engine in the thread that called it, so the value set
 # there is the one every helper below sees.
+# Per-invocation scope. Never leak one conversation to a concurrent engine.
+agent_scope = ContextVar("agent_scope", default=None)
 _private = threading.local()
 
 
@@ -116,6 +119,8 @@ def _spawn(engine: str, cmd: list[str], **kwargs) -> subprocess.Popen:
         env.pop(name, None)
     # Opaque invocation correlation for additional context lookups. Never a
     # user prompt or topic name; private retrievals never persist measurements.
+    if agent_scope.get():
+        env["HERALD_AGENT_SCOPE"] = json.dumps(agent_scope.get())
     env['HERALD_RETRIEVAL_TURN'] = uuid.uuid4().hex
     # Which conversation this run answers, so `herald notify --file` and
     # `herald quiz` can land in it exactly instead of guessing from whichever
@@ -1352,6 +1357,8 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
         cmd += ["--tools", "", "--strict-mcp-config", "--setting-sources", "",
                 "--disable-slash-commands", "--no-session-persistence",
                 "--system-prompt", "Reply with one word."]
+    elif (agent_scope.get() or {}).get("readonly"):
+        cmd += ["--tools", "Read,Glob,Grep", "--strict-mcp-config", "--disable-slash-commands"]
     elif profile_args:
         cmd += profile_args
     if model:

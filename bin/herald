@@ -383,6 +383,9 @@ def cmd_restart(args) -> int:
 
 def cmd_think(args) -> int:
     if args.background or args.exec_cmd:
+        if args.engine not in (None, "claude") or args.private:
+            print("This launcher requires non-private Claude. Use herald agent start for managed work.", file=sys.stderr)
+            return 2
         # A watchable session the caller does not wait for: see launch_background.
         prompt = args.prompt or ("" if args.exec_cmd else sys.stdin.read())
         try:
@@ -3548,6 +3551,8 @@ def main() -> int:
                          "killing it -- see cmd_restart")
     rs.set_defaults(fn=cmd_restart)
 
+    from herald import agents
+    agents.register(sub)
     t = sub.add_parser("think", help="one metered agent invocation")
     t.add_argument("prompt", nargs="?")
     t.add_argument("--label", default="ask")

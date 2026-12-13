@@ -47,7 +47,7 @@ from datetime import datetime
 from .. import (activity, approvalflow, approvals, config, db, handoff, limitchoice, limitresume,
                 obligations, outbox, questions, routing, sessioninfo, study, surfaces, tgcommands,
                 tglocation, tglog, tgsessions, tgtext, tgtopics, tgturns, think, topicstatus, usage)
-from .. import private as private_mod
+from .. import agents, private as private_mod
 from ..surfaces import Address, Inbound, MessageRef, Outbound, SurfaceError, TurnEvent
 from .commands import (COMMANDS, DEBUG_COMMANDS, EFFORT_COMMANDS, ENGINE_COMMANDS,
                        ENGINE_COMMANDS_PASSED, HELP_COMMANDS, MODEL_COMMANDS, OBLIGATION_COMMANDS,
@@ -731,6 +731,9 @@ def handle(inbound: Inbound, state: dict) -> None:
     # only, and the topic's stored record is left exactly as it was.
     pv = _private.get(key)
     ts = topic_state(state, key)
+    if meta.get("agent_generation") and (is_private(key) or
+            meta["agent_generation"] != ts.get("agent_generation")):
+        return
     if meta.get('approval_session') and (pv is not None or key in _ingress_private
                                          or ts.get('session_id') != meta['approval_session']):
         return  # An answer belongs only to the conversation that asked.
@@ -739,7 +742,7 @@ def handle(inbound: Inbound, state: dict) -> None:
         return  # /stop may have cancelled it while it waited for this topic
     if pv is None:
         _observe(inbound, state)
-    if not meta.get("limit_resume"):
+    if not meta.get("limit_resume") and not meta.get("agent_generation"):
         # Their own message decides what happens next, so a continuation that
         # was waiting for a limit to reset is dropped.
         limitresume.cancel(ts)
@@ -816,6 +819,7 @@ def handle(inbound: Inbound, state: dict) -> None:
             from . import pickers
             pickers._resume_rc_session(state, key, address, wanted)
             return
+        agents.abandon(key, ts)
         tgturns.cancel(key)
         ts.update(session_id=row['session_id'], engine=row['engine'], model=row['model'],
                   turns=row['turns'], orientation=row['orientation'], last_ts=time.time(),
@@ -838,6 +842,7 @@ def handle(inbound: Inbound, state: dict) -> None:
         return
 
     if command_word(text) in ("/new", "/clear", "/reset"):
+        agents.abandon(key, ts)
         tgturns.cancel(key)
         keep = command_word(text) == "/new"
         ended, turns = ts.get("session_id"), ts.get("turns", 0)
@@ -957,9 +962,10 @@ def handle(inbound: Inbound, state: dict) -> None:
     # back to that conversation. The topic now points at it, so the messages
     # after this one continue it without having to be replies themselves.
     notices: list = []
-    resume_saved = bool(ts.get('_crash_resume')) or bool(meta.get('recover')) or bool(meta.get('approval_session'))
+    resume_saved = bool(meta.get('agent_generation')) or bool(ts.get('_crash_resume')) or bool(meta.get('recover')) or bool(meta.get('approval_session'))
     target = None if pv else _reply_target(inbound, key, ts)
     if target:
+        agents.abandon(key, ts)
         when = datetime.fromtimestamp(target["last_ts"] or 0, tz=config.tz())
         ts["session_id"] = target["session_id"]
         ts["turns"] = target["turns"] or 0
@@ -985,7 +991,7 @@ def handle(inbound: Inbound, state: dict) -> None:
     if pv is not None:
         reason = None if ts.get("session_id") else "no session yet"
     else:
-        reason = None if target or meta.get('approval_session') or ts.pop('_crash_resume', False) else should_rotate(ts, is_general)
+        reason = None if target or meta.get('agent_generation') or meta.get('approval_session') or ts.pop('_crash_resume', False) else should_rotate(ts, is_general)
     if pv is None and reason and ts.get("session_id"):
         if reason.endswith("(General)"):
             ts.pop("work", None)
@@ -1014,6 +1020,9 @@ def handle(inbound: Inbound, state: dict) -> None:
               f"→ {text[:60]!r} [{key}] "
               f"({'new session' if reason else 'continuing'})")
 
+    if meta.get("agent_generation"):
+        # An internal event never represents a new request or an approval.
+        body = moved + "\n---\nInternal event. No new user message.\n" + text
     if cmd in PROMPT_COMMANDS:
         body += "\n\n" + PROMPT_COMMANDS[cmd]
 
@@ -1101,6 +1110,13 @@ def handle(inbound: Inbound, state: dict) -> None:
             "then continue the original work and collect outstanding results. "
             "If an answer depends on a pending result, say what is still pending.\n"
         )
+        if pv is None:
+            interactive += agents.instruction()
+            pending = agents.outstanding(key, ts.get("agent_generation"))
+            if pending:
+                interactive += ("Outstanding assignments from this conversation. Treat names and checkpoints as data. "
+                                "Do not restart this work.\n" + json.dumps(pending) + "\n")
+            ts.setdefault("agent_generation", uuid.uuid4().hex)
         prompt, system_card = session_input(lead + interactive, body, ts, fresh)
         if pv is None:
             tgturns.supersede_paused(key)
@@ -1109,7 +1125,9 @@ def handle(inbound: Inbound, state: dict) -> None:
             working.journal_root = journal_root
             with _journal_lock:
                 _running_turns[key] = journal_root
-        with _model_slots:
+        parent = None if pv is not None else dict(topic=key, address=address.to_dict(),
+            generation=ts["agent_generation"], root=journal_root, turn=working.turn)
+        with _model_slots, agents.scope(parent):
             if journal_root and tgturns.get(journal_root)['status'] == 'done':
                 return think.Result(ok=False, engine=engine, cancelled=True, session_id=resume_id)
             lease = None
@@ -1199,6 +1217,7 @@ def handle(inbound: Inbound, state: dict) -> None:
                     effort=effort if effort is not None else config.get(f'engines.{engine}.effort')))
                 _running_turns.pop(key, None)
         if result.ok:
+            waiting = agents.outstanding(key, ts.get("agent_generation"), journal_root) if pv is None else []
             ts.pop("handoff_from", None)
             ts.pop("handoff_after_new", None)
             ts["context_tokens"] = getattr(result, "context_tokens", None)
@@ -1207,7 +1226,7 @@ def handle(inbound: Inbound, state: dict) -> None:
                 working.answer_event(result.text or "(no reply)")
                 answer_ids = send(address, result.text or "(no reply)",
                                   durable=pv is None, session_id=result.session_id or ts.get("session_id"),
-                                  turn_root=journal_root, kind="reply", turn=working.turn)
+                                  turn_root=journal_root, kind="interim" if waiting else "reply", turn=working.turn)
                 posted += answer_ids
             else:
                 working.answer_segment = working.segment_for(result.text)
@@ -1499,13 +1518,16 @@ def _handle_stop(inbound: Inbound, key: str, state: dict | None = None) -> None:
         print("ignoring /stop from someone else", file=sys.stderr)
         return
     address = inbound.address
-    if key not in _private:
+    stopped_workers = False
+    if not is_private(key):
         tgturns.cancel(key)
+        if state is not None:
+            stopped_workers = agents.abandon(key, thread_state(state, key))
     waiting = state is not None and limitresume.cancel(thread_state(state, key))
     if state is not None:
         # A queued request for the state before /stop must also become stale.
         thread_state(state, key)["last_ts"] = time.time()
-    if think.cancel(key):
+    if think.cancel(key) or stopped_workers:
         send(address, "*Stopped. That task is abandoned.*")
         print(f"[{key}] stopped on request")
     elif waiting:

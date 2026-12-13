@@ -516,9 +516,14 @@ provider for cycles without an explicit engine. In a forum's General topic,
 `telegram.general_codex_model` and `telegram.general_codex_effort` supply
 missing Codex choices. Other topics retain the provider defaults.
 `engines.codex.default_subagent_model` and `default_subagent_reasoning_effort`
-set native Codex worker defaults. `engines.claude.accounts.preferred_plan`
-prefers an eligible plan label for fresh work after explicit account choices.
+set native and managed Codex worker defaults. `engines.claude.accounts.preferred_plan`
+breaks ties between eligible plans after explicit choices and reset pressure.
 All these settings default to null.
+
+[Managed workers](delegation.md) use the same first-party engine adapters.
+The surfaces daemon owns the queue and delivers reports across turns.
+The job row remains pending until the reviewing parent's successful answer
+commits. Each provider keeps its own transport and account checks.
 
 Codex can optionally use multiple subscription logins through
 `lib/herald/codex_accounts.py`. Each login has a separate native credential

@@ -1,0 +1,77 @@
+"""Rank verified subscription windows for fresh work and eligible switches."""
+import contextlib
+import datetime as dt
+import threading
+import time
+
+from . import config
+
+
+def urgency(windows, *, reserved=0, now=None):
+    """Unused percentage points per hour left, including longer limits.
+
+    Cap short horizons at five minutes. A nearly exhausted overlapping
+    window can make an apparently large balance unusable.
+    """
+    now = time.time() if now is None else now
+    remaining = min(100 - used - reserved for used, _ in windows)
+    if remaining <= 0:
+        return -1
+    rate = max(((100 - used - reserved) / max((end - now) / 3600, 1/12)
+                for used, end in windows if end and end > now), default=0)
+    return rate * min(1, remaining / 5)
+
+
+def claude(row, model, reserved=0):
+    from . import claude_accounts as ca
+    windows = [(float(w['pct']), dt.datetime.fromisoformat(w['resetsAt'].replace('Z', '+00:00')).timestamp()
+                if w.get('resetsAt') else None) for _, w in ca.windows(row, model)]
+    return urgency(windows, reserved=reserved) * ca.capacity(row) / share(row)
+
+
+def codex(row):
+    return urgency([(w['used_percent'], w['resets_at']) for w in row["windows"]]) / share(row)
+
+
+def rank(score):
+    # Outside an actual reset horizon keep the established plan / room rules.
+    return round(score, 2) if config.get('engines.optimize_resets', True) else 0
+
+
+# The surfaces daemon is the single owner of managed workers. Divide
+# projected consumption between concurrent workers until new samples arrive.
+
+lock = threading.RLock()
+_busy = {}
+
+
+def key_for(row):
+    return ("claude" if "organizationUuid" in row else "codex", row.get("email"))
+
+
+def share(row):
+    with lock:
+        return 1 + _busy.get(key_for(row), 0)
+
+
+@contextlib.contextmanager
+def allocate(engine, model):
+    from . import claude_accounts, codex_accounts
+    with lock:
+        row = None
+        options = {}
+        if engine == "claude" and claude_accounts.enabled():
+            row = claude_accounts.select(None, model)
+            options["claude_account_preference"] = claude_accounts.identity(row)
+        if engine == "codex" and codex_accounts.enabled():
+            row = codex_accounts.select()
+            options["codex_account_preference"] = codex_accounts.identity(row)
+        if row:
+            key = key_for(row)
+            _busy[key] = _busy.get(key, 0) + 1
+    try:
+        yield options
+    finally:
+        if row:
+            with lock:
+                _busy[key] -= 1
