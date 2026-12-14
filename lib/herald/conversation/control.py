@@ -95,6 +95,39 @@ def session_info(address: Address) -> dict:
             "todos": list(getattr(live, "todos", None) or []) if live is not None else None}
 
 
+def _account_count(engine: str) -> int:
+    try:
+        if engine == "codex":
+            from .. import codex_accounts
+            return len(codex_accounts.configured()) if codex_accounts.enabled() else 0
+        if engine == "claude":
+            from .. import claude_accounts
+            return len(claude_accounts.accounts(cached_only=True)) if claude_accounts.enabled() else 0
+    except Exception:  # noqa: BLE001 -- a sidebar label never fails a request
+        return 0
+    return 0
+
+
+def topic_runtimes(addresses: list) -> dict:
+    """Engine and, where the engine has several logins, the account each
+    conversation draws on, for the app's sidebar. Cheap: saved bindings and
+    cached readings only."""
+    c = _core()
+    counts: dict = {}
+    out = {}
+    for address in addresses:
+        ts, private = _topic(address.key)
+        engine = topicstatus.resolved(ts)[0]
+        item = {"engine": engine}
+        if not private:
+            if engine not in counts:
+                counts[engine] = _account_count(engine)
+            if counts[engine] > 1:
+                item["account"] = c._account_label(ts, engine)
+        out[address.key] = item
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------

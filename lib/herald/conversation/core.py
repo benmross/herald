@@ -1175,7 +1175,7 @@ def handle(inbound: Inbound, state: dict) -> None:
         posted: list = [*inbound.message_ids, *notices]
         with Working(address, surface=surface, private=pv is not None, turn=turn_id) as working:
             _live_turns[key] = working
-            working.emit("turn.started", by=list(inbound.message_ids), engine=engine, model=model,
+            working.emit("turn.started", by=[] if meta.get("herald_input") else list(inbound.message_ids), engine=engine, model=model,
                          effort=effort if effort is not None else config.get(f'engines.{engine}.effort'),
                          account=None if pv is not None or not surface.capabilities.events
                          else _account_label(ts, engine))
@@ -1381,12 +1381,15 @@ def _question_answer(row: dict, inbound: Inbound, state: dict) -> None:
         # cannot collect it, so then the topic is woken (questions.wait).
         send(address, f"Answer recorded: {answer_text}. The session that asked will pick it up.")
         return
-    send(address, f"Answer recorded: {answer_text}")
+    if not surface_of(address).capabilities.events:
+        # The app's card already shows the answer on itself.
+        send(address, f"Answer recorded: {answer_text}")
     text = f"Your question: {row['question']}\n\nMy answer: {answer_text}"
     if row["approval_id"]:
         text += (f"\nConsent receipt: {row['approval_id']}. "
                  "This grants only the described action; mandatory tool approvals still apply.")
-    followup = local_inbound(address, text)
+    # herald_input: Herald wrote this, so no surface shows it as the owner's.
+    followup = local_inbound(address, text, herald_input=True)
     followup.ref = MessageRef(address, row["message_id"])
     followup.uid = inbound.uid
     key = followup.key
@@ -1758,7 +1761,7 @@ def _try_steer(inbound: Inbound, key: str, state: dict | None = None) -> bool:
     live = _live_turns.get(key)
     surface = surface_of(address)
     if live is not None:
-        ids = list(inbound.message_ids)
+        ids = [] if meta.get("herald_input") else list(inbound.message_ids)
         live.emit("input.steered", message=ids, message_id=ids[0] if ids else None, step=live._steps,
                   after=snippet or "")
     if surface.capabilities.acknowledge_steer:
@@ -2438,6 +2441,10 @@ class Core:
     def context(self, address: Address) -> dict:
         from . import control
         return control.session_info(address)
+
+    def topic_runtimes(self, addresses: list) -> dict:
+        from . import control
+        return control.topic_runtimes(addresses)
 
     def control(self, address: Address, changes: dict) -> dict:
         from . import control

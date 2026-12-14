@@ -296,6 +296,22 @@ class AppSurface(Surface):
         # under it, and the store's own ids start above every Telegram id.
         return address.chat
 
+    def add_runtimes(self, topics: list) -> None:
+        """Each topic's engine and the account it draws on, from the core."""
+        core = self.core
+        if core is None or not hasattr(core, "topic_runtimes") or not topics:
+            return
+        try:
+            found = core.topic_runtimes([self._address(t["thread"]) for t in topics])
+        except Exception:  # noqa: BLE001 -- the sidebar still loads without it
+            return
+        for t in topics:
+            extra = found.get(self._address(t["thread"]).key) or {}
+            if extra.get("engine"):
+                t["engine"] = extra["engine"]
+            if extra.get("account"):
+                t["account"] = extra["account"]
+
     def is_private(self, key: str) -> bool:
         return bool(self.private(key))
 
