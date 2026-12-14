@@ -306,7 +306,14 @@ class AppSurface(Surface):
         except Exception:  # noqa: BLE001 -- the sidebar still loads without it
             return
         for t in topics:
-            extra = found.get(self._address(t["thread"]).key) or {}
+            key = self._address(t["thread"]).key
+            try:
+                # Authoritative now, so a device that was away does not show
+                # a finished conversation as working while it catches up.
+                t["running"] = bool(core.running(key))
+            except Exception:  # noqa: BLE001
+                pass
+            extra = found.get(key) or {}
             if extra.get("engine"):
                 t["engine"] = extra["engine"]
             if extra.get("account"):
