@@ -140,6 +140,12 @@ New:
   `{events, older}`: the newest N whole turns before `before` (or the newest
   of all), oldest first, and whether earlier events remain. A device with no
   cached history renders this first and pages back with `before`.
+- `GET /v1/builds` lists development builds on the over-the-air install page
+  (`ios.ota_dir`, served at `ios.ota_url`), newest first, each with
+  `{name, bundle, version, built, size, install}` where `install` is the
+  itms-services link the app opens to install it.
+- Alert pushes carry `content-available` so the app can catch up in the
+  background before the alert is opened.
 - Tool `input` and `output` text longer than 16,000 characters reaches
   clients cut, with a note of how much was left out; the database keeps it whole.
 - The stream carries each turn event as

@@ -44,6 +44,35 @@ def chat_db(root: Path):
     return pairing.connect(root)
 
 
+def dev_builds() -> list[dict]:
+    """Development builds on the over-the-air install page (`ios.ota_dir`,
+    served at `ios.ota_url`), newest first, each with the itms-services link
+    that installs it. The app opens that link itself, so installing needs no
+    Safari page, and iOS installs straight from the server without keeping a
+    copy of the package on the phone."""
+    from ... import config
+    import plistlib
+    base = str(config.get("ios.ota_url") or "").rstrip("/")
+    folder = Path(os.path.expanduser(str(config.get("ios.ota_dir") or "~/ota")))
+    if not base or not folder.is_dir():
+        return []
+    out = []
+    for manifest in folder.glob("*.plist"):
+        package = manifest.with_suffix(".ipa")
+        if not package.exists():
+            continue
+        try:
+            meta = plistlib.loads(manifest.read_bytes())["items"][0]["metadata"]
+        except (OSError, ValueError, KeyError, IndexError, plistlib.InvalidFileException):
+            continue
+        out.append({"name": meta.get("title") or manifest.stem, "bundle": meta.get("bundle-identifier"),
+                    "version": meta.get("bundle-version"), "built": package.stat().st_mtime,
+                    "size": package.stat().st_size,
+                    "install": "itms-services://?action=download-manifest&url="
+                               + urllib.parse.quote(f"{base}/{urllib.parse.quote(manifest.name)}", safe=":/")})
+    return sorted(out, key=lambda b: -b["built"])
+
+
 def authorize(root: Path, ip: str, token: str, devices: dict):
     """The device name for this source address and token, or None."""
     return pairing.authorize(root, ip, token, devices)
@@ -273,6 +302,8 @@ class AppHandler(BaseHTTPRequestHandler):
         if verb == "GET" and path == "/v1/events":
             return {"events": s.turn_events(int(q("thread", "0") or 0), q("turn") or None,
                                             since=int(q("since", "0") or 0))}
+        if verb == "GET" and path == "/v1/builds":
+            return {"builds": dev_builds()}
         if verb == "GET" and path == "/v1/search":
             return {"messages": s.search(q("q", "") or "")}
         if path == "/v1/settings":

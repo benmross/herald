@@ -83,7 +83,10 @@ def deliver(token: str | None, alert: dict) -> bool:
         return post(token, {"aps": {"content-available": 1}, "clear": alert["clear"]},
                     collapse=f"read-{thread}")
     aps = {"alert": {"title": (alert.get("title") or "Herald")[:120], "body": (alert.get("body") or "")[:180]},
-           "thread-id": str(thread), "mutable-content": 1}
+           "thread-id": str(thread), "mutable-content": 1,
+           # Wakes the app to sync the conversation in the background, so it is
+           # current by the time the alert is opened.
+           "content-available": 1}
     if alert.get("quiet"):
         aps["interruption-level"] = "passive"
     else:

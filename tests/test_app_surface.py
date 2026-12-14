@@ -637,6 +637,25 @@ class TurnEventPages(unittest.TestCase):
         self.assertGreater(len(kept), 300_000)
 
 
+class DevBuilds(unittest.TestCase):
+    def test_lists_published_builds_with_install_links(self):
+        import plistlib
+        from herald.surfaces.app import server as srv
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d)
+            meta = {"bundle-identifier": "com.example.app", "bundle-version": "1.2", "title": "Example"}
+            (folder / "Example.plist").write_bytes(plistlib.dumps({"items": [{"metadata": meta}]}))
+            (folder / "Example.ipa").write_bytes(b"x" * 10)
+            (folder / "Orphan.plist").write_bytes(plistlib.dumps({"items": [{"metadata": meta}]}))
+            values = {"ios.ota_url": "https://ota.example:8460/", "ios.ota_dir": d}
+            with mock.patch("herald.config.get", lambda key, default=None: values.get(key, default)):
+                builds = srv.dev_builds()
+        self.assertEqual([b["name"] for b in builds], ["Example"])
+        self.assertEqual(builds[0]["install"],
+                         "itms-services://?action=download-manifest&url=https://ota.example:8460/Example.plist")
+        self.assertEqual(builds[0]["size"], 10)
+
+
 class Import(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
