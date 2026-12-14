@@ -59,6 +59,44 @@ def _offer_limit_choice(ts: dict, address: Address, progress: str = "", request:
                            "message to continue.")
 
 
+def _codex_account_move(ts: dict, address: Address) -> list | None:
+    """Continue on another Codex login when the owner hit a hard quota.
+
+    Codex transcripts are shared between logins, so the same conversation
+    resumes at once with its model and effort unchanged. Returns the posted
+    note's ids, or None to fall back to the choice card.
+    """
+    from .. import codex_accounts
+    if ts.get('engine') != 'codex' or not codex_accounts.switching_enabled():
+        return None
+    session = ts.get('session_id')
+    before = codex_accounts.binding(session) if session else ts.get('codex_account_preference')
+    try:
+        row = codex_accounts.move_at_quota(session, ts.get('codex_account_preference'))
+    except (codex_accounts.AccountError, OSError, ValueError) as exc:
+        print(f"codex account move failed: {exc}", file=sys.stderr)
+        return None
+    if row is None:
+        return None
+    if not session:
+        ts['codex_account_preference'] = codex_accounts.identity(row)
+    if not limitresume.schedule(ts, time.time(), 'codex', address.chat, address.thread):
+        return None
+    ts[limitresume.KEY].update(surface=address.surface, codex_account=row['name'])
+    old = (before or {}).get('name') or 'This'
+    windows = '; '.join(f"{w['label']}: {100 - w['used_percent']:g}% left" for w in row.get('windows', []))
+    return c.send(address, f"The {old} Codex account hit its usage limit, so I'm continuing this "
+                           f"conversation on {row['name']} ({windows}). Same model, effort and "
+                           "conversation. Send /stop to cancel.")
+
+
+CODEX_ACCOUNT_CONTINUE = ("[Herald wrote this message, not the user. Your last turn stopped at a "
+    "Codex usage limit, and this conversation now continues on another Codex account with the "
+    "same model and transcript. Continue the work from where it stopped. First check what is "
+    "already done (files, commits, the ledger) so nothing is repeated. Earlier approvals do not "
+    "carry over.]")
+
+
 def _limit_update(address: Address, text: str) -> Inbound:
     return c.local_inbound(address, text, limit_resume=True)
 
@@ -247,6 +285,10 @@ def _resume_after_limits(state: dict) -> None:
                 if isinstance(record, dict) and record.get("at", 0) <= time.time():
                     _start_limit_worker(_run_limit_resume, state, key, record)
                 choice = ts.get(limitchoice.KEY)
+                if (isinstance(choice, dict) and choice.get('message_id') and choice.get('engine') == 'codex'
+                        and choice.get('mode') != 'warning'
+                        and time.time() - choice.get('codex_checked_at', 0) >= 300):
+                    _start_limit_worker(_codex_card_move, state, key, choice)
                 if isinstance(choice, dict) and choice.get('message_id'):
                     due = choice.get('default_at', choice.get('at'))
                     if isinstance(due, (int, float)) and due <= time.time():
@@ -273,6 +315,29 @@ def _start_limit_worker(function, state, key, record):
             with _limit_workers_lock:
                 _limit_workers.discard(marker)
     threading.Thread(target=run, daemon=True).start()
+
+
+def _codex_card_move(state: dict, key: str, record: dict) -> None:
+    """A Codex limit card left waiting (from before automatic moves, or when
+    no login had room) moves as soon as another login can take the work."""
+    try:
+        with c._lock_for(key):
+            ts = c.thread_state(state, key)
+            if c.is_private(key) or not limitchoice.current(ts, record):
+                return
+            record['codex_checked_at'] = time.time()
+            address = _address(key, record)
+            if address is None:
+                return
+            ts.pop(limitchoice.KEY, None)
+            if _codex_account_move(ts, address) is None:
+                ts[limitchoice.KEY] = record
+                return
+            c._checkpoint(state)
+        _replace(_record_ref(key, record), (record.get('text') or 'This task was paused.')
+                 + '\n\nMoved to another Codex account with usage left.')
+    except Exception as e:                                    # noqa: BLE001
+        print(f"codex account move error: {e}", file=sys.stderr)
 
 
 def _default_limit_choice(state: dict, key: str, record: dict) -> None:
@@ -350,9 +415,11 @@ def _run_limit_resume(state: dict, key: str, record: dict) -> None:
             address = _address(key, record)
             if address is None:
                 return
-            c.send(address, "The scheduled continuation is starting. I'll check where the work stopped.")
+            if not record.get('codex_account'):
+                c.send(address, "The scheduled continuation is starting. I'll check where the work stopped.")
             if ts.get("last_ts") == last_ts:
-                update = _choice_update(record, limitchoice.ACCOUNT_CONTINUE if record.get('account_request')
+                update = _choice_update(record, CODEX_ACCOUNT_CONTINUE if record.get('codex_account')
+                                        else limitchoice.ACCOUNT_CONTINUE if record.get('account_request')
                                         else limitresume.PROMPT, key)
                 if update:
                     update.meta['account_checked'] = True
@@ -367,6 +434,6 @@ def _run_limit_resume(state: dict, key: str, record: dict) -> None:
         c._checkpoint(state)
 
 
-__all__ = ["_offer_limit_choice", "_handle_limit_callback", "_resume_after_limits",
+__all__ = ["_offer_limit_choice", "_codex_account_move", "_handle_limit_callback", "_resume_after_limits",
            "_run_limit_resume", "_default_limit_choice", "_account_limit_choice", "_choice_update",
            "json"]

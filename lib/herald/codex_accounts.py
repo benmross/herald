@@ -190,6 +190,33 @@ def select(session=None, preferred=None):
     return min(ready, key=lambda r: (-quotas.rank(quotas.codex(r)),) + tuple(w['used_percent'] for w in sorted(r['windows'], key=lambda w: w['window_minutes'])))
 
 
+def switching_enabled():
+    return enabled() and bool(config.get('engines.codex.accounts.switching_enabled', False))
+
+
+def move_at_quota(session=None, preferred=None):
+    """After a verified hard quota failure, move to another login with room.
+
+    The failure itself is the evidence that the owner is exhausted, so its
+    possibly lagging reading is not consulted. Returns the new account, or
+    None when switching is off or no other login has verified capacity.
+    """
+    if not switching_enabled():
+        return None
+    owner = (binding(session) if session else None) or preferred
+    profiles = configured()
+    if owner is None and profiles:
+        owner = identity(profiles[0])
+    ready = [r for r in accounts() if identity(r) != owner
+             and pressure(r) is not None and pressure(r) < 100]
+    if not ready:
+        return None
+    row = min(ready, key=lambda r: (-quotas.rank(quotas.codex(r)), pressure(r)))
+    if session:
+        switch(session, binding(session), row)
+    return row
+
+
 def snapshot(session=None, *, cached_only=False):
     if session:
         owner = binding(session)

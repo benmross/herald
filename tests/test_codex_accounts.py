@@ -60,6 +60,22 @@ class CodexAccounts(unittest.TestCase):
         with self.assertRaises(ca.AccountError):
             ca.switch('session', ca.identity(self.rows[0]), self.rows[0])
 
+    def test_hard_quota_moves_to_other_login_even_when_reading_lags(self):
+        ca.bind('session', self.rows[1])
+        self.rows[0] = reading(self.rows[0], 35)
+        with mock.patch.object(ca, 'accounts', return_value=self.rows):
+            self.assertEqual(ca.move_at_quota('session')['name'], 'primary')
+        self.assertEqual(ca.binding('session'), ca.identity(self.rows[0]))
+        # No other login with room: stay put and let the card decide.
+        self.rows[1] = reading(self.rows[1], 100)
+        with mock.patch.object(ca, 'accounts', return_value=self.rows):
+            self.assertIsNone(ca.move_at_quota('session'))
+        self.values['engines.codex.accounts.switching_enabled'] = False
+        self.rows[1] = reading(self.rows[1], 0)
+        with mock.patch.object(ca, 'accounts', return_value=self.rows):
+            self.assertIsNone(ca.move_at_quota('session'))
+        self.assertEqual(ca.binding('session'), ca.identity(self.rows[0]))
+
     def test_missing_changed_or_disabled_owner_cannot_fall_back(self):
         ca.bind('session', self.rows[1])
         self.values['engines.codex.accounts.profiles'] = self.profiles[:1]

@@ -192,6 +192,52 @@ class Choices(unittest.TestCase):
         self.assertEqual(self.calls[-1]["resume"], "stopped")
         self.assertEqual(self.calls[-1]["engine"], "claude")
 
+    def test_codex_hard_quota_continues_on_another_login_without_a_card(self):
+        from herald import codex_accounts
+        row = {'name': 'primary', 'home': '/x', 'email': None, 'windows': [
+            {'label': 'codex 5h', 'used_percent': 35}]}
+        failed = types.SimpleNamespace(ok=False, cancelled=False, rate_limited=True, text="",
+                                       session_id="stopped", cost_usd=None,
+                                       error="You've hit your usage limit. Try again at 2:31 AM.")
+        with mock.patch.object(codex_accounts, "switching_enabled", return_value=True), \
+                mock.patch.object(codex_accounts, "binding", return_value={'name': 'second'}), \
+                mock.patch.object(codex_accounts, "move_at_quota", return_value=row) as move, \
+                mock.patch.object(self.tg.think, "think", return_value=failed), \
+                mock.patch.object(self.tg.think, "resolve_engine", return_value="codex"):
+            self.say("finish the exporter")
+        move.assert_called_once()
+        ts = self.state["threads"][KEY]
+        self.assertNotIn(limitchoice.KEY, ts)
+        record = ts[self.tg.limitresume.KEY]
+        self.assertEqual(record["codex_account"], "primary")
+        self.assertLessEqual(record["at"], time.time())
+        with mock.patch.object(self.tg, "_checkpoint"), \
+                mock.patch.object(self.tg.think, "resolve_engine", side_effect=lambda e: e):
+            self.tg._run_limit_resume(self.state, KEY, record)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[-1]["resume"], "stopped")
+        self.assertEqual(self.calls[-1]["engine"], "codex")
+
+    def test_waiting_codex_card_moves_once_another_login_has_room(self):
+        from herald import codex_accounts
+        with mock.patch.object(codex_accounts, "switching_enabled", return_value=False):
+            ts = self.limited("codex")
+        choice = ts[limitchoice.KEY]
+        row = {'name': 'primary', 'home': '/x', 'email': None, 'windows': []}
+        with mock.patch.object(self.tg, "_checkpoint"), \
+                mock.patch.object(codex_accounts, "switching_enabled", return_value=True), \
+                mock.patch.object(codex_accounts, "binding", return_value=None), \
+                mock.patch.object(codex_accounts, "move_at_quota", return_value=None):
+            self.tg._codex_card_move(self.state, KEY, choice)
+        self.assertIs(ts[limitchoice.KEY], choice)
+        with mock.patch.object(self.tg, "_checkpoint"), \
+                mock.patch.object(codex_accounts, "switching_enabled", return_value=True), \
+                mock.patch.object(codex_accounts, "binding", return_value=None), \
+                mock.patch.object(codex_accounts, "move_at_quota", return_value=row):
+            self.tg._codex_card_move(self.state, KEY, choice)
+        self.assertNotIn(limitchoice.KEY, ts)
+        self.assertEqual(ts[self.tg.limitresume.KEY]["codex_account"], "primary")
+
     def test_an_answered_card_is_not_defaulted(self):
         ts = self.limited()
         choice = ts[limitchoice.KEY]

@@ -50,7 +50,7 @@
       "default_subagent_model": null,
       "default_subagent_reasoning_effort": null,
       "accounts": {
-        "_comment": "Opt-in isolated native CLI logins with shared transcripts. Use herald codex-account add NAME and login NAME. Fresh conversations choose verified capacity. Existing threads prefer the last account; switching_enabled permits moving at quota between turns on the same model. /account can explicitly choose another login. Credentials are never read or copied by Herald.",
+        "_comment": "Opt-in isolated native CLI logins with shared transcripts. Use herald codex-account add NAME and login NAME. Fresh conversations choose verified capacity. Existing threads prefer the last account; switching_enabled moves a conversation to another login with room when it hits a hard quota, mid-turn or between turns, keeping the model and transcript and continuing at once. /account can explicitly choose another login. Credentials are never read or copied by Herald.",
         "enabled": false,
         "switching_enabled": false,
         "profiles": []

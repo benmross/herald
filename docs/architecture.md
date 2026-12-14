@@ -531,8 +531,11 @@ directory; public identity and quotas come from app-server metadata calls in
 `think.py`, never from auth-file reads. Profiles share native transcripts,
 thread locks and SQLite state so an account change can preserve the thread.
 Fresh work balances available accounts. Resumes prefer the last-used account;
-an explicit `/account` choice or opt-in quota switching can change it between
-turns without changing the model. Account selection is thread-local during
+an explicit `/account` choice or opt-in quota switching can change it without
+changing the model. With `engines.codex.accounts.switching_enabled`, a turn that
+fails at a hard quota moves its thread to another login with verified room and
+continues at once (`conversation/limits.py`); a limit card already waiting is
+rechecked every five minutes and moves the same way when a login frees up. Account selection is thread-local during
 launch, so concurrent topics cannot replace each other's login. The original
 CLI login, private sessions and single-account installs retain their existing
 behavior. Setup and usage commands are described in the operations guide.

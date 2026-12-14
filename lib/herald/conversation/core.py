@@ -1273,9 +1273,14 @@ def handle(inbound: Inbound, state: dict) -> None:
                 # that grew during this failed turn.
                 ts['context_tokens'] = None
             progress = (getattr(working, "_sent_replies", []) or [result.text])[-1]
-            posted += limits._offer_limit_choice(ts, address, progress,
-                                                 "" if meta.get("limit_resume") else text,
-                                                 hard_limit=limitchoice.hard_quota(result.error))
+            moved = (limits._codex_account_move(ts, address)
+                     if limitchoice.hard_quota(result.error) else None)
+            if moved is not None:
+                posted += moved
+            else:
+                posted += limits._offer_limit_choice(ts, address, progress,
+                                                     "" if meta.get("limit_resume") else text,
+                                                     hard_limit=limitchoice.hard_quota(result.error))
             _checkpoint(state)
         # Filed under the session the turn ran in, whatever became of the
         # topic's pointer. A private turn is filed nowhere.
