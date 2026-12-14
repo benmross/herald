@@ -136,6 +136,12 @@ New:
 
 - `GET /v1/events?thread=&turn=&since=` lists a conversation's turn events
   (oldest first), each `{seq, thread, turn, event, data, at}`.
+- `GET /v1/events?thread=&page=1&turns=N[&before=SEQ]` returns
+  `{events, older}`: the newest N whole turns before `before` (or the newest
+  of all), oldest first, and whether earlier events remain. A device with no
+  cached history renders this first and pages back with `before`.
+- Tool `input` and `output` text longer than 16,000 characters reaches
+  clients cut, with a note of how much was left out; the database keeps it whole.
 - The stream carries each turn event as
   `{"type": "turn_event", "thread", "turn", "event", "data", "at"}`, where
   `event` is one of the types in `lib/herald/surfaces/model.py` (`EVENTS`):

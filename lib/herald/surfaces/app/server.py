@@ -266,6 +266,10 @@ class AppHandler(BaseHTTPRequestHandler):
             return {"message": sf.receive(int(body.get("thread") or 0), "", location=loc)[0]}
         if verb == "GET" and path == "/v1/tools":
             return {"tools": sf.tools(int(q("thread", "0") or 0), q("turn", "") or "")}
+        if verb == "GET" and path == "/v1/events" and (q("page") or q("before")):
+            before = q("before")
+            return s.turn_events_page(int(q("thread", "0") or 0), int(before) if before else None,
+                                      turns=int(q("turns", "8") or 8))
         if verb == "GET" and path == "/v1/events":
             return {"events": s.turn_events(int(q("thread", "0") or 0), q("turn") or None,
                                             since=int(q("since", "0") or 0))}

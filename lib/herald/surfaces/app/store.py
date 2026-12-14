@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS queued(id INTEGER PRIMARY KEY AUTOINCREMENT, thread I
 INBOX_KINDS = ("notice", "request", "file")
 INBOX_STATES = ("new", "seen", "done")
 MEM_QUEUE_BASE = 10 ** 12
+CLIENT_TEXT = 16_000     # longest tool input or output text an app client receives
 
 
 class NotFound(KeyError):
@@ -94,6 +95,22 @@ class NotFound(KeyError):
 
 
 _TAG = re.compile(r"<[^>]+>")
+
+
+def _client_data(data):
+    """An event's data with any very long tool input or output text cut down.
+    A tool that prints a base64 screenshot otherwise sends a quarter of a
+    megabyte per call to every device, which is what made opening a long
+    conversation on a new device stall. The full text stays in the database."""
+    if not isinstance(data, dict):
+        return data
+    out = None
+    for key in ("output", "input"):
+        value = data.get(key)
+        if isinstance(value, str) and len(value) > CLIENT_TEXT:
+            out = out if out is not None else dict(data)
+            out[key] = value[:CLIENT_TEXT] + f"\n… {len(value) - CLIENT_TEXT:,} more characters not shown"
+    return out if out is not None else data
 
 
 def html_to_plain(text: str) -> str:
@@ -1114,8 +1131,9 @@ class Store:
         """Store and stream one event of the turn event stream. A private
         conversation's are held in memory only."""
         with self.lock:
+            data = ev.get("data") or {}
             out = {"type": "turn_event", "thread": thread, "turn": ev.get("turn"), "event": ev["type"],
-                   "data": ev.get("data") or {}, "at": ev.get("at") or time.time()}
+                   "data": _client_data(data), "at": ev.get("at") or time.time()}
             if ev["type"] == "request.resolved" and isinstance(out["data"].get("message"), int):
                 self._queue_clear(thread, resolved=out["data"]["message"])
             seq = self._event(out, persist=False)
@@ -1126,10 +1144,11 @@ class Store:
             else:
                 self.db.execute("INSERT INTO turn_events(seq, thread, turn, type, data, at) VALUES(?,?,?,?,?,?)",
                                 (seq, thread, out["turn"], out["event"],
-                                 json.dumps(out["data"], ensure_ascii=False, separators=(",", ":")), out["at"]))
+                                 json.dumps(data, ensure_ascii=False, separators=(",", ":")), out["at"]))
             return seq
 
     def turn_events(self, thread: int, turn: str | None = None, since: int = 0, limit: int = 2000) -> list[dict]:
+        """Events after `since`, oldest first, as app clients receive them."""
         with self.lock:
             if turn:
                 rows = self.db.execute("SELECT * FROM turn_events WHERE thread=? AND turn=? AND seq>? ORDER BY seq LIMIT ?",
@@ -1137,11 +1156,35 @@ class Store:
             else:
                 rows = self.db.execute("SELECT * FROM turn_events WHERE thread=? AND seq>? ORDER BY seq LIMIT ?",
                                        (thread, since, limit)).fetchall()
-            out = [{"seq": r["seq"], "thread": r["thread"], "turn": r["turn"], "event": r["type"],
-                    "data": _load(r["data"]) or {}, "at": r["at"]} for r in rows]
+            out = [self._turn_event_json(r) for r in rows]
             out += [e for e in self.mem_turn_events if e["thread"] == thread and e["seq"] > since
                     and (not turn or e["turn"] == turn)]
             return sorted(out, key=lambda e: e["seq"])[:limit]
+
+    def turn_events_page(self, thread: int, before: int | None = None, turns: int = 8) -> dict:
+        """The newest `turns` whole turns before `before` (or the newest of
+        all), oldest first, and whether anything older remains. A device that
+        has never seen a conversation renders its latest turns from this
+        instead of replaying the whole history from the first event."""
+        turns = max(1, min(int(turns), 200))
+        upper = before if before is not None else 1 << 62
+        with self.lock:
+            start = self.db.execute(
+                "SELECT seq FROM turn_events WHERE thread=? AND type='turn.started' AND seq<? "
+                "ORDER BY seq DESC LIMIT 1 OFFSET ?", (thread, upper, turns - 1)).fetchone()
+            floor = start["seq"] if start else 0
+            rows = self.db.execute("SELECT * FROM turn_events WHERE thread=? AND seq>=? AND seq<? ORDER BY seq",
+                                   (thread, floor, upper)).fetchall()
+            out = [self._turn_event_json(r) for r in rows]
+            out += [e for e in self.mem_turn_events if e["thread"] == thread and floor <= e["seq"] < upper]
+            older = bool(floor) and self.db.execute(
+                "SELECT 1 FROM turn_events WHERE thread=? AND seq<? LIMIT 1", (thread, floor)).fetchone() is not None
+            return {"events": sorted(out, key=lambda e: e["seq"]), "older": older}
+
+    @staticmethod
+    def _turn_event_json(r) -> dict:
+        return {"seq": r["seq"], "thread": r["thread"], "turn": r["turn"], "event": r["type"],
+                "data": _client_data(_load(r["data"]) or {}), "at": r["at"]}
 
     # ------------------------------------------------------------------ inbox
     @staticmethod

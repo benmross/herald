@@ -606,6 +606,37 @@ class OldGatewayStore(unittest.TestCase):
             store.close()
 
 
+class TurnEventPages(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.store = Store(pathlib.Path(d.name) / "native.db", chat_id=CHAT, user_id=USER)
+
+    def turn(self, name, output="ok"):
+        for kind, data in (("turn.started", {}), ("tool.finished", {"id": "t", "output": output}), ("turn.ended", {})):
+            self.store.turn_event(5, {"type": kind, "turn": name, "data": data}, private=False)
+
+    def test_newest_whole_turns_first_then_older_pages(self):
+        for i in range(5):
+            self.turn(f"turn{i}")
+        page = self.store.turn_events_page(5, turns=2)
+        self.assertEqual([e["turn"] for e in page["events"]], ["turn3"] * 3 + ["turn4"] * 3)
+        self.assertTrue(page["older"])
+        older = self.store.turn_events_page(5, before=page["events"][0]["seq"], turns=10)
+        self.assertEqual({e["turn"] for e in older["events"]}, {"turn0", "turn1", "turn2"})
+        self.assertFalse(older["older"])
+
+    def test_long_tool_output_is_cut_for_clients_but_kept(self):
+        self.turn("big", output="x" * 300_000)
+        sent = [e for e in self.store.turn_events(5) if e["event"] == "tool.finished"][0]["data"]["output"]
+        self.assertLess(len(sent), 17_000)
+        self.assertIn("more characters not shown", sent)
+        streamed = [d for _, d in self.store.recent if d.get("event") == "tool.finished"][0]["data"]["output"]
+        self.assertEqual(streamed, sent)
+        kept = self.store.db.execute("SELECT data FROM turn_events WHERE type='tool.finished'").fetchone()["data"]
+        self.assertGreater(len(kept), 300_000)
+
+
 class Import(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
