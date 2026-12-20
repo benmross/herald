@@ -372,6 +372,8 @@ def collect(con) -> dict:
             # A changed screen is reported on its first failure, then deduped.
             if not previous or previous.get("ok") or previous.get("error") != str(exc):
                 notify.tell(f"{engine.capitalize()} usage check failed", str(exc))
+    if "claude" in config.enabled_engines():
+        logged_out += _claude_account_logins(con)
     counts["windows_opened"] = anchors.maintain(con, snapshots, plan)
     if errors:
         raise UsageError("; ".join(errors))
@@ -381,6 +383,40 @@ def collect(con) -> dict:
         counts["_sync"] = {"complete": False, "pending": len(logged_out),
                            "reason": "; ".join(logged_out)}
     return counts
+
+
+def _claude_account_logins(con) -> list[str]:
+    """Alert once per stored Claude account whose login died.
+
+    The /usage probe only sees the default login. A second account in cswap
+    whose refresh token was revoked showed as "usage unavailable" for days
+    with no message (18-20 Dec 2026), so it could neither be routed to nor
+    repaired. Signing in again clears the alert."""
+    from . import claude_accounts
+    if not claude_accounts.enabled():
+        return []
+    try:
+        rows = claude_accounts.accounts()
+    except claude_accounts.AccountError:
+        return []
+    missing = []
+    for row in rows:
+        key = f"claude-account:{row.get('organizationUuid')}:logged_out"
+        alerted = (_saved(con, "alert", key) or {}).get("active")
+        if row.get("usageStatus") != "relogin_required" or row.get("disabled"):
+            if alerted:
+                _save(con, "alert", key, {"active": False})
+                con.commit()
+            continue
+        label = row.get("alias") or row.get("email") or f"account {row.get('number')}"
+        missing.append(f"claude account {label}: signed out")
+        if not alerted and notify.tell(
+                f"Claude account {label} was logged out",
+                f"Its saved login expired and cannot renew, so Herald cannot read its usage "
+                f"or run on it. Sign in again with: cswap login {row.get('number')}") != "nowhere":
+            _save(con, "alert", key, {"active": True})
+            con.commit()
+    return missing
 
 
 def reading(engine: str, *, cached_only: bool = False) -> dict:

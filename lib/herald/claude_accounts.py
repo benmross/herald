@@ -400,6 +400,9 @@ def report(*, cached_only: bool = False) -> tuple[str, bool]:
         label = row.get("alias") or row.get("email") or "Unknown account"
         plan = (row.get("plan") or {}).get("label")
         lines.append(f"  {label}{f' ({plan})' if plan else ''}{', default login' if row.get('active') and plan else ' (default login)' if row.get('active') else ''}")
+        if known is None and row.get("usageStatus") == "relogin_required":
+            lines.append(f"    Signed out; sign in again with: cswap login {row.get('number')}")
+            continue
         if known is None:
             lines.append("    Usage unavailable, stale, disabled or subscription inactive")
             continue

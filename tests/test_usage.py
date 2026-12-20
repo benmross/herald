@@ -326,6 +326,29 @@ class StoredUsage(unittest.TestCase):
             usage.collect(self.con)
             self.assertEqual(send.call_count, 2)
 
+    def test_stored_claude_account_logout_alerts_once_until_signed_in(self):
+        dead = {'number': 2, 'email': 'second@example.com', 'organizationUuid': 'org-2',
+                'usageStatus': 'relogin_required'}
+        live = dict(dead, usageStatus='ok')
+        from herald import claude_accounts
+        with patch.object(config, 'enabled_engines', return_value=('claude',)), \
+             patch.object(usage.anchors, 'enabled', return_value=False), \
+             patch.object(usage.anchors, 'maintain', return_value=0), \
+             patch.object(usage, 'refresh', return_value=self.snapshot()), \
+             patch.object(usage, 'reminders', return_value=0), \
+             patch.object(claude_accounts, 'enabled', return_value=True), \
+             patch.object(claude_accounts, 'accounts', return_value=[dead]) as rows, \
+             patch.object(usage.notify, 'tell', return_value='telegram') as send:
+            for _ in range(3):
+                self.assertFalse(usage.collect(self.con)['_sync']['complete'])
+            send.assert_called_once()
+            self.assertIn('cswap login 2', send.call_args.args[1])
+            rows.return_value = [live]
+            self.assertNotIn('_sync', usage.collect(self.con))
+            rows.return_value = [dead]
+            usage.collect(self.con)
+            self.assertEqual(send.call_count, 2)
+
     def test_logout_notification_retries_if_delivery_fails(self):
         with patch.object(config, 'enabled_engines', return_value=('claude',)), \
              patch.object(usage.anchors, 'enabled', return_value=False), \
