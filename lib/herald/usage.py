@@ -33,6 +33,10 @@ class UsageLoggedOut(UsageError):
     pass
 
 
+class UsageBusy(UsageError):
+    """Another process is reading this engine's usage right now."""
+
+
 def _error(detail: str) -> UsageParseError:
     return UsageParseError("Cannot parse Claude /usage pane: " + detail +
                            ". The CLI layout may have changed; update the parser. "
@@ -220,7 +224,7 @@ def refresh(con, engine: str) -> dict:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise UsageError(f"{engine} usage check is already running; retry shortly") from None
+            raise UsageBusy(f"{engine} usage check is already running; retry shortly") from None
         try:
             from . import codex_accounts
             if engine == 'codex' and codex_accounts.enabled():
@@ -366,6 +370,8 @@ def collect(con) -> dict:
                 if notify.tell(f"{engine.capitalize()} was logged out", str(exc)) != "nowhere":
                     _save(con, "alert", key, {"active": True})
                     con.commit()
+        except UsageBusy:
+            continue    # the other check saves the reading; nothing failed
         except UsageError as exc:
             if not watching:
                 continue

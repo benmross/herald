@@ -299,6 +299,15 @@ class StoredUsage(unittest.TestCase):
             self.assertNotIn('11:59', send.call_args[0][1])
             self.assertNotIn('23:59', send.call_args[0][1])
 
+    def test_a_check_already_running_elsewhere_is_not_a_failure(self):
+        with patch.object(config, 'enabled_engines', return_value=('claude',)), \
+             patch.object(usage.anchors, 'enabled', return_value=False), \
+             patch.object(usage.anchors, 'maintain', return_value=0), \
+             patch.object(usage, 'refresh', side_effect=usage.UsageBusy('already running')), \
+             patch.object(usage.notify, 'tell') as send:
+            usage.collect(self.con)
+        send.assert_not_called()
+
     def test_one_provider_failure_does_not_skip_the_other(self):
         with patch.object(usage, 'refresh', side_effect=[usage.UsageError('parse failed'), self.snapshot()]) as refresh, \
              patch.object(usage, 'reminders', return_value=0), patch.object(usage.notify, 'tell'):
