@@ -442,13 +442,17 @@ GET /v1/models
 
 ### Inbox
 
-Unprompted deliveries (digests, alerts, opportunity pushes, `herald notify`
-messages and files) and pending questions and approvals form an inbox:
+The inbox is the Updates conversation as clients show it. Every message
+Herald posts there outside a turn is an item: digests, alerts, opportunity
+pushes, obligation cards, and files, questions and approvals no conversation
+asked for. Clients that support it leave that conversation out of their list
+and open its notifications in the inbox.
 
 - `GET /v1/inbox?before=&limit=` → {items: [{id, kind: notice|request|file,
   title, markdown, buttons?, files?, at, state: new|seen|done, thread?,
-  message_id?}]}, newest first.
-- `PATCH /v1/inbox/<id>` {state}.
+  message_id?}]}, newest first by `at`. `before` is the id of the last item held.
+- `PATCH /v1/inbox/<id>` {state}. Seen or done also marks the message behind
+  it read, which clears its notification on the other device.
 - Stream event `{"type": "inbox", item}` on new or changed items.
 - Inbox items still live in the Updates topic for clients that do not know
   the inbox.

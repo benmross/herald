@@ -929,7 +929,10 @@ class Store:
                  turn: str | None = None, buttons=None, reply_to=None, files=(), private: bool = False,
                  inbox: tuple | None = None) -> dict:
         """One message from Herald. Returns the stored message. `inbox`
-        (kind, title) also files it in the inbox, unless it is private."""
+        (kind, title) also files it in the inbox, unless it is private. Whatever
+        lands in the Updates conversation outside a turn is filed there anyway:
+        clients show the inbox in that conversation's place, so a message left
+        out could be reached only through its notification."""
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
@@ -951,6 +954,8 @@ class Store:
                                       buttons=buttons or None, reply_to=int(reply_to) if reply_to else None,
                                       files=list(files) or None), private=private)
                 item = None
+                if not inbox and self._belongs_in_inbox(m):
+                    inbox = (self._inbox_kind(m), None)
                 if inbox and not private:
                     item = self._inbox_insert(m, *inbox)
                 if self.passive:
@@ -1044,6 +1049,7 @@ class Store:
                                 (m["id"], "delete", time.time()))
                 return True
             self._event({"type": "delete", "thread": m["thread"], "id": m["id"]}, persist=True)
+            self._inbox_close(m["id"])
             return True
 
     def announce_pending(self) -> int:
@@ -1059,6 +1065,7 @@ class Store:
                     continue
                 if row["op"] == "delete":
                     self._event({"type": "delete", "thread": m["thread"], "id": m["id"]}, persist=True)
+                    self._inbox_close(m["id"])
                     continue
                 # The topic may be new, and its preview and unread count moved.
                 self._topic_event(m["thread"])
@@ -1210,6 +1217,43 @@ class Store:
     def _inbox_item(self, row) -> dict:
         return self._inbox_files(row, self._inbox_json(row))
 
+    def _belongs_in_inbox(self, m: dict) -> bool:
+        """The inbox is the Updates conversation as clients show it. A turn's
+        own messages there (someone replied in it) are a conversation, and
+        imported history is from before the inbox."""
+        return bool(self.updates_thread and m["thread"] == self.updates_thread and m["from_bot"]
+                    and not m.get("turn") and not m.get("src") and m["kind"] in ("notice", "request"))
+
+    @staticmethod
+    def _inbox_kind(m: dict) -> str:
+        return ("request" if m["kind"] == "request" and m.get("buttons") else
+                "file" if m.get("files") else "notice")
+
+    def inbox_backfill(self) -> int:
+        """File Updates messages that are missing from the inbox. From 12 to
+        21 Dec 2026 only a scheduled run's output was filed, so alerts and
+        obligation cards sat in a conversation no client listed. Safe to
+        repeat; the daemon runs it on every start."""
+        if not self.updates_thread:
+            return 0
+        with self.lock:
+            topic = self.db.execute("SELECT read_id FROM topics WHERE thread=?", (self.updates_thread,)).fetchone()
+            rows = self.db.execute("SELECT * FROM messages WHERE thread=? AND deleted=0 AND from_bot=1 AND src IS NULL "
+                                   "AND id NOT IN (SELECT message_id FROM inbox WHERE message_id IS NOT NULL) "
+                                   "ORDER BY id", (self.updates_thread,)).fetchall()
+            count = 0
+            for row in rows:
+                m = self._decode(row)
+                if not self._belongs_in_inbox(m):
+                    continue
+                kind = self._inbox_kind(m)
+                self._inbox_insert(m, kind, None)
+                state = ("done" if m["kind"] == "request" and kind != "request" else
+                         "seen" if kind != "request" and topic and m["id"] <= (topic["read_id"] or 0) else "new")
+                self.db.execute("UPDATE inbox SET state=? WHERE message_id=?", (state, m["id"]))
+                count += 1
+            return count
+
     def _inbox_insert(self, m: dict, kind: str, title: str | None) -> dict:
         kind = kind if kind in INBOX_KINDS else "notice"
         markdown = m.get("markdown") or m.get("plain") or ""
@@ -1239,14 +1283,30 @@ class Store:
                         (markdown, _json(m.get("buttons")), state, time.time(), row["id"]))
         self._event({"type": "inbox", "item": self._inbox_by_message(m["id"])}, persist=True)
 
+    def _inbox_close(self, message_id: int) -> None:
+        """The message behind an item was deleted: nothing is left to do."""
+        row = self.db.execute("SELECT id FROM inbox WHERE message_id=? AND state!='done'", (message_id,)).fetchone()
+        if row:
+            self.db.execute("UPDATE inbox SET state='done', updated=? WHERE id=?", (time.time(), row["id"]))
+            self._event({"type": "inbox", "item": self._inbox_by_message(message_id)}, persist=True)
+
     def inbox(self, before=None, limit: int = 50) -> list[dict]:
+        """Newest first, by when each was sent: backfilled items have ids out
+        of order. `before` is the id of the last item already held."""
         limit = max(1, min(int(limit or 50), 200))
         with self.lock:
-            rows = self.db.execute("SELECT * FROM inbox WHERE id<? ORDER BY id DESC LIMIT ?",
-                                   (int(before) if before not in (None, "") else 2 ** 62, limit)).fetchall()
+            at, last = 2 ** 62, 2 ** 62
+            if before not in (None, ""):
+                last = int(before)
+                row = self.db.execute("SELECT at FROM inbox WHERE id=?", (last,)).fetchone()
+                if row is None:
+                    raise NotFound(last)
+                at = row["at"]
+            rows = self.db.execute("SELECT * FROM inbox WHERE (at, id) < (?, ?) ORDER BY at DESC, id DESC LIMIT ?",
+                                   (at, last, limit)).fetchall()
             return [self._inbox_item(r) for r in rows]
 
-    def patch_inbox(self, item_id: int, state: str) -> dict:
+    def patch_inbox(self, item_id: int, state: str, *, device=None) -> dict:
         if state not in INBOX_STATES:
             raise ValueError("state")
         with self.lock:
@@ -1256,6 +1316,13 @@ class Store:
             self.db.execute("UPDATE inbox SET state=?, updated=? WHERE id=?", (state, time.time(), row["id"]))
             item = self._inbox_item(self.db.execute("SELECT * FROM inbox WHERE id=?", (row["id"],)).fetchone())
             self._event({"type": "inbox", "item": item}, persist=True)
+            # Seen in the inbox is read in the conversation behind it, which
+            # also takes its notification off the other device.
+            if state != "new" and row["thread"] is not None and row["thread"] == self.updates_thread \
+                    and row["message_id"] is not None:
+                self.mark_read(row["thread"], row["message_id"], device=device)
+                if state == "done" and row["kind"] == "request":
+                    self._queue_clear(row["thread"], resolved=row["message_id"])
             return item
 
     def inbox_done(self, message_id: int) -> None:
@@ -1398,13 +1465,23 @@ class Store:
             body = "New message"
         else:
             body = preview(m["plain"] or self._files_preview(m["files"]) or "New message", 180)
-        badge = self.db.execute("SELECT coalesce(sum(unread),0) FROM topics WHERE archived=0").fetchone()[0]
+        # What the app itself counts: unread conversations, with the inbox
+        # standing in for the Updates conversation.
+        badge = self.db.execute("SELECT coalesce(sum(unread),0) FROM topics WHERE archived=0 AND thread IS NOT ?",
+                                (self.updates_thread,)).fetchone()[0]
+        badge += self.db.execute("SELECT count(*) FROM inbox WHERE state='new' OR (kind='request' AND state!='done')"
+                                 ).fetchone()[0]
         quiet = False
         if m["turn"] and m["kind"] in ("progress", "interim"):
             key = (m["thread"], m["turn"])
             quiet = key in self._notified_turns
             self._notified_turns.add(key)
-        return {"kind": m["kind"], "quiet": quiet, "title": topic["name"], "body": body, "thread": m["thread"], "badge": badge,
+        title = topic["name"]
+        if not private and self._belongs_in_inbox(m):
+            # An inbox item alerts as itself, not as the conversation behind it.
+            rest = preview((m["plain"] or "").strip().partition("\n")[2], 180)
+            title, body = (_title(m["markdown"] or m["plain"]), rest) if rest else ("Inbox", body)
+        return {"kind": m["kind"], "quiet": quiet, "title": title, "body": body, "thread": m["thread"], "badge": badge,
                 "info": {"chat_id": api_chat(self.chat_id), "thread_id": m["thread"], "message_id": m["id"]}}
 
     # ------------------------------------------------------------- push tokens

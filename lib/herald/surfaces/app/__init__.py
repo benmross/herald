@@ -80,9 +80,10 @@ def _request_kind(out: Outbound) -> str:
 
 
 def _inbox(out: Outbound):
-    """(kind, title) when a message belongs in the inbox: a scheduled run's
-    output that surfaces.deliver marked. Questions, approvals and files asked
-    or sent in a conversation stay there."""
+    """(kind, title) when a message belongs in the inbox: one surfaces.deliver
+    marked because it is addressed to no conversation. The store also files
+    whatever else lands in the Updates conversation. Questions, approvals and
+    files asked or sent in a conversation stay there."""
     if out.extra.get("inbox"):
         return ("request" if out.kind == "request" and out.buttons else "notice", None)
     return None
@@ -902,6 +903,7 @@ class AppSurface(Surface):
         store = self.open()
         store.end_all_private()
         store.announce_pending()
+        store.inbox_backfill()
         for target in (self._alert_worker, self._housekeeping):
             threading.Thread(target=target, name=f"app-{target.__name__}", daemon=True).start()
         sock = self.root / SOCKET

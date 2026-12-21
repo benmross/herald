@@ -274,18 +274,57 @@ class Usage(WithCore):
 class Inbox(WithCore):
     def setUp(self):
         super().setUp()
-        # The inbox holds a scheduled run's output; `herald cycle` sets this.
+        # What `herald cycle` sets for a scheduled run.
         patcher = mock.patch.dict(os.environ, {"HERALD_CYCLE": "dawn"})
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_outside_a_scheduled_run_nothing_reaches_the_inbox(self):
+    def test_whatever_reaches_the_updates_conversation_is_in_the_inbox(self):
+        """Clients hide that conversation, so an alert left out of the inbox
+        could be opened only from its notification (21 Dec 2026)."""
         from herald import notify
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("HERALD_CYCLE", None)
-            self.assertEqual(notify.tell("Note", "From a session."), "app")
+            self.assertEqual(notify.tell("Usage check failed", "The layout changed."), "app")
             self.assertTrue(notify.ask_approval(7, "Post it?"))
-        self.assertEqual(self.app("GET", "/v1/inbox")[1]["items"], [])
+        items = self.app("GET", "/v1/inbox")[1]["items"]
+        self.assertEqual([(i["kind"], i["title"]) for i in items],
+                         [("request", "Post it?"), ("notice", "Usage check failed")])
+
+    def test_an_alert_is_titled_by_its_item_and_the_badge_counts_the_inbox_once(self):
+        alerts = []
+        self.store.on_alert = alerts.append
+        from herald import notify
+        notify.tell("Disk is full", "The server has 1 GB left.")
+        self.assertEqual((alerts[-1]["title"], alerts[-1]["body"], alerts[-1]["badge"]),
+                         ("Disk is full", "The server has 1 GB left.", 1))
+        item = self.app("GET", "/v1/inbox")[1]["items"][0]
+        self.app("PATCH", f"/v1/inbox/{item['id']}", {"state": "seen"})
+        unread = self.store.db.execute("SELECT unread FROM topics WHERE thread=?", (self.store.updates_thread,))
+        self.assertEqual(unread.fetchone()[0], 0, "seen in the inbox is read behind it")
+
+    def test_backfill_files_what_was_left_out_in_order(self):
+        thread = self.store.updates_thread
+        def add(text, **kw):
+            with mock.patch.object(self.store, "_belongs_in_inbox", return_value=False):
+                return self.store.bot_send(thread, text_html=text, plain=text, markdown=text, **{"kind": "notice", **kw})
+        add("old alert")
+        self.store.bot_send(thread, text_html="digest", plain="digest", markdown="digest", kind="notice")
+        add("Still real?", kind="request", buttons=[[{"text": "Yes", "callback_data": "x:1"}]])
+        add("answered", kind="request")
+        add("a turn's reply", kind="reply", turn="t1")
+        self.assertEqual(self.store.inbox_backfill(), 3)
+        self.assertEqual(self.store.inbox_backfill(), 0, "safe to repeat")
+        items = self.app("GET", "/v1/inbox")[1]["items"]
+        self.assertEqual([(i["title"], i["state"]) for i in items],
+                         [("answered", "done"), ("Still real?", "new"), ("digest", "new"), ("old alert", "new")])
+        page = self.app("GET", f"/v1/inbox?before={items[1]['id']}")[1]["items"]
+        self.assertEqual([i["title"] for i in page], ["digest", "old alert"], "paged by date, not by id")
+
+    def test_a_deleted_message_leaves_nothing_to_do(self):
+        m = self.store.bot_send(self.store.updates_thread, text_html="x", plain="x", markdown="x", kind="notice")
+        self.store.bot_delete(m["id"])
+        self.assertEqual(self.app("GET", "/v1/inbox")[1]["items"][0]["state"], "done")
 
     def test_a_scheduled_runs_messages_form_the_inbox(self):
         from herald import notify

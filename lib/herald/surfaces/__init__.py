@@ -185,15 +185,14 @@ def deliver(out: Outbound, purpose: str = "updates", *, address: Address | None 
     """Send something nobody asked for: to `address` when given (a turn's own
     conversation), else to the primary surface's place for `purpose`, then
     each fallback in turn. Returns the refs of whichever landed, [] if none.
-    Only a scheduled run's output (`herald cycle` sets HERALD_CYCLE for the
-    run and everything it starts) that is not addressed to a conversation is
-    marked for a surface's inbox (`out.extra["inbox"]`); the app files it
-    there as well as in the Updates conversation. A conversation's own files,
-    questions and approvals stay in that conversation: the inbox is for the
-    final output of scheduled runs, such as scout and the digest."""
-    cycle = os.environ.get("HERALD_CYCLE")
-    if address is None and cycle:
-        out.extra = {**(out.extra or {}), "inbox": cycle}
+    Anything not addressed to a conversation is marked for a surface's inbox
+    (`out.extra["inbox"]`, naming the cycle when `herald cycle` set
+    HERALD_CYCLE): the app shows the inbox in place of the Updates
+    conversation, so what is left out of it is reachable only from its
+    notification. A conversation's own files, questions and approvals stay in
+    that conversation."""
+    if address is None:
+        out.extra = {**(out.extra or {}), "inbox": os.environ.get("HERALD_CYCLE") or "updates"}
     order = _order(address.surface if address else None)
     for name in order:
         try:

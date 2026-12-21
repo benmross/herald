@@ -270,7 +270,8 @@ class AppHandler(BaseHTTPRequestHandler):
                                      int(q("limit", "50") or 50)),
                     "needs_you": s.needs_you()}
         if verb == "PATCH" and path.startswith("/v1/inbox/"):
-            return {"item": s.patch_inbox(int(path.rsplit("/", 1)[1]), str(body.get("state") or ""))}
+            return {"item": s.patch_inbox(int(path.rsplit("/", 1)[1]), str(body.get("state") or ""),
+                                          device=device)}
         if verb == "POST" and path == "/v1/tap":
             sf.receive_tap(int(body["message_id"]), str(body["data"]))
             return {"ok": True}
