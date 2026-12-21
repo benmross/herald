@@ -17,8 +17,8 @@ from herald import config, topicstatus
 
 from .engine import DONE, Field, Outcome, Prompt, State, Step
 
-OPUS = {"engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
-SONNET = {"engine": "claude", "model": "claude-sonnet-5-5", "effort": "high"}
+OPUS = {"engine": "claude", "model": "claude-opus-5-6", "effort": "high"}
+SONNET = {"engine": "claude", "model": "claude-sonnet-5-6", "effort": "high"}
 GPT = {"engine": "codex", "model": "gpt-6.1-sol", "effort": "medium"}
 
 
@@ -119,10 +119,10 @@ def scenes() -> list[dict]:
          "topics": topics, "topic": "Website", "history": old_site,
          "steps": [me("/models"),
                    bot(topicstatus.now(OPUS) + "\nTap a model to switch.",
-                       buttons=[["Claude Opus 5.5", "Claude Sonnet 5.5"], ["GPT-6.1 Sol"]],
-                       tap="Claude Sonnet 5.5"),
-                   bot(topicstatus.same_conversation_note(SONNET, "Model set to Claude Sonnet 5.5.")
-                       + "\n\nChoose a thinking level for Claude Sonnet 5.5. Current: high.",
+                       buttons=[["Claude Opus 5.6", "Claude Sonnet 5.6"], ["GPT-6.1 Sol"]],
+                       tap="Claude Sonnet 5.6"),
+                   bot(topicstatus.same_conversation_note(SONNET, "Model set to Claude Sonnet 5.6.")
+                       + "\n\nChoose a thinking level for Claude Sonnet 5.6. Current: high.",
                        buttons=[["Default", "low", "medium"], ["high", "max"]], tap="low",
                        edit=True),
                    bot(topicstatus.same_conversation_note(
