@@ -114,7 +114,8 @@ def parse_claude(screen: str, now: dt.datetime | None = None) -> list[dict]:
     headings = list(re.finditer(r"^\s*(Current [^\n]+)\s*$", screen, re.M))
     windows = []
     for i, heading in enumerate(headings):
-        label = heading[1].strip()
+        # A promotion may be noted after the name ("Current session · Up to 2x").
+        label = re.sub(r"\s+·\s.*$", "", heading[1].strip())
         if label == "Current session":
             key, minutes = "session", 300
         elif label in ("Current week", "Current week (all models)"):

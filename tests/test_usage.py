@@ -43,6 +43,12 @@ class Parsers(unittest.TestCase):
         self.assertEqual(session['resets_at'], int(NOW.replace(hour=22, minute=20).timestamp()))
         self.assertEqual(week['resets_at'], int(NOW.replace(day=23, hour=11, minute=0).timestamp()))
 
+    def test_a_promotion_in_the_headings_does_not_hide_the_quota(self):
+        # Claude Code 2.1.354, 21 Dec 2026.
+        screen = SCREEN.replace("Current session", "Current session · Up to 2x")
+        self.assertNotEqual(screen, SCREEN)
+        self.assertEqual(usage.parse_claude(screen, NOW), usage.parse_claude(SCREEN, NOW))
+
     def test_reset_with_elapsed_window_progress(self):
         for elapsed in ("1h 30m", "2h", "5m"):
             screen = SCREEN.replace("10:20pm (UTC)", f"10:20pm (UTC) · {elapsed} of 5h")
