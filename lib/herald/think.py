@@ -1918,6 +1918,10 @@ def _run_codex(prompt: str, *, model: str | None, effort: str | None, cwd: Path,
     cmd += _codex_agent_args()
     if lean:
         cmd += ["--ephemeral", "-c", "project_doc_max_bytes=0"]
+    elif not resume and (scratch := _private_scratch()) and scratch.name.startswith("once-"):
+        # A one-shot private prompt never resumes. Avoid opening a persistent
+        # thread store on the read-only filesystem. Topics still use RAM state.
+        cmd.append("--ephemeral")
     if permission_mode == "plan":
         cmd += ["-c", 'sandbox_mode="read-only"']
     else:

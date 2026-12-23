@@ -35,6 +35,20 @@ _spec.loader.exec_module(guard)
 PRIVATE = {private.ENV: "1"}
 
 
+class PrivateCodex(unittest.TestCase):
+    def test_only_one_shot_prompts_skip_thread_storage(self):
+        for home, resume, ephemeral in (("once-test", None, True), ("topic-test", None, False),
+                                        ("once-test", "existing", False), (None, None, False)):
+            scratch = pathlib.Path(home) if home else None
+            with self.subTest(home=home, resume=resume), \
+                    mock.patch.object(think, "_private_scratch", return_value=scratch), \
+                    mock.patch.object(think, "_run_process") as run:
+                think._run_codex("test", model=None, effort=None, cwd=ROOT, timeout=1,
+                                 idle_timeout=1, append_system_prompt=None, json_schema=None,
+                                 resume=resume, permission_mode="plan", add_dirs=None)
+                self.assertEqual("--ephemeral" in run.call_args.args[1], ephemeral)
+
+
 def decide(tool: str, **tool_input) -> bool:
     return guard.decide({"tool_name": tool, "tool_input": tool_input,
                          "cwd": str(ROOT)})[0]
