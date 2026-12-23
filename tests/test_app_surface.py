@@ -148,6 +148,23 @@ class Harness(unittest.TestCase):
 
 
 class Api(Harness):
+    def test_managed_prompt_is_scoped_to_its_conversation_and_turn(self):
+        thread = self.topic()
+        other = self.topic("Other")
+        con = sqlite3.connect(":memory:", check_same_thread=False)
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE agent_jobs(id, topic, parent_turn, brief)")
+        con.execute("INSERT INTO agent_jobs VALUES('job', ?, 'start', 'Original brief')", (f"{self.store.chat_id}:{thread}",))
+        def fetch(t, turn="start"):
+            return self.app("GET", f"/v1/agent-prompt?thread={t}&turn={turn}&agent=managed-job")
+        with mock.patch("herald.db.query", side_effect=lambda sql, args: con.execute(sql, args).fetchall()):
+            self.assertEqual(fetch(thread), (200, {"prompt": "Original brief"}))
+            self.assertEqual(fetch(other), (200, {"prompt": None}))
+            self.assertEqual(fetch(thread, "later"), (200, {"prompt": None}))
+            self.store.set_private(thread, True)
+            self.assertEqual(fetch(thread), (200, {"prompt": None}))
+
     def test_identity_and_auth(self):
         self.assertEqual(self.app("GET", "/v1/settings")[0], 200)  # pins this device's token
         self.assertEqual(self.app("GET", "/v1/bootstrap", token="b" * 64)[0], 403)

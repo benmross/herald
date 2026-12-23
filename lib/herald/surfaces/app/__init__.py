@@ -657,6 +657,15 @@ class AppSurface(Surface):
     def bootstrap(self, device: str) -> dict:
         return server.api_bootstrap(self, device)
 
+    def agent_prompt(self, thread: int, turn: str, agent: str) -> str | None:
+        """Read the original assignment only when its transcript is opened."""
+        from ... import db
+        if not turn or not agent.startswith("managed-") or not self.store.topic(thread) or self.store.is_private(thread):
+            return None
+        rows = db.query("SELECT brief FROM agent_jobs WHERE id=? AND topic=? AND parent_turn=?",
+                        (agent.removeprefix("managed-"), self._address(thread).key, turn))
+        return rows[0]["brief"] if rows else None
+
     def tools(self, thread: int, turn: str) -> list:
         if not turn or self.store.is_private(thread):
             return []
