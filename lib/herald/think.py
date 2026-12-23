@@ -1357,6 +1357,10 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
         cmd += ["--tools", "", "--strict-mcp-config", "--setting-sources", "",
                 "--disable-slash-commands", "--no-session-persistence",
                 "--system-prompt", "Reply with one word."]
+    elif allowed_tools == []:
+        # An empty list means none, as it does for Kiro. --allowedTools only
+        # pre-approves, so leaving it out would hand the run every tool.
+        cmd += ["--tools", "", "--strict-mcp-config", "--disable-slash-commands"]
     elif (agent_scope.get() or {}).get("readonly"):
         cmd += ["--tools", "Read,Glob,Grep", "--strict-mcp-config", "--disable-slash-commands"]
     elif profile_args:
@@ -3063,6 +3067,9 @@ def think(prompt: str, *, label: str,
     default login or a conversation's account.
     `claude_account_preference` selects an exact subscription identity for a
     fresh conversation. Existing session ownership always wins.
+
+    `allowed_tools=[]` gives a Claude or Kiro run no tools at all: an answer
+    from the prompt alone, in one round trip. Codex cannot do this.
 
     `cancel_key`, if given, registers the underlying subprocess with
     `cancel()` under that key for exactly as long as this call is running --

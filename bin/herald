@@ -383,6 +383,9 @@ def cmd_restart(args) -> int:
 
 def cmd_think(args) -> int:
     if args.background or args.exec_cmd:
+        if args.no_tools:
+            print("--no-tools is only available for foreground prompts", file=sys.stderr)
+            return 2
         if args.engine not in (None, "claude") or args.private:
             print("This launcher requires non-private Claude. Use herald agent start for managed work.", file=sys.stderr)
             return 2
@@ -398,6 +401,9 @@ def cmd_think(args) -> int:
             return 1
         print(r["id"])
         return 0
+    if args.no_tools and think_mod.resolve_engine(args.engine) == "codex":
+        print("--no-tools needs claude or kiro: Codex has no way to run without its shell", file=sys.stderr)
+        return 2
     prompt = args.prompt or sys.stdin.read()
     if not prompt.strip():
         print("nothing to think about", file=sys.stderr)
@@ -410,6 +416,7 @@ def cmd_think(args) -> int:
             r = think_mod.think(prompt, label=args.label,
                                 model=args.model, cwd=args.cwd,
                                 engine=args.engine, effort=args.effort,
+                                allowed_tools=[] if args.no_tools else None,
                                 private=scratch)
         finally:
             if scratch is not None:
@@ -3565,6 +3572,9 @@ def main() -> int:
     t.add_argument("--private", action="store_true",
                    help="read anything, save and change nothing: a read-only "
                         "sandbox, no runs row, no transcript kept")
+    t.add_argument("--no-tools", action="store_true",
+                   help="answer from the prompt alone, without opening files or running "
+                        "anything; claude and kiro only")
     t.add_argument("-v", "--verbose", action="store_true")
     t.add_argument("--background", metavar="NAME",
                    help="start a Claude background session with this name and return its id "
