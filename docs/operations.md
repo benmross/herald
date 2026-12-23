@@ -458,7 +458,24 @@ suggestions stop, and previously offered moves cannot commit. New conversations
 can still choose an account with capacity because they have no existing cache.
 Set `switching_enabled` true to restore the account-move policy below.
 
-Telegram uses the normal quota-choice card for two situations:
+To switch only when waiting would also lose the cache, enable both settings.
+
+```bash
+herald config set engines.claude.accounts.switch_after_cache_only true
+herald config set engines.claude.accounts.switching_enabled true
+```
+
+This mode skips near-limit suggestions. A hard failure starts the one-minute
+choice timer only if a fresh reading shows an applicable window at 100% with
+a reset at least one hour after the failure. A shorter or unverified wait keeps
+the current account. Herald checks
+the continuation reserve instead of estimating the cost of replaying the
+transcript. This also works when the failed turn reported no context size.
+The target still needs fresh capacity, the configured margin, an eligible plan
+and room for concurrent reservations. An explicit wait keeps the current login.
+
+With the default `switch_after_cache_only=false`, the app and Telegram use
+the quota-choice card in two situations.
 
 - Near quota, a safe account change may be suggested before starting the next
   turn. The source must reach `switch_threshold`, the target must improve

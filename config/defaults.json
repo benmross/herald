@@ -73,6 +73,8 @@
         "enabled": false,
         "_switching_comment": "Set switching_enabled false to preserve existing conversations on their owning account, including at hard quota limits. Keep accounts.enabled true so bindings remain honored. New conversations can still choose an account with capacity.",
         "switching_enabled": true,
+        "_switch_after_cache_comment": "With switching_enabled, restrict moves to confirmed limits whose reset is at least an hour after the failure. Check the continuation reserve without charging extra for rebuilding an expired cache.",
+        "switch_after_cache_only": false,
         "cmd": "cswap",
         "preferred_plan": null,
         "switch_threshold": 90,

@@ -138,8 +138,10 @@ def make(con, ts: dict, progress: str = "", request: str = "", *, warning=False,
                  "I couldn't verify the reset time, so waiting means a retry in 15 minutes.")
     buttons = []
     if candidate:
-        lines.append(f"Switch account: {candidate['target_label']} ({candidate['target_pressure']:g}% used in its most-used applicable window). The cold-resume check includes "
-                     f"about {candidate['cold_tokens']:,} context tokens and a continuation reserve. "
+        check = (f"Waiting would also rebuild the cache. The other account has room for the {candidate['required_percent']:g}% continuation reserve."
+                 if candidate.get('after_cache') else
+                 f"The cold-resume check includes about {candidate['cold_tokens']:,} context tokens and a continuation reserve.")
+        lines.append(f"Switch account: {candidate['target_label']} ({candidate['target_pressure']:g}% used in its most-used applicable window). {check} "
                      "Your model, effort and conversation stay the same.")
         buttons.append([{'text': 'Switch Claude account', 'callback_data': f'limit:{token}:account'}])
     elif inspection.get('reason') and inspection.get('account_count', 0) > 1:
@@ -170,7 +172,7 @@ def make(con, ts: dict, progress: str = "", request: str = "", *, warning=False,
         lines.append("Choose an option to continue. This warning will not switch accounts on its own.")
     elif record.get('default_action') == 'account_or_wait':
         lines.append("If you don't choose within one minute, I'll recheck quota. I'll keep this account if it has recovered; "
-                     "otherwise I'll switch only if the other account still safely fits the cold resume. "
+                     "otherwise I'll switch only if the other account still has enough capacity. "
                      "If neither is ready, I'll wait for a verified reset. "
                      "Previous approvals do not carry over.")
     else:
@@ -192,7 +194,14 @@ def wait_at(con, ts, *, now=None, earliest=False):
             saved = claude_accounts.binding(ts.get('session_id'))
             model = ts.get('model') or config.get('engines.claude.model')
             source = next((r for r in rows if saved and all(r.get(k)==v for k,v in saved.items())),{})
-            budget, _ = claude_budget.estimate(con, ts) if earliest and claude_accounts.switching_enabled() else (None, '')
+            budget = None
+            if earliest and claude_accounts.switching_enabled():
+                if claude_accounts.switch_after_cache_only():
+                    if claude_accounts.cache_expires_before_reset(source, model, ts.get('last_ts') or now):
+                        reserve, _ = claude_budget.continuation_reserve()
+                        budget = dict(required_percent=reserve) if reserve else None
+                else:
+                    budget, _ = claude_budget.estimate(con, ts)
             times = []
             for row in rows:
                 owner = saved and all(row.get(k)==v for k,v in saved.items())

@@ -29,6 +29,19 @@ def switching_enabled() -> bool:
     return bool(config.get("engines.claude.accounts.switching_enabled", True))
 
 
+def switch_after_cache_only() -> bool:
+    return bool(config.get("engines.claude.accounts.switch_after_cache_only", False))
+
+
+def cache_expires_before_reset(source, model, failed_at):
+    """Use the failure time so the card delay and slot wait don't change policy."""
+    if pressure(source, model) != 100 or float(source['usageAgeSeconds']) > 300:
+        return False
+    return any(float(window['pct']) == 100 and
+               dt.datetime.fromisoformat(window['resetsAt'].replace('Z', '+00:00')).timestamp() >= failed_at + 3600
+               for _, window in windows(source, model))
+
+
 @contextmanager
 def _store(*, read_only=False):
     path = config.RAW / "claude-accounts.sqlite3"
@@ -217,13 +230,22 @@ def switch_plan(con, ts, *, hard=False):
         result.update(switching_disabled=True,
                       reason='Account switching is disabled to preserve this conversation’s cache.')
         return result
+    after_cache = switch_after_cache_only()
+    if after_cache and not (hard and cache_expires_before_reset(source, model, ts.get('last_ts') or time.time())):
+        result.update(switching_disabled=True,
+                      reason='No confirmed limit would keep this account blocked for an hour.')
+        return result
     if not hard:
         with _store() as store:
             last = store.execute('SELECT max(at) FROM moves WHERE session=?', (ts.get('session_id'),)).fetchone()[0]
         if last is not None and time.time() - last < cooldown:
             result['reason'] = 'This conversation recently changed accounts.'
             return result
-    budget, reason = claude_budget.estimate(con, dict(ts, _quota_plan=(source.get('plan') or {})))
+    if after_cache:
+        reserve, reason = claude_budget.continuation_reserve()
+        budget = dict(required_percent=reserve, after_cache=True) if reserve else None
+    else:
+        budget, reason = claude_budget.estimate(con, dict(ts, _quota_plan=(source.get('plan') or {})))
     if not budget:
         result['reason'] = reason
         return result
@@ -250,7 +272,7 @@ def switch_plan(con, ts, *, hard=False):
             continue
         choices.append((pct + committed, row, available, drift))
     if not choices:
-        result['reason'] = 'No other account has verified room for the cold resume plus a continuation reserve.'
+        result['reason'] = 'No other account has enough verified capacity to continue.'
         return result
     pct, target, available, drift = min(choices, key=lambda item: (
         -quotas.rank(quotas.claude(item[1], model, reserved(item[1], session=ts.get('session_id')))),
@@ -266,6 +288,8 @@ def commit_switch(session, plan, token, *, hard=False):
     """Commit a freshly rechecked choice; reserve budget against racing topics."""
     if not switching_enabled():
         raise AccountError('Claude account switching is disabled; keep the current account.')
+    if switch_after_cache_only() and not (hard and plan.get('after_cache')):
+        raise AccountError('This switch requires a verified reset beyond the cache lifetime.')
     now = time.time()
     previous, target = plan['source'], plan['target']
     with _store() as con:
@@ -393,6 +417,8 @@ def report(*, cached_only: bool = False) -> tuple[str, bool]:
     rows = accounts(cached_only=cached_only)
     lines = ["Claude accounts (account switching enabled)" if switching_enabled() else
              "Claude accounts (account switching disabled; conversations keep their account)"]
+    if switching_enabled() and switch_after_cache_only():
+        lines[0] = "Claude accounts (switch only when a usage limit blocks the account for at least an hour)"
     failed = not rows
     for row in rows:
         known = pressure(row)

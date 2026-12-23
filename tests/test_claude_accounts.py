@@ -35,6 +35,9 @@ class Accounts(unittest.TestCase):
         estimator = mock.patch.object(claude_budget, 'estimate', return_value=(self.budget,''))
         estimator.start()
         self.addCleanup(estimator.stop)
+        cache_only = mock.patch.object(ca, 'switch_after_cache_only', return_value=False)
+        cache_only.start()
+        self.addCleanup(cache_only.stop)
         switching = mock.patch.object(ca, 'switching_enabled', return_value=True)
         switching.start()
         self.addCleanup(switching.stop)
@@ -124,6 +127,47 @@ class Accounts(unittest.TestCase):
                 self.assertTrue(inspected['switching_disabled'])
                 self.assertEqual(self.choose('native-session')['number'], 1)
             self.assertEqual(self.choose()['number'], 2)
+
+    def test_cache_policy_requires_verified_long_hard_limit_and_preserves_session(self):
+        ca.bind('native-session', self.rows[0])
+        failed = int(time.time()) - 65
+        ts = dict(engine='claude', model='opus', effort='high', session_id='native-session',
+                  last_ts=failed, context_tokens=None)
+        window = self.rows[0]['usage']['fiveHour']
+        window['pct'] = 100
+        with mock.patch.object(ca, 'switch_after_cache_only', return_value=True), \
+                mock.patch.object(ca, 'accounts', return_value=self.rows), \
+                mock.patch.object(ca, 'enabled', return_value=True), \
+                mock.patch.object(config, 'enabled_engines', return_value=['claude']):
+            self.assertIsNone(ca.switch_plan(None, ts)['candidate'])
+            for seconds in (3599, 3600):
+                window['resetsAt'] = dt.datetime.fromtimestamp(failed + seconds, dt.timezone.utc).isoformat()
+                card, text, _ = limitchoice.make(None, ts, hard_limit=True)
+                if seconds < 3600:
+                    self.assertNotIn('default_action', card)
+                    self.assertNotIn('account', card)
+            self.assertEqual(card['default_action'], 'account_or_wait')
+            self.assertIn('rebuild the cache', text)
+            self.assertEqual(card['model_snapshot'], {'model': 'opus', 'effort': 'high'})
+            claude_budget.estimate.assert_not_called()
+            ca.commit_switch(ts['session_id'], card['account'], 'move', hard=True)
+            self.assertEqual(ca.binding(ts['session_id']), ca.identity(self.rows[1]))
+            self.assertEqual(ca.reserved(self.rows[1]), card['account']['required_percent'])
+
+    def test_cache_policy_rejects_unverified_limits_and_insufficient_room(self):
+        ca.bind('native-session', self.rows[0])
+        with mock.patch.object(ca, 'switch_after_cache_only', return_value=True):
+            self.assertIsNone(self.plan(hard=True)['candidate'])
+            self.rows[0]['usage']['fiveHour']['pct'] = 100
+            for row in self.rows:
+                row['usageAgeSeconds'] = 301
+                self.assertIsNone(self.plan(hard=True)['candidate'])
+                row['usageAgeSeconds'] = 1
+            self.rows[1]['usage']['sevenDay']['pct'] = 80
+            self.assertIsNone(self.plan(hard=True)['candidate'])
+            self.rows[1]['usage']['sevenDay']['pct'] = 10
+            self.rows[0]['usage']['fiveHour']['resetsAt'] = None
+            self.assertIsNone(self.plan(hard=True)['candidate'])
 
     def test_disabling_switching_rejects_a_previously_approved_plan(self):
         ca.bind('native-session', self.rows[0])

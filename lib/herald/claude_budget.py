@@ -140,8 +140,15 @@ def estimate(con, ts):
     cold_tokens = math.ceil(context * 1.25 + 32768)
     cold_units = 2 * cold_tokens + 5 * 8192
     predicted = 2 * sample['percent_per_unit'] * cold_units
+    reserve, reason = continuation_reserve()
+    if reserve is None:
+        return None, reason
+    return {'cold_tokens': cold_tokens, 'estimated_percent': predicted,
+            'required_percent': max(30, predicted + reserve), 'calibration_windows': sample['windows']}, ''
+
+
+def continuation_reserve():
     reserve = float(config.get('engines.claude.accounts.resume_reserve_percent', 20))
     if not math.isfinite(reserve) or not 10 <= reserve < 100:
         return None, 'The configured continuation reserve is invalid.'
-    return {'cold_tokens': cold_tokens, 'estimated_percent': predicted,
-            'required_percent': max(30, predicted + reserve), 'calibration_windows': sample['windows']}, ''
+    return reserve, ''
