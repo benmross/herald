@@ -134,7 +134,8 @@ class Accounts(unittest.TestCase):
         ts = dict(engine='claude', model='opus', effort='high', session_id='native-session',
                   last_ts=failed, context_tokens=None)
         window = self.rows[0]['usage']['fiveHour']
-        window['pct'] = 100
+        window['pct'] = 97  # Last reading just before the CLI reported exhaustion.
+        ts.update(context_tokens=420000, context_window=1000000)
         with mock.patch.object(ca, 'switch_after_cache_only', return_value=True), \
                 mock.patch.object(ca, 'accounts', return_value=self.rows), \
                 mock.patch.object(ca, 'enabled', return_value=True), \
@@ -148,6 +149,9 @@ class Accounts(unittest.TestCase):
                     self.assertNotIn('account', card)
             self.assertEqual(card['default_action'], 'account_or_wait')
             self.assertIn('rebuild the cache', text)
+            self.assertIn('420,000 of 1,000,000 tokens (42%)', text)
+            self.assertIn('5-hour 100% left', text)
+            self.assertIn('same Claude session', text)
             self.assertEqual(card['model_snapshot'], {'model': 'opus', 'effort': 'high'})
             claude_budget.estimate.assert_not_called()
             ca.commit_switch(ts['session_id'], card['account'], 'move', hard=True)
@@ -157,6 +161,7 @@ class Accounts(unittest.TestCase):
     def test_cache_policy_rejects_unverified_limits_and_insufficient_room(self):
         ca.bind('native-session', self.rows[0])
         with mock.patch.object(ca, 'switch_after_cache_only', return_value=True):
+            self.rows[0]['usage']['fiveHour']['pct'] = 94
             self.assertIsNone(self.plan(hard=True)['candidate'])
             self.rows[0]['usage']['fiveHour']['pct'] = 100
             for row in self.rows:
@@ -265,6 +270,24 @@ class Accounts(unittest.TestCase):
         self.assertEqual(self.choose()['number'],1)
         ca.release('first')
         ca.commit_switch('second-session',second,'second',hard=True)
+
+    def test_quota_error_cannot_erase_last_prompt(self):
+        state = {}
+        measured = {"input_tokens": 8, "cache_read_input_tokens": 420000}
+        for usage in (measured, {"input_tokens": 0, "output_tokens": 0}, None):
+            think._handle_stream_line(json.dumps({"type": "assistant", "message": {"usage": usage}}),
+                                      state, None)
+        self.assertEqual(state["last_assistant_usage"], measured)
+
+    def test_previous_prompt_is_display_only_and_session_scoped(self):
+        import sqlite3
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.execute("CREATE TABLE runs(session_id, ts, context_tokens)")
+        con.executemany("INSERT INTO runs VALUES(?,?,?)", [('a',1,120), ('a',2,0), ('b',3,500)])
+        ts = dict(session_id='a', context_window=1000, context_tokens=None)
+        self.assertEqual(limitchoice.last_context(con, ts), 120)
+        self.assertIsNone(ts['context_tokens'])
 
     def test_quota_failure_keeps_latest_context_and_is_not_hidden_by_launch_stderr(self):
         payload={'session_id':'failed-session','is_error':True,'result':"You've hit your session limit",'usage':{

@@ -466,11 +466,11 @@ herald config set engines.claude.accounts.switching_enabled true
 ```
 
 This mode skips near-limit suggestions. A hard failure starts the one-minute
-choice timer only if a fresh reading shows an applicable window at 100% with
-a reset at least one hour after the failure. A shorter or unverified wait keeps
-the current account. Herald checks
-the continuation reserve instead of estimating the cost of replaying the
-transcript. This also works when the failed turn reported no context size.
+choice timer if a fresh reading shows an applicable window at 95% or more with
+a reset at least one hour after the failure. The CLI failure confirms the limit
+even when the latest reading predates it. A shorter or unverified wait keeps
+the current account. Herald checks the continuation reserve set by
+`engines.claude.accounts.resume_reserve_percent` (20 by default).
 The target still needs fresh capacity, the configured margin, an eligible plan
 and room for concurrent reservations. An explicit wait keeps the current login.
 

@@ -66,6 +66,7 @@ class AccountChoices(unittest.TestCase):
         self.state=json.loads(json.dumps(self.state))
         ts=self.state['threads'][KEY];card=ts[limitchoice.KEY]
         self.assertEqual(ts['context_tokens'],250000)
+        ts['context_window'] = 260000  # Ordinary rotation must not replace the paused session.
         self.assertIn('one minute',card['text'])
         with mock.patch.object(self.tg.time,'time',return_value=card['default_at']-1):
             self.tg._default_limit_choice(self.state,KEY,card)

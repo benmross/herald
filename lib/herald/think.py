@@ -1225,7 +1225,11 @@ def _handle_stream_line(line: str, state: dict, on_progress,
 
     if kind_top == "assistant":
         message = candidate.get("message") or {}
-        state["last_assistant_usage"] = message.get("usage")
+        # Claude appends a synthetic zero-usage assistant error at quota.
+        # Only an actual prompt can replace the last measured context size.
+        usage = message.get("usage") or {}
+        if any(usage.get(k) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")):
+            state["last_assistant_usage"] = usage
         # The model just finished a round trip. Everything since the previous
         # boundary was it thinking and generating.
         if mark is not None:
@@ -2667,11 +2671,15 @@ def _log_anomaly(stage: str, label: str, model: str, resume: str | None,
         pass
 
 
+def _context_window(payload):
+    windows = [m.get("contextWindow") for m in (payload.get("modelUsage") or {}).values()
+               if isinstance(m, dict) and m.get("contextWindow")]
+    return payload.get("context_window") or max(windows, default=None)
+
+
 def _ok_result(payload: dict, engine: str, model: str | None,
                duration_ms: int, context_tokens: int | None = None) -> tuple[Result, dict]:
     usage = payload.get("usage") or {}
-    windows = [m.get("contextWindow") for m in (payload.get("modelUsage") or {}).values()
-               if isinstance(m, dict) and m.get("contextWindow")]
     result = Result(
         ok=True,
         text=payload.get("result", "") or "",
@@ -2683,7 +2691,7 @@ def _ok_result(payload: dict, engine: str, model: str | None,
         structured=payload.get("structured_output"),
         denials=payload.get("permission_denials") or [],
         context_tokens=context_tokens,
-        context_window=payload.get("context_window") or (max(windows) if windows else None),
+        context_window=_context_window(payload),
         credits_used=payload.get("credits_used"),
     )
     return result, usage
@@ -3396,7 +3404,8 @@ def think(prompt: str, *, label: str,
     return Result(ok=False, engine=engine, model=model, duration_ms=elapsed,
                   credits_used=kiro_credits,
                   session_id=failed_session,
-                  rate_limited=limited, error=engine_error, context_tokens=context_tokens)
+                  rate_limited=limited, error=engine_error, context_tokens=context_tokens,
+                  context_window=_context_window(payload or {}))
 
 
 

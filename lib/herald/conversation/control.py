@@ -81,6 +81,11 @@ def session_info(address: Address) -> dict:
     key = address.key
     ts, private = _topic(key)
     engine, model, effort = topicstatus.resolved(ts)
+    tokens = ts.get("context_tokens")
+    if not tokens and engine == "claude" and not private and ts.get("context_window"):
+        from .. import limitchoice
+        with db.session() as con:
+            tokens = limitchoice.last_context(con, ts)
     live = c._live_turns.get(key)
     running = None
     if live is not None:
@@ -89,7 +94,7 @@ def session_info(address: Address) -> dict:
             "effort_label": topicstatus.thinking(ts),
             "account": None if private else c._account_label(ts, engine),
             "session": _session(ts, private),
-            "context": {"tokens": ts.get("context_tokens"), "window": ts.get("context_window")},
+            "context": {"tokens": tokens, "window": ts.get("context_window")},
             "cwd": str(config.ROOT), "machine": socket.gethostname(), "branch": _git_branch(),
             "running": running, "private": bool(private),
             "todos": list(getattr(live, "todos", None) or []) if live is not None else None}

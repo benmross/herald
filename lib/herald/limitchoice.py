@@ -77,6 +77,16 @@ def clock(at: float) -> str:
     return f"{value.strftime('%a %-d %b')} at {config.clock(value)}"
 
 
+def last_context(con, ts):
+    """Display only. Never use a previous turn's size to approve a move."""
+    tokens = ts.get("context_tokens")
+    if tokens or not ts.get("session_id") or not ts.get("context_window") or con is None:
+        return tokens
+    row = con.execute("SELECT context_tokens FROM runs WHERE session_id=? AND context_tokens>0 "
+                      "ORDER BY ts DESC LIMIT 1", (ts["session_id"],)).fetchone()
+    return row[0] if row else None
+
+
 def make(con, ts: dict, progress: str = "", request: str = "", *, warning=False,
          hard_limit=False, inspection=None) -> tuple[dict, str, list]:
     engine = ts["engine"]
@@ -130,6 +140,12 @@ def make(con, ts: dict, progress: str = "", request: str = "", *, warning=False,
     source = inspection.get('source') or {}
     if source.get('email'):
         lines.append('Current Claude account: ' + (source.get('alias') or source['email']))
+    if engine == "claude" and not warning:
+        tokens, window = last_context(con, ts), ts.get("context_window")
+        if tokens and window:
+            lines.append(f"Last measured context: {tokens:,} of {window:,} tokens ({tokens/window:.0%}).")
+        else:
+            lines.append("Claude paused because of account usage. Your conversation is saved.")
     if request:
         lines.append("Task: " + clip(request, 300))
     if progress:
@@ -138,14 +154,16 @@ def make(con, ts: dict, progress: str = "", request: str = "", *, warning=False,
                  "I couldn't verify the reset time, so waiting means a retry in 15 minutes.")
     buttons = []
     if candidate:
-        check = (f"Waiting would also rebuild the cache. The other account has room for the {candidate['required_percent']:g}% continuation reserve."
-                 if candidate.get('after_cache') else
-                 f"The cold-resume check includes about {candidate['cold_tokens']:,} context tokens and a continuation reserve.")
-        lines.append(f"Switch account: {candidate['target_label']} ({candidate['target_pressure']:g}% used in its most-used applicable window). {check} "
-                     "Your model, effort and conversation stay the same.")
+        remaining = candidate.get('target_remaining', {})
+        room = ", ".join(f"{label} {remaining[k]:g}% left" for k, label in
+                         (("fiveHour", "5-hour"), ("sevenDay", "weekly")) if k in remaining)
+        label = candidate['target_label']
+        lines.append(f"Switch to {label}" + (f" ({room})" if room else "") +
+                     ". You'll keep the same Claude session, context, model and effort. "
+                     "Claude may need to rebuild the cache.")
         buttons.append([{'text': 'Switch Claude account', 'callback_data': f'limit:{token}:account'}])
     elif inspection.get('reason') and inspection.get('account_count', 0) > 1:
-        lines.append('Account switch unavailable: ' + inspection['reason'])
+        lines.append(inspection['reason'])
     if warning or inspection.get('current_ready'):
         buttons.append([{'text':'Continue current account', 'callback_data':f'limit:{token}:keep'}])
     if snapshot:
@@ -153,8 +171,8 @@ def make(con, ts: dict, progress: str = "", request: str = "", *, warning=False,
         effort = config.get(f"engines.{other}.effort") or "CLI default"
         remaining = "; ".join(f"{w['label']}: {100 - w['used_percent']:g}% remaining"
                               for w in snapshot["windows"])
-        lines.append(f"Switch now: {other.capitalize()} / {model}, effort {effort}. {remaining}. "
-                     "It will continue from the saved work in a new session.")
+        lines.append(f"Switch to {other.capitalize()} / {model}, effort {effort}. {remaining}. "
+                     "This starts a new session with the saved work.")
         buttons.append([{"text": f"Switch to {other.capitalize()} default",
                          "callback_data": f"limit:{token}:switch"}])
     elif other:
@@ -171,8 +189,8 @@ def make(con, ts: dict, progress: str = "", request: str = "", *, warning=False,
     if warning:
         lines.append("Choose an option to continue. This warning will not switch accounts on its own.")
     elif record.get('default_action') == 'account_or_wait':
-        lines.append("If you don't choose within one minute, I'll recheck quota. I'll keep this account if it has recovered; "
-                     "otherwise I'll switch only if the other account still has enough capacity. "
+        lines.append("In one minute I'll recheck both accounts. If this one is still blocked, I'll switch to "
+                     "another Claude account with enough usage left. "
                      "If neither is ready, I'll wait for a verified reset. "
                      "Previous approvals do not carry over.")
     else:

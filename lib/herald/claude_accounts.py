@@ -35,9 +35,12 @@ def switch_after_cache_only() -> bool:
 
 def cache_expires_before_reset(source, model, failed_at):
     """Use the failure time so the card delay and slot wait don't change policy."""
-    if pressure(source, model) != 100 or float(source['usageAgeSeconds']) > 300:
+    # The CLI has already rejected the turn. Use the same threshold as the
+    # reset shown on the card, since the usage sample can predate the error.
+    from .limitresume import FULL_PERCENT
+    if pressure(source, model) is None or float(source['usageAgeSeconds']) > 300:
         return False
-    return any(float(window['pct']) == 100 and
+    return any(float(window['pct']) >= FULL_PERCENT and
                dt.datetime.fromisoformat(window['resetsAt'].replace('Z', '+00:00')).timestamp() >= failed_at + 3600
                for _, window in windows(source, model))
 
@@ -233,7 +236,7 @@ def switch_plan(con, ts, *, hard=False):
     after_cache = switch_after_cache_only()
     if after_cache and not (hard and cache_expires_before_reset(source, model, ts.get('last_ts') or time.time())):
         result.update(switching_disabled=True,
-                      reason='No confirmed limit would keep this account blocked for an hour.')
+                      reason='I only switch automatically when fresh usage shows a reset at least an hour after the pause. To switch now, use /account and then send “continue”.')
         return result
     if not hard:
         with _store() as store:
@@ -280,6 +283,7 @@ def switch_plan(con, ts, *, hard=False):
     result['candidate'] = dict(budget, source={k:source[k] for k in ('email','organizationUuid')},
                                target={k:target[k] for k in ('email','organizationUuid')},
                                target_label=target.get('alias') or target['email'], source_pressure=current,
+                               target_remaining={name: 100 - float(w['pct']) for name, w in windows(target, model)},
                                target_pressure=pressure(target, model), available_percent=available, drift_percent=drift)
     return result
 

@@ -991,7 +991,7 @@ def handle(inbound: Inbound, state: dict) -> None:
     if pv is not None:
         reason = None if ts.get("session_id") else "no session yet"
     else:
-        reason = None if target or meta.get('agent_generation') or meta.get('approval_session') or ts.pop('_crash_resume', False) else should_rotate(ts, is_general)
+        reason = None if target or meta.get('account_request') or meta.get('agent_generation') or meta.get('approval_session') or ts.pop('_crash_resume', False) else should_rotate(ts, is_general)
     if pv is None and reason and ts.get("session_id"):
         if reason.endswith("(General)"):
             ts.pop("work", None)
@@ -1266,6 +1266,8 @@ def handle(inbound: Inbound, state: dict) -> None:
         ts["last_ts"] = time.time()
         if not result.ok and not result.cancelled and result.rate_limited and pv is None:
             from . import limits
+            if getattr(result, 'context_window', None):
+                ts['context_window'] = result.context_window
             if getattr(result, 'context_tokens', None):
                 ts['context_tokens'] = result.context_tokens
             elif limitchoice.hard_quota(result.error):
@@ -2265,6 +2267,8 @@ def _saved_answer(row: dict, state: dict) -> bool:
     ts = thread_state(state, key)
     ts.update(json.loads(row['snapshot']))
     ts.update(session_id=result.get('session_id') or row['session_id'], last_ts=time.time())
+    if result.get('context_window'):
+        ts['context_window'] = result['context_window']
     if result.get('context_tokens'):
         ts['context_tokens'] = result['context_tokens']
     elif not result.get('ok') and limitchoice.hard_quota(result.get('error')):
