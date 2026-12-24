@@ -257,7 +257,7 @@ class AppHandler(BaseHTTPRequestHandler):
         if verb == "DELETE" and path.startswith("/v1/queue/"):
             return {"ok": True, "removed": sf.unqueue(int(path.rsplit("/", 1)[1]))}
         if verb == "GET" and path == "/v1/agent-prompt":
-            return {"prompt": sf.agent_prompt(int(q("thread", "0") or 0), q("turn", ""), q("agent", ""))}
+            return sf.agent_prompt(int(q("thread", "0") or 0), q("turn", ""), q("agent", ""))
         if verb == "GET" and path == "/v1/context":
             return sf.context(int(q("thread", "0") or 0))
         if verb == "GET" and path == "/v1/usage":

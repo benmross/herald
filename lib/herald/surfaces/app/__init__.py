@@ -657,14 +657,28 @@ class AppSurface(Surface):
     def bootstrap(self, device: str) -> dict:
         return server.api_bootstrap(self, device)
 
-    def agent_prompt(self, thread: int, turn: str, agent: str) -> str | None:
-        """Read the original assignment only when its transcript is opened."""
+    def agent_prompt(self, thread: int, turn: str, agent: str) -> dict:
+        """Link earlier runs by saved engine session, never by the worker's display name."""
         from ... import db
         if not turn or not agent.startswith("managed-") or not self.store.topic(thread) or self.store.is_private(thread):
-            return None
-        rows = db.query("SELECT brief FROM agent_jobs WHERE id=? AND topic=? AND parent_turn=?",
-                        (agent.removeprefix("managed-"), self._address(thread).key, turn))
-        return rows[0]["brief"] if rows else None
+            return {"prompt": None}
+        topic = self._address(thread).key
+        rows = db.query("""SELECT brief, generation, engine, session, created FROM agent_jobs
+                           WHERE id=? AND topic=? AND parent_turn=?""",
+                        (agent.removeprefix("managed-"), topic, turn))
+        if not rows:
+            return {"prompt": None}
+        job = rows[0]
+        reply = {"prompt": job["brief"]}
+        if job["session"]:
+            earlier = db.query("""SELECT 'managed-' || id AS agent, parent_turn AS turn,
+                                         coalesce(started, created) AS started, state, brief AS prompt
+                                  FROM agent_jobs WHERE topic=? AND generation=? AND engine=?
+                                  AND session=? AND created<? ORDER BY created, id""",
+                               (topic, job["generation"], job["engine"], job["session"], job["created"]))
+            if earlier:
+                reply["earlier"] = [dict(row) for row in earlier]
+        return reply
 
     def tools(self, thread: int, turn: str) -> list:
         if not turn or self.store.is_private(thread):

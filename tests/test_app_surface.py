@@ -154,11 +154,20 @@ class Api(Harness):
         con = sqlite3.connect(":memory:", check_same_thread=False)
         self.addCleanup(con.close)
         con.row_factory = sqlite3.Row
-        con.execute("CREATE TABLE agent_jobs(id, topic, parent_turn, brief)")
-        con.execute("INSERT INTO agent_jobs VALUES('job', ?, 'start', 'Original brief')", (f"{self.store.chat_id}:{thread}",))
+        con.execute("CREATE TABLE agent_jobs(id, topic, parent_turn, brief, generation, engine, session, created, started, state)")
+        con.execute("INSERT INTO agent_jobs VALUES('job', ?, 'start', 'Original brief', 'g', 'e', 's', 5, NULL, 'running')", (f"{self.store.chat_id}:{thread}",))
         def fetch(t, turn="start"):
             return self.app("GET", f"/v1/agent-prompt?thread={t}&turn={turn}&agent=managed-job")
         with mock.patch("herald.db.query", side_effect=lambda sql, args: con.execute(sql, args).fetchall()):
+            self.assertEqual(fetch(thread), (200, {"prompt": "Original brief"}))
+            con.executemany("""INSERT INTO agent_jobs VALUES(?, ?, 'first', 'Prior brief', ?, ?, ?, ?, NULL, 'failed')""",
+                            [(str(i), f"{self.store.chat_id}:{t}", g, e, sid, i) for i, (t, g, e, sid) in enumerate([
+                                (other, "g", "e", "s"), (thread, "old", "e", "s"), (thread, "g", "x", "s"),
+                                (thread, "g", "e", "different"), (thread, "g", "e", "s"),
+                                (thread, "g", "e", "s"), (thread, "g", "e", "s")])])
+            self.assertEqual(fetch(thread)[1]["earlier"], [
+                {"agent": "managed-4", "turn": "first", "started": 4, "state": "failed", "prompt": "Prior brief"}])
+            con.execute("UPDATE agent_jobs SET session=''")
             self.assertEqual(fetch(thread), (200, {"prompt": "Original brief"}))
             self.assertEqual(fetch(other), (200, {"prompt": None}))
             self.assertEqual(fetch(thread, "later"), (200, {"prompt": None}))
