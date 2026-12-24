@@ -525,6 +525,15 @@ The surfaces daemon owns the queue and delivers reports across turns.
 The job row remains pending until the reviewing parent's successful answer
 commits. Each provider keeps its own transport and account checks.
 
+The same daemon watches what needs no model (`conversation/waits.py`): commands
+queued for a machine (`jobs.py`), what a conversation or worker ended its turn to
+wait for (`waiting.py`), and unattended runs that stand idle (`longrun.py`). The
+CLI only writes rows and the daemon alone acts on them. A job runs under a small
+runner on its own machine, so neither the daemon nor a connection is part of it.
+A wake becomes an unfinished turn in the turn journal in the same commit that
+marks it as told, which is what makes it survive a restart and happen once. Every
+check keeps four answers apart: over, not over, machine away, and check broken.
+
 Codex can optionally use multiple subscription logins through
 `lib/herald/codex_accounts.py`. Each login has a separate native credential
 directory; public identity and quotas come from app-server metadata calls in

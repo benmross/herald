@@ -1,6 +1,7 @@
 """Which login a worker takes, and going on elsewhere when one is used up."""
 import copy
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -103,12 +104,10 @@ class Choosing(Fixture):
 class Moving(Fixture):
     def setUp(self):
         super().setUp()
-        git = lambda *w: subprocess.run(["git", "-C", str(self.tmp), "-c", "user.name=t", "-c", "user.email=t@t", *w],  # noqa: E731
-                                        check=True, capture_output=True)
-        git("init", "-q", "-b", "cave")
+        self.git("init", "-q", "-b", "cave")
         (self.tmp / "cave.txt").write_text("walls\n")
-        git("add", "cave.txt")
-        git("commit", "-qm", "Dig the walls")
+        self.git("add", "cave.txt")
+        self.git("commit", "-qm", "Before anyone came", "--date=2020-01-01", GIT_COMMITTER_DATE="2020-01-01T00:00:00")
         (self.tmp / "roof.txt").write_text("half\n")
         self.transcript = self.tmp / "old-session.jsonl"
         self.transcript.write_text("\n".join(json.dumps(d) for d in (
@@ -119,10 +118,15 @@ class Moving(Fixture):
         find.start()
         self.addCleanup(find.stop)
 
+    def git(self, *words, **env):
+        subprocess.run(["git", "-C", str(self.tmp), "-c", "user.name=t", "-c", "user.email=t@t", *words],
+                       check=True, capture_output=True, env={**os.environ, **env})
+
     def stopped(self):
         """A long worker on login 2 that a follow-up reached and a limit stopped."""
         self.start(login="2")
         self.run_next(think.Result(ok=True, text="walls done", session_id="old-session"))
+        self.git("commit", "-q", "--allow-empty", "-m", "Dig the walls")
         agents.operate(self.ctx, Args(operation="followup", id=self.rows()[0]["id"], message="make the roof round", key=None))
         self.run_next(think.Result(ok=False, rate_limited=True, error="You've hit your 5-hour limit", session_id="old-session"))
         return self.rows()[-1]
@@ -140,6 +144,7 @@ class Moving(Fixture):
                      "Branch cave", "Dig the walls", "?? roof.txt", "do not carry over"):
             self.assertIn(part, brief)
         self.assertNotIn("PRIVATE BODY", brief)
+        self.assertNotIn("Before anyone came", brief)
         self.assertEqual(agents.move(self.ctx, Args(id=old["id"], login=None))["id"], new["id"], "one step, once")
         seen = self.run_next(think.Result(ok=True, text="roofed"))
         self.assertEqual((seen["resume"], seen["claude_account_preference"]["email"]), (None, self.rows_[0]["email"]))
