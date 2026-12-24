@@ -1482,8 +1482,10 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
             cmd += ["--mcp-config", json.dumps({"mcpServers": {"herald": {
                         "command": config.python(), "args": [str(config.ROOT / "tools" / "look_server.py")]}}}),
                     "--allowedTools", "mcp__herald__" + TOOL]
-    elif profile_args:
-        cmd += profile_args
+    else:
+        cmd += profile_args or []
+        if not native_agents():
+            cmd += ["--disallowedTools", ",".join(_AGENT_TOOLS + ("Workflow",))]
     if model:
         cmd += ["--model", model]
     if effort:
@@ -1977,8 +1979,19 @@ def _handle_codex_line(line: str, state: dict, on_progress,
         return
 
 
+def native_agents() -> bool:
+    """Whether an engine may start its own subagents. Only when Herald's
+    workers are off: those are the one way to delegate (24 Dec 2026), because
+    Herald can show, message, resume and account for them on every engine."""
+    return not config.get("engines.delegation.enabled", True)
+
+
 def _codex_agent_args() -> list[str]:
-    """Apply the same native worker defaults to each login and transport."""
+    """Apply the same native worker rules to each login and transport."""
+    if not native_agents():
+        # Turning off the multi_agent features leaves spawn_agent in place on
+        # 0.177.1; this setting removes every collaboration tool.
+        return ["-c", "agents.enabled=false"]
     args = []
     for key in ("default_subagent_model", "default_subagent_reasoning_effort"):
         value = config.get(f"engines.codex.{key}")
@@ -2941,7 +2954,7 @@ _BACKGROUNDED = re.compile(r"backgrounded\s*\S\s*([0-9a-f]{6,})")
 # definitions duplicating `herald ask`, `herald notify` and Herald's own
 # scheduling. SendUserFile only reaches a person watching in the Claude app,
 # never Telegram.
-HERALD_PROFILE_TOOLS = ("Bash", "Read", "Edit", "Write", "Agent", "Skill", "ToolSearch",
+HERALD_PROFILE_TOOLS = ("Bash", "Read", "Edit", "Write", "Skill", "ToolSearch",
                         "Monitor", "TaskStop", "WebSearch")
 
 # Where the person reads a profile session, for the prompt's {where} line.
@@ -3000,7 +3013,8 @@ def herald_profile_args(where: str = "background") -> list[str]:
     prompt = (prompt.replace("{host}", socket.gethostname())
               .replace("{where}", PROFILE_WHERE.get(where, PROFILE_WHERE["background"])).strip())
     # --tools is variadic, so a single-valued option must follow it.
-    return ["--tools", ",".join(HERALD_PROFILE_TOOLS), "--settings", str(path),
+    tools = HERALD_PROFILE_TOOLS + (("Agent",) if native_agents() else ())
+    return ["--tools", ",".join(tools), "--settings", str(path),
             "--system-prompt", prompt, "--strict-mcp-config"]
 
 
@@ -3045,6 +3059,8 @@ def launch_background(prompt: str = "", *, name: str, cwd: str | Path,
         for d in add_dirs or []:
             cmd += ["--add-dir", d]
         cmd += herald_profile_args()
+        if not native_agents():
+            cmd += ["--disallowedTools", ",".join(_AGENT_TOOLS + ("Workflow",))]
         if remote_control:
             cmd += ["--remote-control", name]
         cmd += ["--name", name, "--permission-mode", "bypassPermissions"]

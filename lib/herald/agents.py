@@ -43,7 +43,7 @@ def instruction():
             + peers.GUIDE + "For permitted independent work use herald agent start --name NAME --engine ENGINE "
             "[--model ID --effort LEVEL] 'brief'. Prefer --engine auto for interchangeable work. "
             "Use herald agent models for exact choices. Default read-only. For writes add --write --cwd DIR "
-            "with separate ownership. Limit queue access with --no-jobs or repeated --job-machine NAME. Never duplicate work with native agents. "
+            "with separate ownership. Limit queue access with --no-jobs or repeated --job-machine NAME. Engines' own subagent tools are off, so delegate only this way. "
             "For shared branches or deployments reserve repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV via "
             "herald devices claim --exclusive, or --owns on a writer. Queue unattended work with --long --wait-reset even when a login is near its limit. Use an explicit engine without --login, "
             "and --peers topic or off to narrow coordination. "

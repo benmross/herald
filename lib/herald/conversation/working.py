@@ -57,6 +57,7 @@ QUIET_NOTE_SECONDS = 60
 # stopped). The note appears once a stretch has run this long, and lapses
 # back to "nothing new" if the counts stop arriving.
 THINKING_NOTE_SECONDS = 20
+WORKER_OUTPUT = 16_000     # characters of one worker call's output kept for its timeline
 THINKING_STALE_SECONDS = 15
 TOOL_BULLET = "‣"      # a single right-pointing bracket
 # A step's state, once its result is back. Before 10 Dec 2026 every step
@@ -160,6 +161,8 @@ class Working:
         self.last_segment: int | None = None
         self.todos: list = []                 # the latest plan, for the context panel
         self._agent_steps: dict[str, int] = {}
+        self._worker_said = ""                # a managed worker's latest text
+        self._worker_calls: dict[str, str] = {}  # its calls' summaries, until their input arrives
         self._thinking_emitted = 0.0
         self._agents: dict[str, AgentCard] = {}  # subagents, by their Agent call
         # Steps whose call id is known: id -> [line index, started, ended, ok]
@@ -393,9 +396,80 @@ class Working:
         if kind in ("agent_start", "agent_done"):
             self._publish_agent(card)
 
+    @property
+    def shows_tool_calls(self) -> bool:
+        return self._tool_detail
+
+    def worker_event(self, event, agent: str) -> None:
+        """One progress event of a managed worker, shown as the same event of
+        a conversation's own turn would be: what it writes between tool calls,
+        its calls in full and its thinking. Claude's narration arrives as
+        "text", which was dropped until 24 Dec 2026, so a Claude worker's
+        transcript was a list of commands with no words."""
+        kind, text = event.kind, event.text
+        if not text:
+            return
+        if kind == "tool_detail":
+            return self._worker_detail(text, agent)
+        if kind in ("thinking", "reasoning", "thinking_tokens"):
+            return self._worker_thinking(kind, text, agent)
+        if kind not in ("tool", "tool_done", "text", "commentary", "interim"):
+            return
+        self._thinking_since = None
+        if kind in ("tool", "tool_done"):
+            if kind == "tool" and event.tool:
+                self._worker_calls[event.tool] = text
+            self._agent_event("agent_" + kind, agent, text, event.tool)
+        else:
+            # A reply held for background work repeats the text before it.
+            if kind == "interim" and text.strip() == self._worker_said:
+                return
+            self._worker_said = text.strip()
+            self._agent_event("agent_text", agent, text)
+        self._publish_agents()
+
+    def _worker_detail(self, detail: str, agent: str) -> None:
+        if not self._tool_detail or self._is_private():
+            return
+        try:
+            info = json.loads(detail)
+        except ValueError:
+            return
+        tool = str(info.get("id") or "")
+        if not tool:
+            return
+        if info.get("state") == "running":
+            from .. import think
+            action = ({"can_background": True} if info.get("name") == "Bash"
+                      and think.can_background("agent-" + agent.removeprefix("managed-"), tool) else {})
+            self.emit("tool.started", id=tool, agent=agent, name=info.get("name"),
+                      summary=self._worker_calls.pop(tool, None), input=info.get("input"), **action)
+            return
+        output = info.get("output") or ""
+        if len(output) > WORKER_OUTPUT:
+            output = output[:WORKER_OUTPUT] + f"\n[{len(output) - WORKER_OUTPUT} more characters]"
+        self.emit("tool.finished", id=tool, agent=agent, name=info.get("name"),
+                  state="error" if info.get("state") == "error" else "ok", ms=info.get("ms"), output=output)
+
+    def _worker_thinking(self, kind: str, text: str, agent: str) -> None:
+        """Its own event type: an app from before it would draw a "thinking"
+        event with an agent in the conversation instead of the worker's view."""
+        if kind != "thinking_tokens":
+            self._thinking_since = None
+            self.emit("agent.thinking", id=agent, text=text)
+            return
+        now = time.monotonic()
+        if self._thinking_since is None:
+            self._thinking_since = now
+        if now - self._thinking_emitted >= 10:
+            self._thinking_emitted = now
+            self.emit("agent.thinking", id=agent, seconds=int(now - self._thinking_since))
+
     def _agent_stream(self, kind: str, agent: str, text: str, tool: str | None = None) -> None:
         if not self.surface.capabilities.events:
             return
+        if tool and self._tool_detail and agent.startswith("managed-"):
+            return      # sent once, in full, by _worker_detail
         if kind == "agent_start":
             self.emit("agent.started", id=agent, description=text)
         elif kind == "agent_tool":

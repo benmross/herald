@@ -43,6 +43,10 @@ class SessionProfile(unittest.TestCase):
         self.assertNotIn("{host}", prompt)
         tools = args[args.index("--tools") + 1].split(",")
         self.assertEqual(tuple(tools), think.HERALD_PROFILE_TOOLS)
+        self.assertNotIn("Agent", tools, "workers are the only way to delegate")
+        with _config({"engines.delegation.enabled": False}):
+            native = think.herald_profile_args()
+        self.assertIn("Agent", native[native.index("--tools") + 1].split(","))
         self.assertNotIn("SendUserFile", tools)
         self.assertNotIn("EnterWorktree", tools)
         self.assertIn("--strict-mcp-config", args)

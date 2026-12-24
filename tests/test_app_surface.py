@@ -166,6 +166,7 @@ class Api(Harness):
         with mock.patch("herald.db.query", side_effect=lambda sql, args: con.execute(sql, args).fetchall()):
             rows = self.app("GET", path)[1]
             self.assertEqual([(r["body"], r["status"]) for r in rows], [('new scope','pending'),('reply','offered')])
+            self.assertEqual([r["outgoing"] for r in rows], [False, True])
             self.assertEqual(self.app("GET", path.replace("managed-job","managed-other"))[1], [])
             self.assertEqual(len(self.app("GET", f"/v1/agent-messages?thread={other}")[1]), 1)
             self.store.set_private(other, True)

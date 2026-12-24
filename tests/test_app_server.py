@@ -216,7 +216,10 @@ class AppServerTests(unittest.TestCase):
             self.assertEqual(result.text, 'Done.' if delivered else 'Working on it.\n\nDone.')
 
     def test_native_subagent_overrides(self):
-        with patch.object(think.config, 'get', side_effect=['worker', 'medium']):
+        with patch.object(think, 'native_agents', return_value=False):
+            self.assertEqual(think._codex_agent_args(), ['-c', 'agents.enabled=false'])
+        with patch.object(think, 'native_agents', return_value=True), \
+             patch.object(think.config, 'get', side_effect=['worker', 'medium']):
             self.assertEqual(think._codex_agent_args(), [
                 '-c', 'agents.default_subagent_model="worker"',
                 '-c', 'agents.default_subagent_reasoning_effort="medium"'])

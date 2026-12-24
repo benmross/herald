@@ -1,4 +1,5 @@
 """Real conversation lifecycle with deterministic engine boundaries and no network."""
+import json
 from types import SimpleNamespace as Args
 from unittest import mock
 
@@ -81,6 +82,41 @@ class Managed(Fixture):
         self.assertEqual(agents.operate(self.ctx, args)[0]["session"], "saved")
         with self.assertRaisesRegex(ValueError, "Unknown"):
             agents.operate(dict(self.ctx, generation="new"), args)
+
+    def test_a_worker_is_shown_like_a_conversation(self):
+        sent = []
+        surface = mock.Mock()
+        surface.capabilities = mock.Mock(events=True, tool_calls=True, progress_under_reply=False)
+        surface.post_agent.return_value = None
+        def engine(prompt, **kw):
+            self.assertTrue(kw["tool_detail"])
+            say = kw["on_progress"]
+            say(think.Progress("text", "Looking at the log."))
+            say(think.Progress("tool", "Bash: cat log", tool="c1"))
+            say(think.Progress("tool_detail", json.dumps(dict(id="c1", name="Bash", input="cat log", state="running")), tool="c1"))
+            say(think.Progress("tool_done", "ok", tool="c1"))
+            say(think.Progress("tool_detail", json.dumps(dict(id="c1", name="Bash", output="x" * 20000, state="ok", ms=5)), tool="c1"))
+            say(think.Progress("thinking_tokens", "50"))
+            say(think.Progress("reasoning", "Compare the times"))
+            say(think.Progress("text", "Waiting on the build."))
+            self.assertTrue(say(think.Progress("interim", "Waiting on the build.")))
+            return think.Result(ok=True, text="report", session_id="child")
+        from herald.conversation import working
+        job = self.launch()["id"]
+        with mock.patch.object(think, "think", engine), \
+                mock.patch.object(working.Working, "emit", lambda view, type_, **data: sent.append((type_, data))), \
+                mock.patch.object(working.Working, "shows_tool_calls", True), \
+                mock.patch.object(core, "surface_of", return_value=surface):
+            workers.run(workers.claim(self.con, 1))
+        agent = "managed-" + job
+        sent = [(t, d) for t, d in sent if t not in ("agent.started", "agent.finished")]
+        self.assertEqual([t for t, _ in sent], ["text", "tool.started", "tool.finished", "agent.thinking",
+                                                "agent.thinking", "text"])
+        self.assertTrue(all(agent in (d.get("agent"), d.get("id")) for _, d in sent))
+        self.assertEqual((sent[1][1]["summary"], sent[1][1]["input"]), ("Bash: cat log", "cat log"))
+        self.assertIn("4000 more characters", sent[2][1]["output"])
+        self.assertEqual(sent[4][1]["text"], "Compare the times")
+        self.assertGreater(sent[5][1]["segment"], sent[0][1]["segment"])
 
     def test_no_silent_fresh_start(self):
         first = self.launch()["id"]

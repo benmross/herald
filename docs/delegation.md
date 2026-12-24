@@ -25,6 +25,11 @@ Start returns a job ID. To deduplicate a launch across turns, reuse a stable
 `--key` for that assignment. The default key combines the requesting turn
 and name. Reusing a key with a changed brief or scope fails.
 
+Workers are the only way a session delegates. While `engines.delegation.enabled`
+is on, Claude runs without its Agent tool and Codex with `agents.enabled=false`;
+Kiro's native subagents were already off. Turning delegation off gives Claude and
+Codex their own subagents back.
+
 In chat, do other useful work first. When only workers remain, yield and end
 the turn with a progress update. That releases the topic and chat slot. A
 follow-up starts a normal turn. Reports arrive automatically. Review evidence,

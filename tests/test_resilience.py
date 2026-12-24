@@ -106,7 +106,7 @@ class RestartGuardTests(unittest.TestCase):
 
     def _args(self, **kw):
         fields = {"units": ["herald-telegram.service"], "defer": False,
-                  "reason": None, "force": False}
+                  "reason": None, "force": False, "checkpoint_workers": False}
         fields.update(kw)
         return mock.Mock(**fields)
 
@@ -149,8 +149,7 @@ class RestartGuardTests(unittest.TestCase):
                 mock.patch("setup.services.restart",
                            return_value=(True, "")) as run:
             rc = self.herald.cmd_restart(
-                mock.Mock(units=["herald-brain.service"], defer=False,
-                          reason=None, force=False))
+                self._args(units=["herald-brain.service"]))
         self.assertEqual(rc, 0)
         run.assert_called_once()
 

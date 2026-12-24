@@ -516,7 +516,7 @@ provider for cycles without an explicit engine. In a forum's General topic,
 `telegram.general_codex_model` and `telegram.general_codex_effort` supply
 missing Codex choices. Other topics retain the provider defaults.
 `engines.codex.default_subagent_model` and `default_subagent_reasoning_effort`
-set native and managed Codex worker defaults. `engines.claude.accounts.preferred_plan`
+set the Codex worker defaults. `engines.claude.accounts.preferred_plan`
 breaks ties between eligible plans after explicit choices and reset pressure.
 All these settings default to null.
 

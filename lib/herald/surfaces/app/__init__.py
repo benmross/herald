@@ -674,7 +674,7 @@ class AppSurface(Surface):
             task = jobs[0][0]
         messages = [dict(r) for r in db.query("""
             SELECT 'instruction-'||i.id AS id, 'Main session' AS sender, j.name AS recipient,
-                   i.body, i.created, CASE WHEN i.historical THEN 'history'
+                   i.body, i.created, 0 AS outgoing, CASE WHEN i.historical THEN 'history'
                    WHEN i.offered IS NOT NULL THEN 'offered' WHEN j.finished IS NOT NULL
                    OR j.suppressed THEN 'unsent' ELSE 'pending' END AS status
             FROM agent_instructions i JOIN agent_jobs j ON j.id=i.job
@@ -684,12 +684,12 @@ class AppSurface(Surface):
         for r in db.query("""
             SELECT 'peer-'||m.id AS id, a.name AS sender, b.name AS recipient,
                    a.topic AS src, b.topic AS dst, m.body, m.created,
-                   CASE WHEN m.offered IS NOT NULL THEN 'offered' WHEN m.expires<=?
+                   m.sender IS ? AS outgoing, CASE WHEN m.offered IS NOT NULL THEN 'offered' WHEN m.expires<=?
                    THEN 'expired' ELSE 'pending' END AS status
             FROM agent_messages m JOIN agent_peers a ON a.id=m.sender
             JOIN agent_peers b ON b.id=m.recipient
             WHERE (a.topic=? OR b.topic=?) AND (? IS NULL OR m.sender=? OR m.recipient=?)""",
-                          (time.time(), topic, topic, peer, peer, peer)):
+                          (peer, time.time(), topic, topic, peer, peer, peer)):
             message = dict(r)
             other = {message.pop("src"), message.pop("dst")} - {topic}
             for key in other:
@@ -698,6 +698,8 @@ class AppSurface(Surface):
                     hidden.add(key)
             if not other & hidden:
                 messages.append(message)
+        for m in messages:
+            m["outgoing"] = bool(m["outgoing"])     # sent by the worker asked about
         return sorted(messages, key=lambda m: m["created"])
 
     def agent_prompt(self, thread: int, turn: str, agent: str) -> dict:

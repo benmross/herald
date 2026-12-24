@@ -390,6 +390,7 @@ class Capabilities:
 #:   tool.finished     id, agent, parent, state (ok|error), ms, output
 #:   thinking          seconds, tokens, text
 #:   agent.started     id, description
+#:   agent.thinking    id, seconds, text (a managed worker's thinking)
 #:   agent.finished    id, state (done|stopped|ended), report
 #:   input.received    message (ids), message_id (the first), step (the running turn's steps
 #:                     so far, or None); the event's turn is the running turn, or None
@@ -413,7 +414,7 @@ class Capabilities:
 #: Telegram ignores these: it renders the same turn as a progress card,
 #: narration messages and a reply, as it always has.
 EVENTS = ("turn.started", "text", "tool.started", "tool.finished", "thinking", "agent.started",
-          "agent.finished", "input.received", "input.steered", "request", "request.resolved",
+          "agent.thinking", "agent.finished", "input.received", "input.steered", "request", "request.resolved",
           "notice", "turn.ended", "files", "todos")
 
 

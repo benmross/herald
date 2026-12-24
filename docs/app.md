@@ -531,6 +531,9 @@ The data of each event is listed in `lib/herald/surfaces/model.py`
   and the call ID as `tool`. Only a live Claude Bash call can accept this
   request. A true `backgrounded` means Claude confirmed the switch. If the
   reply is false or times out, check the timeline before retrying.
+- `agent.thinking` {id, seconds?, text?}: a managed worker's thinking. `id` is
+  the worker. A worker's `text`, `tool.started` and `tool.finished` events carry
+  the same data as the conversation's own, with outputs cut at 16,000 characters.
 - `input.received` {message, message_id, step} and `input.steered`
   {message, message_id, step, after}: `message` is every id the input
   merged, `message_id` the first.

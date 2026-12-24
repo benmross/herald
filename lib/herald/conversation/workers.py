@@ -141,6 +141,9 @@ def card_for(job):
     if core.is_private(address.key):
         return
     view = Working(address, turn=job["parent_turn"])
+    # A job that waited comes back through a new view. Number its text after
+    # everything the last one sent, or the timeline replaces the earlier text.
+    view._segment = int(time.time())
     label = f"{job['name']} · {job['engine']} {job['model'] or 'default'} · {job['effort']}"
     key = "managed-" + job["id"]
     if job["card"]:
@@ -179,11 +182,8 @@ def run(job):
                 partial[:] = [event.text[-2000:]]
                 with db.session() as con:
                     con.execute("UPDATE agent_jobs SET report=? WHERE id=? AND finished IS NULL", (partial[0], key))
-            if (view and not core.is_private(job["topic"])
-                    and event.kind in ("tool", "tool_done", "commentary", "interim")):
-                kind = {"tool": "agent_tool", "tool_done": "agent_tool_done"}.get(event.kind, "agent_text")
-                view._agent_event(kind, "managed-" + key, event.text, event.tool)
-                view._publish_agents()
+            if view and not core.is_private(job["topic"]):
+                view.worker_event(event, "managed-" + key)
             return event.kind == "interim"
 
         rules = ("You are a managed worker. Report results to the parent. "
@@ -228,7 +228,7 @@ def run(job):
                           "Previous approvals do not carry over.")
             result = think.think(rules + notes + "\nAssignment\n" + job["brief"] + (row["steering"] or ""),
                 label="agent:" + key, engine=job["engine"], model=job["model"], effort=job["effort"],
-                cwd=job["cwd"], resume=job["session"], codex_transport="app-server", cancel_key="agent-" + key,
+                cwd=job["cwd"], resume=job["session"], codex_transport="app-server", cancel_key="agent-" + key, tool_detail=view is not None and view.shows_tool_calls,
                 permission_mode=None if job["writable"] else "plan", on_progress=progress, **account)
         if result.session_id:
             with db.session() as con:
