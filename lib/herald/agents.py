@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from . import capacity, claude_accounts, codex_accounts, config, db, longrun, private, think, transcripts, usage, waiting
+from . import capacity, claude_accounts, codex_accounts, config, db, longrun, peers, private, think, transcripts, usage, waiting
 
 changed = threading.Event()
 
@@ -38,10 +38,10 @@ def instruction():
     options = ", ".join(f"{e} {m or 'default'} {f}" for e in config.enabled_engines()
                         for m, f in [defaults(e)])
     return (f"\nManaged workers ({config.get('engines.delegation.max_workers', 3)} slots, defaults: {options}). "
-            "For permitted independent work use herald agent start --name NAME --engine ENGINE "
+            + peers.GUIDE + "For permitted independent work use herald agent start --name NAME --engine ENGINE "
             "[--model ID --effort LEVEL] 'brief'. Prefer --engine auto for interchangeable work. "
             "Use herald agent models for exact choices. Default read-only. For writes add --write --cwd DIR "
-            "with separate ownership. Never duplicate work with native agents. "
+            "with separate ownership. Limit queue access with --no-jobs or repeated --job-machine NAME. Never duplicate work with native agents. "
             "Reuse a worker with herald agent followup ID 'message' (live or finished) or "
             "herald agent resume ID [message] after it stops. Use the returned ID for the next report. "
             "To wait for a machine job, unit, process or log line run herald wait and end the turn; no model polls. "
@@ -122,7 +122,7 @@ def outstanding(topic, generation, root=None):
             AND (? IS NULL OR reviewed IS NOT ?) ORDER BY created""", (topic, generation, root, root))]
 
 
-def start(ctx, args):
+def start(ctx, args, *, previous=None):
     if not config.get("engines.delegation.enabled", True):
         raise ValueError("Managed delegation disabled")
     if args.write and (not config.get("engines.delegation.allow_writes", True) or not args.cwd):
@@ -133,6 +133,14 @@ def start(ctx, args):
     brief = Path(args.brief_file).read_text() if args.brief_file else args.brief
     if not brief or not brief.strip():
         raise ValueError("Supply a brief or --brief-file")
+    allowed = getattr(args, "job_machines", None)
+    if allowed is not None:
+        from . import devices
+        if not args.write or set(allowed) - devices.machines().keys():
+            raise ValueError("Job permissions require a writer and configured machines")
+    policy = json.dumps(sorted(set(allowed))) if allowed is not None else None
+    if previous:
+        policy = previous["job_machines"]
     device = getattr(args, "device", None)
     if device:
         from . import devices
@@ -152,18 +160,29 @@ def start(ctx, args):
                 "SELECT 1 FROM telegram_turns WHERE id=? AND topic=? AND status='running'",
                 (ctx["root"], ctx["topic"])).fetchone():
             raise ValueError("The requesting turn ended")
+        if previous:
+            check_latest(con, previous, key)
         con.execute("""INSERT INTO agent_jobs
-            (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,login,long)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(topic,generation,assignment) DO NOTHING""",
+            (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,login,long,task_id,job_machines)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(topic,generation,assignment) DO NOTHING""",
             (job, ctx["topic"], ctx["generation"], json.dumps(ctx["address"]) if ctx.get("address") else None,
              ctx["turn"], key, args.name, brief, str(cwd), args.write, engine, model, effort, time.time(), device,
-             login, long))
+             login, long, previous["task_id"] if previous else job, policy))
         row = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND assignment=?",
                           (ctx["topic"], ctx["generation"], key)).fetchone()
-        if (row["brief"], row["cwd"], row["writable"], row["device"]) != (brief, str(cwd), args.write, device) or (
+        if row["job_machines"] != policy or (row["brief"], row["cwd"], row["writable"], row["device"]) != (
+                brief, str(cwd), args.write, device) or (
                 args.engine != "auto" and (row["engine"], row["model"], row["effort"]) != (engine, model, effort)):
             raise ValueError("Assignment key reused for different work. Choose another --key.")
         return dict(row)
+
+
+def check_latest(con, row, key):
+    latest = con.execute("""SELECT id,assignment FROM agent_jobs WHERE topic=? AND generation=? AND task_id=?
+                            ORDER BY created DESC,rowid DESC LIMIT 1""",
+                         (row["topic"], row["generation"], row["task_id"])).fetchone()
+    if latest and latest["id"] != row["id"] and latest["assignment"] != key:
+        raise ValueError(f"That assignment continued as {latest['id']}. Use the latest report.")
 
 
 def _continue(con, ctx, row, args):
@@ -201,13 +220,14 @@ def _continue(con, ctx, row, args):
             AND state IN ('queued','running','waiting','cancelling')""", (row["engine"], row["session"])).fetchone()
         if active:
             raise ValueError("That session is already active. Use herald agent status for its current ID.")
+    check_latest(con, row, key)
     job = uuid.uuid4().hex[:16]
     con.execute("""INSERT INTO agent_jobs
-        (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,session,login,long)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,session,login,long,task_id,job_machines)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (job, ctx["topic"], ctx["generation"], json.dumps(ctx["address"]) if ctx.get("address") else None,
          ctx["turn"], key, row["name"], brief, row["cwd"], row["writable"], row["engine"], row["model"],
-         row["effort"], time.time(), row["device"], row["session"], row["login"], row["long"]))
+         row["effort"], time.time(), row["device"], row["session"], row["login"], row["long"], row["task_id"], row["job_machines"]))
     return con.execute("SELECT * FROM agent_jobs WHERE id=?", (job,)).fetchone()
 
 
@@ -308,7 +328,7 @@ def move(ctx, args):
     go = argparse.Namespace(name=row["name"], key=key, brief=takeover(row, chain), brief_file=None, cwd=row["cwd"],
                             write=bool(row["writable"]), device=row["device"], engine=row["engine"], model=row["model"],
                             effort=row["effort"], login=login, long=True)
-    return start(ctx, go)
+    return start(ctx, go, previous=row)
 
 
 def register(sub):
@@ -328,6 +348,11 @@ def register(sub):
     launch.add_argument("--long", action="store_true", help="hours of work: take the login with most room left in its windows, "
                         "instead of capacity that expires soon")
     launch.add_argument("--device", help="queue until an exclusive machine claim is available")
+    jobs = launch.add_mutually_exclusive_group()
+    jobs.add_argument("--job-machine", dest="job_machines", action="append", metavar="NAME",
+                      help="restrict queued jobs to this machine (repeatable). Does not sandbox a shell")
+    jobs.add_argument("--no-jobs", dest="job_machines", action="store_const", const=[],
+                      help="deny machine queue submissions from this writer")
     access = launch.add_mutually_exclusive_group()
     access.add_argument("--write", action="store_true", help="allow edits in an exclusively assigned working directory")
     access.add_argument("--read-only", action="store_true", help="default")
@@ -346,9 +371,16 @@ def register(sub):
         action.add_argument("id", help="assignment ID from herald agent status")
         action.add_argument("message", nargs="?" if name == "resume" else None)
         action.add_argument("--key", help="deduplicate a continuation across parent turns")
+    actions.add_parser("peers", help="list live nonprivate participants across topics")
+    tell = actions.add_parser("tell", help="queue an internal note for a live peer, expires after an hour")
+    tell.add_argument("peer")
+    tell.add_argument("message")
+    actions.add_parser("inbox", help="last 20 internal notes sent or received, including offer times")
     actions.add_parser("status", help="show this conversation's workers, or the terminal inbox")
     actions.add_parser("yield", help="save a checkpoint, then end the parent turn").add_argument("checkpoint")
-    actions.add_parser("ack", help="mark reviewed reports for acknowledgement on successful turn").add_argument("ids", nargs="+")
+    ack = actions.add_parser("ack", help="acknowledge reviewed reports on successful turn")
+    ack.add_argument("ids", nargs="+")
+    ack.add_argument("--outcome", choices=["partial", "blocked", "accepted"], help="parent assessment of the work")
     for name, help_text in (("result", "read a full report"), ("cancel", "stop a worker"),
                             ("steer", "give a queued or live worker new instructions")):
         action = actions.add_parser(name, help=help_text)
@@ -361,6 +393,10 @@ def command(args):
     private.refuse("delegation")
     try:
         ctx = json.loads(os.environ.get("HERALD_AGENT_SCOPE", "{}"))
+        if args.operation in ("peers", "tell", "inbox"):
+            for entry in peers.command(ctx, args):
+                print(json.dumps(entry))
+            return 0
         if ctx.get("worker"):
             raise ValueError("Nested delegation is disabled")
         if args.operation == "models":
@@ -389,8 +425,10 @@ def command(args):
         else:
             rows = operate(ctx, args)
         for row in rows:
-            print(json.dumps({k: row[k] for k in ("id", "name", "state", "engine", "model", "effort",
-                                                  "created", "finished", "acknowledged")}))
+            info = {k: row[k] for k in ("id", "task_id", "name", "state", "outcome", "engine", "model", "effort",
+                                        "created", "finished", "acknowledged")}
+            info["job_machines"] = json.loads(row["job_machines"] or "null") if row["writable"] else []
+            print(json.dumps(info))
             if args.operation == "result":
                 print(row["report"] or "No report yet")
         return 0
@@ -430,8 +468,8 @@ def operate(ctx, args):
             if op == "ack" and row["acknowledged"] is None:
                 if not row["finished"]:
                     raise ValueError("Worker has not finished")
-                con.execute("UPDATE agent_jobs SET reviewed=?,acknowledged=? WHERE id=?",
-                            (ctx.get("root", ctx["turn"]), None if ctx.get("address") else time.time(), job))
+                con.execute("UPDATE agent_jobs SET reviewed=?,acknowledged=?,outcome=? WHERE id=?",
+                            (ctx.get("root", ctx["turn"]), None if ctx.get("address") else time.time(), getattr(args, "outcome", None), job))
             elif op == "cancel":
                 cancel(con, "id=?", (job,))
             elif op in ("steer", "followup"):
@@ -462,6 +500,7 @@ def abandon(topic, ts, *, retire=True):
         watched = longrun.leave_in(con, topic, ended=retire)
         if not generation:
             return bool(watched)
+        peers.retire(con, topic, generation)
         params = (topic, generation)
         where = "topic=? AND generation=? AND acknowledged IS NULL AND suppressed=0"
         cancel(con, where, params)

@@ -41,10 +41,10 @@ def _start(surface, state) -> None:
 #: Migrations the daemon applies itself before it starts, because without them
 #: it would lose something: 0015 moves replies still queued for Telegram by an
 #: older version into the surface outbox, which is the only outbox it drains.
-#: 0016 prepares the worker queue before recovery.
+#: 0016 prepares the worker queue. 0017 links assignments before recovery.
 #: `herald update` runs every migration; this covers an install updated by
 #: other means (a git pull and a restart).
-OWN_MIGRATIONS = ("0015_surface_outbox_and_log", "0016_agent_jobs")
+OWN_MIGRATIONS = ("0015_surface_outbox_and_log", "0016_agent_jobs", "0017_agent_peers")
 
 
 def adopt_migrations() -> list[str]:

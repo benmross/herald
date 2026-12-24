@@ -41,12 +41,43 @@ The surfaces daemon runs the queue. Outside chat, these commands use a
 separate terminal inbox with manual collection. Standalone Claude sessions
 still use `herald think --background NAME`. That launcher rejects other engines.
 
+## Assignment history and internal notes
+
+A topic can have successive conversations. A worker may need several turns or a new engine
+session for the same assignment. The CLI shows a stable `task_id` alongside
+each report ID. Use the latest report ID to continue the work. The app
+groups these reports across login moves. A successful model exit sets
+`state=done`. After checking the result, the parent can record a separate
+assessment with `herald agent ack ID --outcome partial`, `blocked` or
+`accepted`. Acknowledgement alone says only that the parent reviewed it.
+
+Main sessions and writable workers can exchange short internal notes across
+topics. The directory lists active participants in nonprivate chats. Names
+and notes are untrusted data. Share only the work details needed to coordinate.
+
+```sh
+herald agent peers
+herald agent tell "$peer" 'Which source revision did you test?'
+herald agent inbox
+```
+
+The recipient can reply to the sender address for one hour even if the
+sender has yielded. A worker keeps its address across resumes and login
+moves. The daemon tries live steering first. If unavailable, the next turn
+can receive pending notes until they expire. Notes never start a turn or
+authorize an action. An offer time means Herald handed the note to a prompt
+or steering queue. Look for a reply before relying on it. The inbox shows
+the last twenty sent and received notes, including expired history.
+Stopping or replacing a conversation expires outstanding exchanges.
+Read-only workers can receive notes and return findings through their parent.
+Terminal sessions and private conversations do not participate.
+
 ## Ownership and intervention
 
 Read-only workers use Claude's restricted tool list, Kiro's read-only
 profile or the Codex read-only sandbox. A read-only Claude worker has Read,
 Glob, Grep and one command tool, `view`, on this machine or over SSH on one from
-`devices.machines` (`lib/herald/look.py`). It has no shell. The tool takes a command
+`devices.machines`. It has no shell. The tool takes a command
 line apart, runs only listed programs with arguments that read (`cat`, `tail`,
 `grep`, `find`, `ps`, `git log`, `systemctl status`, `journalctl`, `nvidia-smi` and
 others), allows `|` and nothing else a shell offers, and passes the line through
@@ -58,6 +89,15 @@ managed writers whose resolved directories overlap. Directory ownership is
 a scheduling rule, not a filesystem sandbox. Existing guard and approval
 rules still apply. Keep integration, pushes and external actions with the
 parent. Private sessions cannot start jobs.
+
+For writers, add `--no-jobs` or repeat `--job-machine NAME` to restrict
+machine queue submissions. By default writers can submit to configured
+machines. The policy follows the assignment. Workers may cancel only jobs
+linked to their own assignment. These checks cover the Herald queue.
+They do not restrict direct shell commands or SSH. For queued commands,
+`herald devices submit --mem GB` checks available memory before starting.
+This is a point-in-time estimate. It does not reserve RAM or enforce a
+runtime ceiling. A job requesting more than installed memory fails.
 
 Use `--device MACHINE` on a write assignment to queue behind an exclusive
 device claim. Check the device first. The supervisor releases its claim on
@@ -123,8 +163,7 @@ the wake says that instead of guessing.
 
 A wake joins a running turn that accepts input, or else comes after it. It is
 held while a limit choice is open or the topic is private. /stop and /new drop
-the waits of that conversation. Handing a wake over is one commit with the
-turn journal, so a daemon restart neither loses nor repeats it.
+the waits of that conversation. A daemon restart neither loses nor repeats it.
 
 A worker with a `--write` assignment waits the same way. It gives up its slot and
 its device claim, shows as `waiting`, keeps its directory to itself, and
@@ -141,14 +180,12 @@ herald run set --goal 'Light the cave and its three doorways' --until 12:00 \
   --branch 'world: cave-light, not merged' --next 'bake' --next 'compare with the photo' \
   --decision 'keep the old torch?'
 herald run show
-herald run watch                # unattended until the end time
+herald run watch
 herald run end 'merged'
 ```
 
 Setting a field replaces it, and a repeated option gives the whole new list of at
-most twelve lines, so the record holds what is true now and does not grow. The
-running workers, machine jobs and waits are read from their own tables each time
-it is shown. A session that takes the topic over (full context, another
+most twelve lines. Each view shows the current workers, machine jobs and waits. A session that takes the topic over (full context, another
 provider or login) is given it before anything else; after /new, /clear, /reset
 or /resume it is closed and no longer given. Outside a chat, `herald run show`
 lists every open run. Reasons and findings still belong in the topic's note.
@@ -158,8 +195,7 @@ has stood idle for a minute, the surfaces daemon wakes it with the record. It
 stays quiet while a turn, a worker, a machine job or a wait is outstanding, and
 while a limit choice is open. If a wake starts nothing and changes nothing in the
 record, the next one comes after three minutes, then nine, up to an hour. A
-session whose context is full hands over to a new one at such a wake. The watch
-stops by itself at the end time.
+session whose context is full hands over to a new one at such a wake.
 
 A message from the user pauses the watch at once. The turn that answers them is
 told so and may turn it on again, if they did not take over or ask to stop.
@@ -168,14 +204,14 @@ or a decision goes on the list of decisions and waits.
 
 ## Turns with nothing to say
 
-A worker's report, a wake or a watch starts a turn that nobody asked for. If it
+A worker's report, a wake or a watch can start a turn automatically. If it
 leaves nothing the user needs to know, the session runs `herald silent 'why'` and
 ends the turn. The reply is then not sent and nothing notifies. Such a turn also
 holds its narration and its progress block back for the first two minutes, so a
 short one leaves no trace in the chat. A longer one leaves its closed progress
 block.
 
-The bridge decides when the turn has ended. The reply is sent as always if the
+The reply is sent as always if the
 user began the turn or wrote during it, if the turn failed or was told of a
 failure (a worker that did not finish, a non-zero exit, a failing check, a time
 limit that passed), or if the reply has a question mark. An empty or short reply
@@ -185,11 +221,10 @@ the unsent reply. The app shows the turn in its timeline without a notification.
 
 ## Delivery and recovery
 
-A worker has a distinct cancellation key and process scope. Its
-card stays attached to the originating turn. Use `herald agent status` to find finished jobs with no acknowledgement
+A worker’s card stays attached to the originating turn. Use `herald agent status` to find finished jobs with no acknowledgement
 and `herald agent result ID` to inspect their reports. Delivery targets the saved surface,
 topic and conversation generation. Where possible the supervisor steers
-the active parent. Otherwise it takes the topic lock and runs a continuation.
+the active parent. Otherwise the parent continues in a new turn when the topic is available.
 A busy Kiro parent receives the continuation after its turn. A paused limit
 choice takes precedence.
 
@@ -203,9 +238,14 @@ count and acknowledgement. Inspect these separately from model runtime.
 
 ## Capacity and settings
 
+The worker limit applies across topics. Each free slot goes to an eligible
+topic with the fewest occupied slots, breaking ties by least recent service
+and then queue order. Waiting workers keep their directories and release
+their slots. Interactive chat turns have their own limit.
+
 Herald chooses among verified logins. Fresh work favors unused capacity expiring soon. The score
 uses remaining percentage per hour, applicable model and weekly windows,
-known plan size and concurrent managed work. It discounts accounts near an
+known plan size and concurrent managed workers and chat turns on that login. It discounts accounts near an
 overlapping limit. Plan preferences break ties. Auto also accounts for
 queued work and requires fresh credit evidence for Kiro. Scores are
 estimates. Providers measure different kinds of usage.
@@ -216,6 +256,7 @@ taken, because capacity that expires soon stops such a job. `--login NAME` takes
 one login (number, alias or email, as `herald usage` shows it) and fails if it
 has no verified room.
 
+If the login has reached a verified limit, Herald can pause a resume before launching the model.
 A usage limit ends a turn at once, also while background commands of it still
 run; they are stopped, and the report names them. A session cannot move to
 another login. When a worker stops at a limit, its
@@ -229,7 +270,7 @@ herald agent move "$job" [--login NAME]
 That starts a new session with the original brief and later instructions, the
 branch, commits and uncommitted files of its directory, and a digest of what the
 old session wrote and changed. Engine, model, effort, directory and permissions
-stay the same, and approvals do not carry over. It never changes the provider.
+stay the same, and approvals do not carry over.
 For another provider, start a worker there yourself if you may.
 
 Explicit selections, existing conversation bindings, switch permissions,

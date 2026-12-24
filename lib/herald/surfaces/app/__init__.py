@@ -658,24 +658,25 @@ class AppSurface(Surface):
         return server.api_bootstrap(self, device)
 
     def agent_prompt(self, thread: int, turn: str, agent: str) -> dict:
-        """Link earlier runs by saved engine session, never by the worker's display name."""
+        """Link earlier runs by assignment or legacy saved engine session, never by the worker's display name."""
         from ... import db
         if not turn or not agent.startswith("managed-") or not self.store.topic(thread) or self.store.is_private(thread):
             return {"prompt": None}
         topic = self._address(thread).key
-        rows = db.query("""SELECT brief, generation, engine, session, created FROM agent_jobs
+        rows = db.query("""SELECT brief, generation, engine, session, created, task_id FROM agent_jobs
                            WHERE id=? AND topic=? AND parent_turn=?""",
                         (agent.removeprefix("managed-"), topic, turn))
         if not rows:
             return {"prompt": None}
         job = rows[0]
         reply = {"prompt": job["brief"]}
-        if job["session"]:
+        if job["task_id"] or job["session"]:
             earlier = db.query("""SELECT 'managed-' || id AS agent, parent_turn AS turn,
                                          coalesce(started, created) AS started, state, brief AS prompt
                                   FROM agent_jobs WHERE topic=? AND generation=? AND engine=?
-                                  AND session=? AND created<? ORDER BY created, id""",
-                               (topic, job["generation"], job["engine"], job["session"], job["created"]))
+                                  AND (task_id=? OR (task_id IS NULL AND session=? AND session!=''))
+                                  AND created<? ORDER BY created, id""",
+                               (topic, job["generation"], job["engine"], job["task_id"], job["session"], job["created"]))
             if earlier:
                 reply["earlier"] = [dict(row) for row in earlier]
         return reply
@@ -766,10 +767,10 @@ class AppSurface(Surface):
         """Group runs oldest first without sending engine session IDs to clients."""
         from ... import db
         groups = {}
-        for row in db.query("""SELECT id, generation, engine, session FROM agent_jobs
-                               WHERE topic=? AND started IS NOT NULL AND session IS NOT NULL
-                               AND session != '' ORDER BY created, id""", (topic,)):
-            key = (row["generation"], row["engine"], row["session"])
+        for row in db.query("""SELECT id, generation, engine, session, task_id FROM agent_jobs
+                               WHERE topic=? AND started IS NOT NULL
+                               AND (task_id IS NOT NULL OR session != '') ORDER BY created, id""", (topic,)):
+            key = (row["generation"], row["engine"], row["task_id"] is None, row["task_id"] or row["session"])
             groups.setdefault(key, []).append("managed-" + row["id"])
         return [runs for runs in groups.values() if len(runs) > 1]
 

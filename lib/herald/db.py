@@ -284,7 +284,7 @@ CREATE TABLE IF NOT EXISTS device_jobs (
     id TEXT PRIMARY KEY, machine TEXT NOT NULL, name TEXT NOT NULL, command TEXT NOT NULL,
     cwd TEXT NOT NULL DEFAULT '', limit_s INTEGER NOT NULL, check_cmd TEXT, again INTEGER NOT NULL DEFAULT 0,
     free_for INTEGER NOT NULL DEFAULT 0, exclusive INTEGER NOT NULL DEFAULT 0, mem_gb REAL,
-    topic TEXT, holder TEXT, state TEXT NOT NULL DEFAULT 'queued', attempt INTEGER NOT NULL DEFAULT 0,
+    topic TEXT, holder TEXT, task_id TEXT, state TEXT NOT NULL DEFAULT 'queued', attempt INTEGER NOT NULL DEFAULT 0,
     created REAL NOT NULL, launched REAL, started REAL, finished REAL, exit_code INTEGER, tail TEXT, log TEXT,
     note TEXT, next_at REAL, away_since REAL, free_since REAL, broken INTEGER NOT NULL DEFAULT 0
 );
@@ -314,11 +314,20 @@ CREATE TABLE IF NOT EXISTS agent_jobs (
     heartbeat REAL, finished REAL, report TEXT, checkpoint TEXT, steering TEXT,
     attempt INTEGER DEFAULT 0, suppressed INTEGER DEFAULT 0, offered REAL,
     deliveries INTEGER DEFAULT 0, reviewed TEXT, acknowledged REAL, card TEXT, alerted REAL,
-    login TEXT, long INTEGER NOT NULL DEFAULT 0,
+    login TEXT, long INTEGER NOT NULL DEFAULT 0, task_id TEXT, outcome TEXT, job_machines TEXT,
     UNIQUE(topic, generation, assignment)
 );
 CREATE INDEX IF NOT EXISTS agent_queue ON agent_jobs(state, created);
 CREATE INDEX IF NOT EXISTS agent_inbox ON agent_jobs(topic, generation, acknowledged);
+CREATE TABLE IF NOT EXISTS agent_peers (
+    id TEXT PRIMARY KEY, topic TEXT NOT NULL, generation TEXT NOT NULL,
+    worker TEXT, name TEXT NOT NULL, token TEXT, active_since REAL
+);
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL,
+    body TEXT NOT NULL, created REAL NOT NULL, offered REAL, expires REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_pending ON agent_messages(recipient, offered, expires);
 -- Completed replies and terminal progress edits awaiting Telegram recovery.
 -- Private conversations never enter this table.
 CREATE TABLE IF NOT EXISTS telegram_turns (
@@ -611,6 +620,23 @@ def _add_column_if_missing(con: sqlite3.Connection, table: str, column: str,
         con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")
 
 
+def migrate_assignments(con):
+    _add_column_if_missing(con, "agent_jobs", "task_id", "TEXT")
+    _add_column_if_missing(con, "agent_jobs", "outcome", "TEXT")
+    _add_column_if_missing(con, "agent_jobs", "job_machines", "TEXT")
+    _add_column_if_missing(con, "device_jobs", "task_id", "TEXT")
+    # Older daemons can still enqueue during a rolling upgrade.
+    for job, topic, generation, key in con.execute(
+            "SELECT id,topic,generation,assignment FROM agent_jobs WHERE task_id IS NULL ORDER BY created,rowid").fetchall():
+        parts = key.split("/", 2)
+        parent = None
+        if (parts[0] == "resume" and len(parts) == 3) or (parts[0] == "move" and len(parts) == 2):
+            parent = con.execute("SELECT task_id FROM agent_jobs WHERE id=? AND topic=? AND generation=?",
+                                 (parts[1], topic, generation)).fetchone()
+        con.execute("UPDATE agent_jobs SET task_id=? WHERE id=? AND task_id IS NULL",
+                    ((parent and parent[0]) or job, job))
+
+
 def _migrate(con: sqlite3.Connection) -> None:
     _add_column_if_missing(con, "runs", "context_tokens", "INTEGER")
     for col in ("startup_ms", "model_ms", "tool_ms", "round_trips"):
@@ -619,6 +645,7 @@ def _migrate(con: sqlite3.Connection) -> None:
     _add_column_if_missing(con, "actions", "account", "TEXT")
     _add_column_if_missing(con, "questions", "waiter", "TEXT")
     _add_column_if_missing(con, "telegram_turns", "silent", "TEXT")
+    migrate_assignments(con)
     _add_column_if_missing(con, "agent_jobs", "login", "TEXT")
     _add_column_if_missing(con, "agent_jobs", "long", "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(con, "telegram_log", "surface", "TEXT NOT NULL DEFAULT 'telegram'")

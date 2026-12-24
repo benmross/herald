@@ -81,6 +81,12 @@ class Choosing(Fixture):
         with capacity.allocate("claude", "exact", long=True) as a, capacity.allocate("claude", "exact", long=True) as b:
             self.assertNotEqual(a, b)
 
+    def test_main_turn_counts_once(self):
+        row = self.rows_[0]
+        with capacity.chat_load(row, self.ctx), capacity.chat_load(row, dict(worker="w")):
+            self.assertEqual(capacity.share(row), 2)
+        self.assertEqual(capacity.share(row), 1)
+
     def test_a_named_login(self):
         self.assertEqual(self.took(name="a", login="1", long=True), self.rows_[0]["email"])
         for bad in (dict(login="nobody"), dict(login="1", engine="kiro"), dict(login="1", engine="auto", model=None, effort=None)):
@@ -131,11 +137,20 @@ class Moving(Fixture):
         self.run_next(think.Result(ok=False, rate_limited=True, error="You've hit your 5-hour limit", session_id="old-session"))
         return self.rows()[-1]
 
+    def test_full_owner_is_detected_before_launch(self):
+        old = self.stopped()
+        self.rows_[1]["usage"]["fiveHour"]["pct"] = 100
+        agents.operate(self.ctx, Args(operation="resume", id=old["id"], message=None, key=None))
+        self.assertFalse(self.run_next(think.Result(ok=True)))
+        self.assertEqual(self.rows()[-1]["state"], "quota")
+        self.assertIn("agent move", self.rows()[-1]["report"])
+
     def test_the_report_names_the_step_and_the_step_goes_on(self):
         old = self.stopped()
         self.assertEqual(old["state"], "quota")
         self.assertIn(f"herald agent move {old['id']}", old["report"])
         new = agents.move(self.ctx, Args(id=old["id"], login=None))
+        self.assertEqual(new["task_id"], self.rows()[0]["id"])
         self.assertEqual((new["login"], new["session"], new["state"]), (self.rows_[0]["email"], None, "queued"))
         for field in ("engine", "model", "effort", "cwd", "writable", "device"):
             self.assertEqual(new[field], old[field])

@@ -1136,7 +1136,8 @@ def handle(inbound: Inbound, state: dict) -> None:
                 _running_turns[key] = journal_root
         parent = None if pv is not None else dict(topic=key, address=address.to_dict(),
             generation=ts["agent_generation"], root=journal_root, turn=working.turn)
-        with _model_slots, agents.scope(parent):
+        with _model_slots, agents.scope(parent), agents.peers.online(parent, name=ts.get("topic_name")) as notes:
+            prompt += notes
             if journal_root and tgturns.get(journal_root)['status'] == 'done':
                 return think.Result(ok=False, engine=engine, cancelled=True, session_id=resume_id)
             lease = None

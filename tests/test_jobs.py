@@ -78,6 +78,18 @@ class Fixture(unittest.TestCase):
 
 
 class Running(Fixture):
+    def test_requested_memory_is_checked_before_claiming(self):
+        with self.assertRaises(ValueError):
+            self.submit("bad", "true", mem_gb=float("nan"))
+        job = self.submit("bake", "true", mem_gb=3)
+        with mock.patch.object(devices, "probe", return_value=dict(reachable=True, mem_total_mb=4096, mem_used_mb=3072)):
+            jobs.step("box")
+        self.assertIn("waiting for 3 GB", jobs.get(job["id"])["note"])
+        self.assertFalse(devices.leases())
+        with mock.patch.object(devices, "probe", return_value=dict(reachable=True, mem_total_mb=4096, mem_used_mb=512)):
+            self.until(self.ended(job))
+        self.assertEqual(self.state(job), "done")
+
     def test_two_jobs_run_in_order_and_say_how_they_ended(self):
         a = self.submit("first", "echo a-start >> order; sleep 1; echo a-end >> order; echo said")
         b = self.submit("second", "echo b-start >> order; exit 7")

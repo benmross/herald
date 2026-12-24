@@ -156,11 +156,12 @@ class Api(Harness):
         con.row_factory = sqlite3.Row
         con.execute("CREATE TABLE agent_jobs(id, topic, parent_turn, brief, generation, engine, session, created, started, state)")
         con.execute("INSERT INTO agent_jobs VALUES('job', ?, 'start', 'Original brief', 'g', 'e', 's', 5, NULL, 'running')", (f"{self.store.chat_id}:{thread}",))
+        con.execute("ALTER TABLE agent_jobs ADD COLUMN task_id")
         def fetch(t, turn="start"):
             return self.app("GET", f"/v1/agent-prompt?thread={t}&turn={turn}&agent=managed-job")
         with mock.patch("herald.db.query", side_effect=lambda sql, args: con.execute(sql, args).fetchall()):
             self.assertEqual(fetch(thread), (200, {"prompt": "Original brief"}))
-            con.executemany("""INSERT INTO agent_jobs VALUES(?, ?, 'first', 'Prior brief', ?, ?, ?, ?, NULL, 'failed')""",
+            con.executemany("""INSERT INTO agent_jobs VALUES(?, ?, 'first', 'Prior brief', ?, ?, ?, ?, NULL, 'failed', NULL)""",
                             [(str(i), f"{self.store.chat_id}:{t}", g, e, sid, i) for i, (t, g, e, sid) in enumerate([
                                 (other, "g", "e", "s"), (thread, "old", "e", "s"), (thread, "g", "x", "s"),
                                 (thread, "g", "e", "different"), (thread, "g", "e", "s"),
@@ -169,6 +170,8 @@ class Api(Harness):
                 {"agent": "managed-4", "turn": "first", "started": 4, "state": "failed", "prompt": "Prior brief"}])
             con.execute("UPDATE agent_jobs SET session=''")
             self.assertEqual(fetch(thread), (200, {"prompt": "Original brief"}))
+            con.execute("UPDATE agent_jobs SET task_id='same' WHERE id IN ('job','3')")
+            self.assertEqual(fetch(thread)[1]["earlier"][0]["agent"], "managed-3")
             self.assertEqual(fetch(other), (200, {"prompt": None}))
             self.assertEqual(fetch(thread, "later"), (200, {"prompt": None}))
             self.store.set_private(thread, True)
@@ -188,9 +191,12 @@ class Api(Harness):
             ("other", "elsewhere", "g", "e", "s", 2, 2), ("reset", topic, "h", "e", "s", 2, 2),
             ("engine", topic, "g", "x", "s", 2, 2), ("queued", topic, "g", "e", "s", 4, None),
             ("a", topic, "g", "e", "", 1, 1), ("b", topic, "g", "e", "", 2, 2)])
+        con.execute("ALTER TABLE agent_jobs ADD COLUMN task_id")
         with mock.patch("herald.db.query", side_effect=lambda sql, args: con.execute(sql, args).fetchall()):
             path = f"/v1/context?thread={thread}"
             self.assertEqual(self.app("GET", path)[1]["worker_sessions"], [["managed-old", "managed-new"]])
+            con.execute("UPDATE agent_jobs SET task_id='work' WHERE id IN ('new','old','b')")
+            self.assertEqual(self.app("GET", path)[1]["worker_sessions"], [["managed-old", "managed-b", "managed-new"]])
             self.store.set_private(thread, True)
             self.assertEqual(self.app("GET", path)[1]["worker_sessions"], [])
 

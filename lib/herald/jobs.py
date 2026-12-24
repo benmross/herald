@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
@@ -206,6 +207,8 @@ def submit(machine: str, name: str, command: str, *, ctx: dict | None = None, cw
     spec = devices.machines().get(machine)
     if spec is None:
         raise ValueError(f"no machine called {machine}; see `herald devices`")
+    if mem_gb is not None and (not math.isfinite(mem_gb) or mem_gb <= 0):
+        raise ValueError("--mem needs a positive finite number of GB")
     if not command.strip() or not name.strip():
         raise ValueError("a job needs a name and a command")
     if (again or free_for) and not check:
@@ -226,6 +229,10 @@ def submit(machine: str, name: str, command: str, *, ctx: dict | None = None, cw
                limit_s=limit, check_cmd=check, again=int(again), free_for=int(free_for), exclusive=int(exclusive),
                mem_gb=mem_gb, topic=ctx.get("topic"), holder=devices._holder(), created=time.time())
     with db.session() as con:
+        if ctx.get("worker"):
+            con.execute("BEGIN IMMEDIATE")
+            owner = worker_owner(con, ctx["worker"], machine)
+            row.update(topic=owner["topic"], task_id=owner["task_id"])
         con.execute(f"INSERT INTO device_jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                     tuple(row.values()))
     if wake is not None:
@@ -252,12 +259,25 @@ def listing(machine: str | None = None, *, ended: int = 0) -> list[dict]:
     return [dict(r) for r in (*reversed(past), *live)]
 
 
-def cancel(ident: str) -> dict:
+def worker_owner(con, worker, machine):
+    owner = con.execute("""SELECT topic,task_id,job_machines FROM agent_jobs
+        WHERE id=? AND writable=1 AND state='running' AND suppressed=0""", (worker,)).fetchone()
+    if not owner or (owner["job_machines"] is not None and machine not in json.loads(owner["job_machines"])):
+        raise ValueError("This worker cannot manage queued jobs on that machine")
+    return owner
+
+
+def cancel(ident: str, *, ctx=None) -> dict:
     """A waiting job ends here. A running one is stopped on its machine by the
     daemon, as soon as that machine answers."""
     private.refuse("a machine job")
     job = get(ident)
     with db.session() as con:
+        if ctx and ctx.get("worker"):
+            con.execute("BEGIN IMMEDIATE")
+            owner = worker_owner(con, ctx["worker"], job["machine"])
+            if not job["task_id"] or owner["task_id"] != job["task_id"]:
+                raise ValueError("Workers can cancel only their own assignment's jobs")
         con.execute("UPDATE device_jobs SET state='cancelled',finished=?,note=NULL WHERE id=? AND state='queued'",
                     (time.time(), job["id"]))
         con.execute("UPDATE device_jobs SET state='cancelling',next_at=0 WHERE id=? AND state IN ('starting','running')",
@@ -402,6 +422,22 @@ def step(machine: str) -> None:
     if job["state"] == "queued":
         if job["check_cmd"] and not _check_free(job):
             return
+        if job["mem_gb"] is not None:
+            sample = devices.probe(machine, devices.machines()[machine])
+            if not sample["reachable"]:
+                return _away(job, sample.get("error", "memory probe failed"))
+            try:
+                total = int(sample["mem_total_mb"]) / 1024
+                free = total - int(sample["mem_used_mb"]) / 1024
+            except (KeyError, TypeError, ValueError):
+                _end(job, "failed", {}, note="cannot verify available memory")
+                return
+            if total < job["mem_gb"]:
+                _end(job, "failed", {}, note=f"requested memory exceeds {total:.1f} GB installed")
+                return
+            if free < job["mem_gb"]:
+                _set(job, next_at=now + 15, note=f"waiting for {job['mem_gb']:g} GB, {free:.1f} GB available")
+                return
         lease, conflicts = devices.claim(machine, job["name"], hours=job["limit_s"] / 3600 + 0.5,
                                          exclusive=bool(job["exclusive"]), mem_gb=job["mem_gb"], by=_holder(job))
         if not lease:
@@ -487,7 +523,7 @@ def register(dv_sub) -> None:
     s.add_argument("--cwd", help="directory on that machine (default: here for this machine, home elsewhere)")
     s.add_argument("--limit", help="stop it after this long, e.g. 45m or 6h (default devices.job_limit_hours)")
     s.add_argument("--exclusive", action="store_true", help="also wait for shared claims, and keep every other claim off")
-    s.add_argument("--mem", type=float, help="roughly how many GB it needs, shown in its claim")
+    s.add_argument("--mem", type=float, help="wait until this many GB are available before starting")
     s.add_argument("--stop-when", dest="check", metavar="COMMAND", help="checked on that machine every second or two: exit 0 means the "
                    "machine is needed now, so the job stops or does not begin; 1 means free; anything else is a broken check")
     s.add_argument("--again", action="store_true", help="after --stop-when stopped it, run it again from its start later")
@@ -526,6 +562,6 @@ def command(args) -> int:
     if args.op == "job":
         print(show(get(args.ident), args.lines))
         return 0
-    job = cancel(args.ident)
+    job = cancel(args.ident, ctx=scope())
     print(line(job))
     return 0

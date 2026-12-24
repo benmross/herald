@@ -65,6 +65,26 @@ def share(row):
         return 1 + _busy.get(key_for(row), 0)
 
 
+class Exhausted(RuntimeError):
+    """A verified window is full before a saved worker resumes."""
+
+
+@contextlib.contextmanager
+def chat_load(row, scope):
+    """Count the selected main login while it runs. allocate already counts workers."""
+    if not row or not scope or scope.get("worker"):
+        yield
+        return
+    key = key_for(row)
+    with lock:
+        _busy[key] = _busy.get(key, 0) + 1
+    try:
+        yield
+    finally:
+        with lock:
+            _busy[key] -= 1
+
+
 @contextlib.contextmanager
 def allocate(engine, model, session=None, *, login=None, long=False):
     """Pick and count the login of a worker. A saved session keeps its own; a
@@ -81,6 +101,10 @@ def allocate(engine, model, session=None, *, login=None, long=False):
             row = (codex_accounts.target(codex_accounts.accounts(), login) if login and not session
                    else codex_accounts.select(session, long=long))
             options["codex_account_preference"] = codex_accounts.identity(row)
+        if row and session:
+            used = claude_accounts.pressure(row, model) if engine == "claude" else codex_accounts.pressure(row)
+            if used == 100:
+                raise Exhausted(f"{engine} login is at its usage limit. Wait for reset or move the assignment.")
         if row:
             key = key_for(row)
             _busy[key] = _busy.get(key, 0) + 1

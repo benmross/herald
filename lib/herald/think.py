@@ -51,7 +51,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config, db, private as private_mod
+from . import capacity, config, db, private as private_mod
 
 # Result text or API status that means "out of quota". Nothing acts on this any
 # more except the error message: a caller told "usage limit" knows to wait,
@@ -59,6 +59,7 @@ from . import config, db, private as private_mod
 _RATE_LIMIT_STATUSES = {429, 529}
 _RATE_LIMIT_HINTS = ("rate limit", "usage limit", "quota", "overloaded",
                      "too many requests", "capacity", "session limit", "rate_limit",
+                     "usagelimitreachederror", "you've hit your 5-hour limit",
                      "insufficient credits", "credits exhausted", "credit limit", "out of credits")
 
 # A prompt longer than this is written to a file and referenced by path instead
@@ -1521,6 +1522,7 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
         # other terminals' login intact and shares native transcript history.
         # Private sandboxes and untargeted lean probes keep their existing login.
         from . import claude_accounts
+        account = None
         if claude_account is not None or claude_account_preference is not None or (claude_accounts.enabled() and _private_scratch() is None and not lean):
             try:
                 if claude_account_preference is not None and not claude_accounts.enabled():
@@ -1564,11 +1566,12 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
             except (claude_accounts.AccountError, OSError, ValueError, KeyError) as exc:
                 return (1, {"is_error": True, "result": str(exc), "session_id": resume},
                         None, "", "", False)
-        return _run_process("claude", cmd, staged, write=_write, steerable=True,
-                            handler=_handle_stream_line, finish=_finish,
-                            cwd=cwd, timeout=timeout, idle_timeout=idle_timeout,
-                            on_progress=on_progress, cancel_key=cancel_key,
-                            submitted=submitted, timing=timing)
+        with capacity.chat_load(account, agent_scope.get()):
+            return _run_process("claude", cmd, staged, write=_write, steerable=True,
+                                handler=_handle_stream_line, finish=_finish,
+                                cwd=cwd, timeout=timeout, idle_timeout=idle_timeout,
+                                on_progress=on_progress, cancel_key=cancel_key,
+                                submitted=submitted, timing=timing)
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
@@ -3359,14 +3362,15 @@ def think(prompt: str, *, label: str,
                         codex_accounts.bind(event.text, account)
                     if on_progress:
                         return on_progress(event)
-                result = runner(
-                    text, model=model, effort=codex_effort(effort), cwd=cwd,
-                    timeout=timeout, idle_timeout=idle_timeout,
-                    append_system_prompt=append_system_prompt, json_schema=json_schema,
-                    resume=resume_id, permission_mode=permission_mode, add_dirs=add_dirs,
-                    on_progress=account_progress if account else on_progress,
-                    cancel_key=cancel_key, timing=timing,
-                    **({"lean": True} if lean else {}))
+                with capacity.chat_load(account, agent_scope.get()):
+                    result = runner(
+                        text, model=model, effort=codex_effort(effort), cwd=cwd,
+                        timeout=timeout, idle_timeout=idle_timeout,
+                        append_system_prompt=append_system_prompt, json_schema=json_schema,
+                        resume=resume_id, permission_mode=permission_mode, add_dirs=add_dirs,
+                        on_progress=account_progress if account else on_progress,
+                        cancel_key=cancel_key, timing=timing,
+                        **({"lean": True} if lean else {}))
                 if account and isinstance(result[1], dict) and result[1].get('session_id'):
                     codex_accounts.bind(result[1]['session_id'], account)
                 return result
