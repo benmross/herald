@@ -1470,6 +1470,12 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
         cmd += ["--tools", "", "--strict-mcp-config", "--disable-slash-commands"]
     elif (agent_scope.get() or {}).get("readonly"):
         cmd += ["--tools", "Read,Glob,Grep", "--strict-mcp-config", "--disable-slash-commands"]
+        if config.get("engines.delegation.read_only_commands", True):
+            # The one tool that runs anything, and only what lib/herald/look.py lists.
+            from .look import TOOL  # noqa: PLC0415
+            cmd += ["--mcp-config", json.dumps({"mcpServers": {"herald": {
+                        "command": config.python(), "args": [str(config.ROOT / "tools" / "look_server.py")]}}}),
+                    "--allowedTools", "mcp__herald__" + TOOL]
     elif profile_args:
         cmd += profile_args
     if model:

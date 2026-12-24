@@ -44,7 +44,15 @@ still use `herald think --background NAME`. That launcher rejects other engines.
 ## Ownership and intervention
 
 Read-only workers use Claude's restricted tool list, Kiro's read-only
-profile or the Codex read-only sandbox. Write assignments require
+profile or the Codex read-only sandbox. A read-only Claude worker has Read,
+Glob, Grep and one command tool, `view`, on this machine or over SSH on one from
+`devices.machines` (`lib/herald/look.py`). It has no shell. The tool takes a command
+line apart, runs only listed programs with arguments that read (`cat`, `tail`,
+`grep`, `find`, `ps`, `git log`, `systemctl status`, `journalctl`, `nvidia-smi` and
+others), allows `|` and nothing else a shell offers, and passes the line through
+the guard. Looks end after 35 seconds. Set `read_only_commands` to false to take it
+away. Codex's sandbox has a shell without network and Kiro's profile has none,
+so for watching another machine choose Claude. Write assignments require
 `--write --cwd DIR`. Use separate worktrees. The supervisor serializes
 managed writers whose resolved directories overlap. Directory ownership is
 a scheduling rule, not a filesystem sandbox. Existing guard and approval
@@ -176,6 +184,6 @@ For another provider, start a worker there yourself if you may.
 Explicit selections, existing conversation bindings, switch permissions,
 cold-resume budgets and cooldowns still apply. Herald never switches providers to retry a failed worker. Set `engines.optimize_resets`
 to false for the previous fresh-account ordering. The settings under
-`engines.delegation` are `enabled`, `allow_writes` and `max_workers`
-(default three). Disable writes for a read-only rollout. Drain work before
+`engines.delegation` are `enabled`, `allow_writes`, `read_only_commands` and
+`max_workers` (default three). Disable writes for a read-only rollout. Drain work before
 disabling the supervisor.
