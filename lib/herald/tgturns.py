@@ -171,7 +171,7 @@ def coalesce_queued() -> None:
         event = events.get(row['id'])
         if row['id'] in used or event is None:
             continue
-        if event.meta.get('approval_session') or event.meta.get('wake'):
+        if event.meta.get('approval_session') or 'wake' in event.meta:
             continue  # Never merge an approval answer into somebody else's paste.
         group = [row]
         if event.group:
@@ -185,7 +185,7 @@ def coalesce_queued() -> None:
                     continue
                 other = events.get(candidate['id'])
                 ct = (other.text if other else '') or ''
-                if (other is None or other.meta.get('approval_session') or other.meta.get('wake')
+                if (other is None or other.meta.get('approval_session') or 'wake' in other.meta
                         or candidate['created_at'] - last['created_at'] > 2.5 or not ct or ct.startswith('/')
                         or other.attachments or other.group):
                     break

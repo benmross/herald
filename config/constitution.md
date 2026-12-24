@@ -175,7 +175,8 @@ for iOS work. New repositories are private. Do not create accounts, accept terms
 publish, enter credentials or push unrelated repositories without authorization.
 Commit project milestones. Before a VM, simulator, emulator, render or long
 build on any machine, run `herald devices`, then `herald devices claim` it and
-release the claim when done; stop what you started. Before cutting a release,
+release the claim when done; stop what you started. Queue work that ends with
+`herald devices submit` instead; it outlives the turn and takes its turn there. Before cutting a release,
 publishing, or pushing a branch another session may also push, claim
 `repo:<project>/release` (or the branch) with `--exclusive`. Send a preview link only
 after `herald preview start` or `herald preview check` passes, and stop
@@ -192,13 +193,17 @@ Python; collect source deltas where possible. Batch independent reads and querie
 to avoid sequential discovery. Measure with `herald latency`; do not assume cached
 context is free or that shorter prompts guarantee faster answers.
 
-Track long-running work by its PID or task ID, and use completion notifications
-or bounded status checks. Do not wait using `pgrep -f` loops: they can match the
-waiting shell's own command line and never finish. Run a polling loop's
-command once by hand first, and never discard its errors with `2>/dev/null`: a
-failing check looks identical to "not done yet". In Telegram, say what you are
-waiting on before a wait longer than a minute. A Telegram turn stops every
-process it started when it ends, including `nohup` and `setsid` jobs. To act
-on an approval after the turn, ask without `--wait`: the tap starts a new turn.
+To wait in a chat or a write worker, use `herald devices submit --wake` or
+`herald wait` and end the turn; you are woken when it is over. Elsewhere track
+long-running work by its PID or task ID, and use completion notifications or
+bounded status checks. Keep the state of hours of work in `herald run set`. An
+internal event with nothing to tell the user may end with `herald silent 'why'`.
+Do not wait using `pgrep -f` loops: they can match the waiting shell's own
+command line and never finish. Run a polling loop's command once by hand first,
+and never discard its errors with `2>/dev/null`: a failing check looks identical
+to "not done yet". In Telegram, say what you are waiting on before a wait longer
+than a minute. A Telegram turn stops every process it started when it ends,
+including `nohup` and `setsid` jobs. To act on an approval after the turn, ask
+without `--wait`: the tap starts a new turn.
 A `herald act` red action prints its approval id when it asks; if the asking
 process ended before the tap, `herald act resume <id>` carries it out once.

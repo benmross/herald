@@ -1,5 +1,5 @@
 """What the surfaces daemon watches so that no model has to: machine jobs and
-what conversations and workers wait for.
+what conversations and workers wait for, and unattended runs that stand idle.
 
 One thread looks at what is due; each machine is looked at on a thread of its
 own, so one that does not answer holds up nothing else.
@@ -10,8 +10,9 @@ import json
 import logging
 import threading
 import time
+import uuid
 
-from .. import db, jobs, tgturns, think, waiting
+from .. import db, jobs, longrun, tgturns, think, waiting
 from ..surfaces import Address
 from . import core
 
@@ -79,6 +80,44 @@ def resume_worker(con, rows) -> None:
         con.executemany("UPDATE waits SET state='delivered' WHERE id=?", [(r["id"],) for r in rows])
 
 
+def look_after(state, topic: str) -> None:
+    """One look at an unattended run: end its watch, leave it alone, or wake it."""
+    now = time.time()
+    lock = core._lock_for(topic)
+    if not lock.acquire(blocking=False):
+        return  # a turn is running, and what it leaves behind is looked at after it
+    try:
+        ts = core.thread_state(state, topic)
+        with db.session() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT * FROM topic_runs WHERE topic=? AND state='watching'", (topic,)).fetchone()
+            if row is None:
+                return
+            if row["ends_at"] <= now or core.is_private(topic):
+                longrun.pause_in(con, topic, "its time is over" if row["ends_at"] <= now else "the topic went private")
+                return
+            if (ts.get("limit_choice") or ts.get("limit_resume") or now - ts.get("last_ts", 0) < longrun.IDLE_SECONDS
+                    or not longrun.idle(con, row, now)):
+                return
+            row = longrun._plain(con.execute("SELECT * FROM topic_runs WHERE topic=?", (topic,)).fetchone())
+        text = longrun.message(row)
+        inbound = core.local_inbound(Address.from_dict(json.loads(row["address"])), text, wake=[], run=True, herald_input=True,
+                                     agent_generation=ts.setdefault("agent_generation", uuid.uuid4().hex))
+        inbound.uid = f"run:{topic}:{int(now * 1000)}"
+        with db.session() as con:
+            # The same commit asks again, for the user may have written just now.
+            if not con.execute("UPDATE topic_runs SET woken=?,wakes=wakes+1 WHERE topic=? AND state='watching'", (now, topic)).rowcount:
+                return
+            inbound.meta["turn_ids"] = [tgturns.receive_in(con, inbound, topic)]
+        try:
+            core.handle(inbound, state)
+        finally:
+            tgturns.acknowledge(inbound)
+            core._checkpoint(state)
+    finally:
+        lock.release()
+
+
 class Watcher:
     def __init__(self, state):
         self.state = state
@@ -110,11 +149,14 @@ class Watcher:
             for (_, _, worker), rows in told.items():
                 if worker:
                     resume_worker(con, rows)
+            runs = [r[0] for r in con.execute("SELECT topic FROM topic_runs WHERE state='watching'")]
         for ident in due:
             self._look("wait:" + ident, waiting.check, ident)
         for (_, _, worker), rows in told.items():
             if not worker:
                 self._look("wake:" + rows[0]["id"], deliver, self.state, rows)
+        for topic in runs:
+            self._look("run:" + topic, look_after, self.state, topic)
         for key in [k for k, t in self.looking.items() if not t.is_alive()]:
             del self.looking[key]
 

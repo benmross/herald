@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from . import capacity, claude_accounts, codex_accounts, config, db, private, think, transcripts, usage, waiting
+from . import capacity, claude_accounts, codex_accounts, config, db, longrun, private, think, transcripts, usage, waiting
 
 changed = threading.Event()
 
@@ -458,13 +458,14 @@ def cancel(con, where, params):
 
 def abandon(topic, ts, *, retire=True):
     generation = ts.pop("agent_generation", None) if retire else ts.get("agent_generation")
-    if not generation:
-        return False
     with db.session() as con:
+        watched = longrun.leave_in(con, topic, ended=retire)
+        if not generation:
+            return bool(watched)
         params = (topic, generation)
         where = "topic=? AND generation=? AND acknowledged IS NULL AND suppressed=0"
         cancel(con, where, params)
         count = con.execute(f"UPDATE agent_jobs SET suppressed=1 WHERE {where}", params).rowcount
-        count += waiting.drop_in(con, topic, generation)
+        count += waiting.drop_in(con, topic, generation) + watched
     changed.set()
     return bool(count)

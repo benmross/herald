@@ -28,6 +28,12 @@ writes, then run `herald agent ack ID [ID ...]`. Use status, steer and cancel
 for intervention. A terminal has an inbox only and requires a running surfaces
 daemon as described in `docs/delegation.md`.
 
+For work of hours keep `herald run set` true (goal, end time, branches, next
+steps, decisions for the user); a session that takes over reads it first, and
+it replaces a handoff note. If the user wants the work to go on without them,
+`herald run watch` wakes this topic whenever nothing is running, until the end
+time.
+
 Never poll, and never start a worker only to wait. For work that ends on a
 machine use `herald devices submit ... --wake 'next step'`; for a unit, a
 process or a line in a file use `herald wait`. Then end the turn (a write

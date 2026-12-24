@@ -132,6 +132,40 @@ continues in its own session. Its report comes when it really finishes. A
 read-only worker cannot save a wait. /stop does not end a job that is running
 on a machine; the reply names it, and `herald devices cancel` ends it.
 
+## The state of a long run
+
+One small record per topic says where hours of work stand:
+
+```sh
+herald run set --goal 'Light the cave and its three doorways' --until 12:00 \
+  --branch 'world: cave-light, not merged' --next 'bake' --next 'compare with the photo' \
+  --decision 'keep the old torch?'
+herald run show
+herald run watch                # unattended until the end time
+herald run end 'merged'
+```
+
+Setting a field replaces it, and a repeated option gives the whole new list of at
+most twelve lines, so the record holds what is true now and does not grow. The
+running workers, machine jobs and waits are read from their own tables each time
+it is shown. A session that takes the topic over (full context, another
+provider or login) is given it before anything else; after /new, /clear, /reset
+or /resume it is closed and no longer given. Outside a chat, `herald run show`
+lists every open run. Reasons and findings still belong in the topic's note.
+
+`herald run watch` makes the run unattended until its end time. When the topic
+has stood idle for a minute, the surfaces daemon wakes it with the record. It
+stays quiet while a turn, a worker, a machine job or a wait is outstanding, and
+while a limit choice is open. If a wake starts nothing and changes nothing in the
+record, the next one comes after three minutes, then nine, up to an hour. A
+session whose context is full hands over to a new one at such a wake. The watch
+stops by itself at the end time.
+
+A message from the user pauses the watch at once. The turn that answers them is
+told so and may turn it on again, if they did not take over or ask to stop.
+/stop and private mode turn it off. Wakes are never approvals: what needs a tap
+or a decision goes on the list of decisions and waits.
+
 ## Turns with nothing to say
 
 A worker's report, a wake or a watch starts a turn that nobody asked for. If it

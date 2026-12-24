@@ -13,8 +13,11 @@ from unittest import mock
 import surface_harness as harness
 import test_managed_agents
 from test_surfaces_e2e import KEY
-from herald import agents, devices, jobs, think, waiting
+from herald import agents, db, devices, jobs, think, waiting
 from herald.conversation import core, waits, workers
+
+
+REAL_SESSION = db.session  # before the fixture puts one shared connection in its place
 
 
 class Fixture(test_managed_agents.Managed):
@@ -232,6 +235,39 @@ class Waking(Fixture):
             self.con.execute("UPDATE waits SET deadline=1")
         self.tick()
         self.assertIn("it is not over", self.thinks[0]["prompt"])
+
+
+class WholeWay(Fixture):
+    """The daemon's own threads on a database file, where every session is a
+    connection of its own, with a real job on this machine."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(db, "session", REAL_SESSION), mock.patch.object(db.config, "DB_PATH", self.tmp / "facts.db"),
+                  mock.patch.object(db.config, "ensure_dirs", lambda: None),
+                  mock.patch.object(devices, "LEASES", self.tmp / "leases.json"), mock.patch.object(devices, "LOCK", self.tmp / "lock"),
+                  mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp), "HERALD_JOBS_PLAIN": "1"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_job_is_submitted_runs_and_wakes_its_conversation_once(self):
+        jobs.submit("here", "bake", "echo half lit; exit 3", ctx=self.ctx, wake="look at it")
+        watcher = waits.Watcher(self.state)
+        end = time.time() + 30
+        while not self.thinks and time.time() < end:
+            watcher.tick()
+            time.sleep(.1)
+        self.assertEqual(len(self.thinks), 1)
+        for part in ('"exit_code": 3', "half lit", "look at it"):
+            self.assertIn(part, self.thinks[0]["prompt"])
+        for _ in range(5):
+            watcher.tick()
+            time.sleep(.1)
+        for thread in list(watcher.looking.values()):
+            thread.join(10)
+        self.assertEqual(len(self.thinks), 1)
+        self.assertEqual([r[0] for r in db.query("SELECT status FROM telegram_turns")], ["done"])
+        self.assertEqual(devices.leases(), [])
 
 
 class AWorker(Fixture):

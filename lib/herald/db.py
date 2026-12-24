@@ -298,6 +298,12 @@ CREATE TABLE IF NOT EXISTS waits (
     failing INTEGER NOT NULL DEFAULT 0, note TEXT, outcome TEXT, exit_code INTEGER, tail TEXT, fired REAL, turn TEXT, bad INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS waits_open ON waits(state, topic, generation);
+-- Where a topic's long run stands (longrun.py). state: open, watching, ended.
+CREATE TABLE IF NOT EXISTS topic_runs (
+    topic TEXT PRIMARY KEY, address TEXT, goal TEXT, ends_at REAL, branches TEXT, next_steps TEXT, decisions TEXT,
+    state TEXT NOT NULL DEFAULT 'open', note TEXT, created REAL NOT NULL, updated REAL NOT NULL,
+    woken REAL, wakes INTEGER NOT NULL DEFAULT 0
+);
 -- One row owns the assignment and the report pending parent acknowledgement.
 CREATE TABLE IF NOT EXISTS agent_jobs (
     id TEXT PRIMARY KEY, topic TEXT NOT NULL, generation TEXT NOT NULL,

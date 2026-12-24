@@ -47,7 +47,7 @@ from datetime import datetime
 from .. import (activity, approvalflow, approvals, config, db, handoff, limitchoice, limitresume,
                 obligations, outbox, questions, routing, sessioninfo, study, surfaces, tgcommands,
                 tglocation, tglog, tgsessions, tgtext, tgtopics, tgturns, think, topicstatus, usage)
-from .. import agents, jobs, private as private_mod, waiting
+from .. import agents, jobs, longrun, private as private_mod, waiting
 from ..surfaces import Address, Inbound, MessageRef, Outbound, SurfaceError, TurnEvent
 from .commands import (COMMANDS, DEBUG_COMMANDS, EFFORT_COMMANDS, ENGINE_COMMANDS,
                        ENGINE_COMMANDS_PASSED, HELP_COMMANDS, MODEL_COMMANDS, OBLIGATION_COMMANDS,
@@ -735,7 +735,7 @@ def handle(inbound: Inbound, state: dict) -> None:
     ts = topic_state(state, key)
     if meta.get("agent_generation") and (is_private(key) or
             meta["agent_generation"] != ts.get("agent_generation") or
-            not (meta.get("wake") or agents.outstanding(key, meta["agent_generation"]))):
+            not ("wake" in meta or agents.outstanding(key, meta["agent_generation"]))):
         return
     if meta.get('approval_session') and (pv is not None or key in _ingress_private
                                          or ts.get('session_id') != meta['approval_session']):
@@ -994,7 +994,7 @@ def handle(inbound: Inbound, state: dict) -> None:
     if pv is not None:
         reason = None if ts.get("session_id") else "no session yet"
     else:
-        reason = None if target or meta.get('account_request') or meta.get('agent_generation') or meta.get('approval_session') or ts.pop('_crash_resume', False) else should_rotate(ts, is_general)
+        reason = None if target or meta.get('account_request') or (meta.get('agent_generation') and not meta.get('run')) or meta.get('approval_session') or ts.pop('_crash_resume', False) else should_rotate(ts, is_general)
     if pv is None and reason and ts.get("session_id"):
         if reason.endswith("(General)"):
             ts.pop("work", None)
@@ -1124,6 +1124,7 @@ def handle(inbound: Inbound, state: dict) -> None:
             if held:
                 interactive += ("This conversation will be woken for these. Do not poll them.\n"
                                 + json.dumps([dict(id=w["id"], waiting_for=waiting.describe(w)) for w in held]) + "\n")
+            interactive += longrun.prompt(key, fresh=fresh, internal=bool(meta.get("agent_generation")))
             ts.setdefault("agent_generation", uuid.uuid4().hex)
         prompt, system_card = session_input(lead + interactive, body, ts, fresh)
         if pv is None:
@@ -2117,6 +2118,8 @@ def _dispatch(inbound: Inbound, state: dict) -> None:
                 existing = state.get('threads', {}).get(key)
                 if existing:
                     limitresume.cancel(existing)
+                if not command_word(inbound.text or "") or command_word(inbound.text) in PROMPT_COMMANDS:
+                    longrun.user_wrote(key)  # before the topic's lock, as above
         data = inbound.callback.data if inbound.callback else ""
         text = inbound.text if inbound.kind == "message" else ""
         if inbound.kind == "callback":
