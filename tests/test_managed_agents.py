@@ -2,6 +2,7 @@
 from types import SimpleNamespace as Args
 from unittest import mock
 
+import surface_harness as harness
 from test_surfaces_e2e import Fixture, KEY, ADDRESS
 from herald import agents, capacity, config, think
 from herald.conversation import core, workers
@@ -27,6 +28,52 @@ class Managed(Fixture):
 
     def rows(self):
         return [dict(r) for r in self.con.execute("SELECT * FROM agent_jobs")]
+
+    def test_worker_conversation(self):
+        for engine in config.enabled_engines():
+            first = self.launch(engine, engine)["id"]
+            session = "saved-" + engine
+            with mock.patch.object(think, "think", return_value=think.Result(
+                    ok=True, text="first report", session_id=session)) as call:
+                workers.run(workers.claim(self.con, 1))
+                args = Args(operation="followup", id=first, message="verify it", key=None)
+                second = agents.operate(self.ctx, args)[0]
+                self.assertNotEqual(first, second["id"])
+                self.assertEqual(agents.operate(self.ctx, args)[0]["id"], second["id"])
+                args.key = "parallel"
+                with self.assertRaisesRegex(ValueError, "already active"):
+                    agents.operate(self.ctx, args)
+                workers.run(workers.claim(self.con, 1))
+                self.assertEqual(call.call_args.kwargs["resume"], session)
+                for field in ("engine", "model", "effort", "cwd", "permission_mode"):
+                    self.assertEqual(call.call_args.kwargs[field], call.call_args_list[0].kwargs[field])
+                self.assertIn("verify it", call.call_args.args[0])
+                self.assertIn("first report", agents.operate(self.ctx, Args(operation="result", id=first))[0]["report"])
+
+    def test_stop_then_explicit_resume(self):
+        first = self.launch()["id"]
+        args = Args(operation="followup", id=first, message="more", key=None)
+        self.assertIn("more", agents.operate(self.ctx, args)[0]["steering"])
+        workers.claim(self.con, 1)
+        self.con.execute("UPDATE agent_jobs SET session='saved' WHERE id=?", (first,))
+        self.con.commit()
+        core._dispatch(harness.message("/stop", surface="fake", chat="fake", thread=5, mid=10, general=False), self.state)
+        workers.finish(first, "cancelled", "partial")
+        self.assertTrue(self.rows()[0]["suppressed"])
+        core.handle(core.local_inbound(ADDRESS, "late report", agent_generation="g"), self.state)
+        self.assertFalse(self.thinks)
+        args = Args(operation="resume", id=first, message=None, key=None)
+        self.assertEqual(agents.operate(self.ctx, args)[0]["session"], "saved")
+        with self.assertRaisesRegex(ValueError, "Unknown"):
+            agents.operate(dict(self.ctx, generation="new"), args)
+
+    def test_no_silent_fresh_start(self):
+        first = self.launch()["id"]
+        workers.claim(self.con, 1)
+        workers.finish(first, "lost", "interrupted")
+        with self.assertRaisesRegex(ValueError, "No saved worker session"):
+            agents.operate(self.ctx, Args(operation="resume", id=first, message=None, key=None))
+        self.assertEqual(len(self.rows()), 1)
 
     def test_delivery_matrix(self):
         for parent in config.enabled_engines():

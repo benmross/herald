@@ -124,7 +124,7 @@ def run(job):
             raise RuntimeError("Worker writes disabled before launch")
         with (activity.Turn("telegram", "agent-" + key),
               agents.scope(dict(worker=key, readonly=not job["writable"])),
-              capacity.allocate(job["engine"], job["model"]) as account):
+              capacity.allocate(job["engine"], job["model"], job["session"]) as account):
             with db.session() as con:
                 con.execute("BEGIN IMMEDIATE")
                 row = con.execute("SELECT state,steering FROM agent_jobs WHERE id=?", (key,)).fetchone()
@@ -132,10 +132,17 @@ def run(job):
                     raise RuntimeError("Cancelled before launch")
                 con.execute("UPDATE agent_jobs SET account=?,steering=NULL WHERE id=? AND steering IS ?",
                             (json.dumps(account), key, row["steering"]))
+            if job["session"]:
+                rules += (" Resume your existing session. Check what already happened before repeating work. "
+                          "This follow-up supersedes prior instructions only within your original scope. "
+                          "Previous approvals do not carry over.")
             result = think.think(rules + "\nAssignment\n" + job["brief"] + (row["steering"] or ""),
                 label="agent:" + key, engine=job["engine"], model=job["model"], effort=job["effort"],
-                cwd=job["cwd"], codex_transport="app-server", cancel_key="agent-" + key,
+                cwd=job["cwd"], resume=job["session"], codex_transport="app-server", cancel_key="agent-" + key,
                 permission_mode=None if job["writable"] else "plan", on_progress=progress, **account)
+        if result.session_id:
+            with db.session() as con:
+                con.execute("UPDATE agent_jobs SET session=? WHERE id=?", (result.session_id, key))
         state = ("cancelled" if result.cancelled else "quota" if result.rate_limited else
                  "done" if result.ok else "timeout" if any(w in (result.error or "").lower()
                  for w in ("timed out", "timeout", "deadline")) else "failed")

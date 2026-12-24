@@ -23,3 +23,9 @@ Read long reports with `herald agent result ID`. Check evidence and partial
 writes, then run `herald agent ack ID [ID ...]`. Use status, steer and cancel
 for intervention. A terminal has an inbox only and requires a running surfaces
 daemon as described in `docs/delegation.md`.
+
+Use `herald agent followup ID 'message'` to steer a queued or running worker
+or continue its saved session after it finishes. Kiro takes follow-ups before
+launch or after it stops. Use `herald agent resume ID [message]` to pick up
+stopped work in the same conversation. Check partial changes first. Use the
+returned ID for the next report and acknowledge each report separately.

@@ -55,16 +55,16 @@ def share(row):
 
 
 @contextlib.contextmanager
-def allocate(engine, model):
+def allocate(engine, model, session=None):
     from . import claude_accounts, codex_accounts
     with lock:
         row = None
         options = {}
         if engine == "claude" and claude_accounts.enabled():
-            row = claude_accounts.select(None, model)
+            row = claude_accounts.select(session, model)
             options["claude_account_preference"] = claude_accounts.identity(row)
         if engine == "codex" and codex_accounts.enabled():
-            row = codex_accounts.select()
+            row = codex_accounts.select(session)
             options["codex_account_preference"] = codex_accounts.identity(row)
         if row:
             key = key_for(row)

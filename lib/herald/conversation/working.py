@@ -238,7 +238,9 @@ class Working:
         if not tool_id:
             return
         if state == "running":
-            self.emit("tool.started", id=tool_id, agent=agent, name=name, input=info.get("input"))
+            from .. import think
+            action = {"can_background": True} if name == "Bash" and think.can_background(self.key, tool_id) else {}
+            self.emit("tool.started", id=tool_id, agent=agent, name=name, input=info.get("input"), **action)
             raw = info.get("input")
             for path, action in _changed_files(name, raw):
                 self.emit("files", path=path, action=action, **({"agent": agent} if agent else {}))
@@ -395,7 +397,10 @@ class Working:
         elif kind == "agent_tool":
             n = self._agent_steps.get(agent, 0) + 1
             self._agent_steps[agent] = n
-            self.emit("tool.started", id=tool or f"{agent}#{n}", agent=agent, summary=text)
+            from .. import think
+            key = "agent-" + agent[8:] if agent.startswith("managed-") else self.key
+            action = {"can_background": True} if tool and think.can_background(key, tool) else {}
+            self.emit("tool.started", id=tool or f"{agent}#{n}", agent=agent, summary=text, **action)
         elif kind == "agent_tool_done":
             if tool:
                 self.emit("tool.finished", id=tool, agent=agent, state="error" if text == "error" else "ok")

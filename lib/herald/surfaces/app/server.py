@@ -264,6 +264,13 @@ class AppHandler(BaseHTTPRequestHandler):
             return sf.usage(cached=q("cached", "") in ("1", "true", "yes"))
         if verb == "GET" and path == "/v1/models":
             return sf.models()
+        if verb == "POST" and path == "/v1/background":
+            thread, turn, tool = body.get("thread"), body.get("turn"), body.get("tool")
+            if type(thread) is not int or not all(isinstance(v, str) and v for v in (turn, tool)):
+                raise ValueError("A topic, turn and command are required.")
+            if not s.topic(thread):
+                raise NotFound(thread)
+            return {"backgrounded": sf._need_core().background_command(sf._address(thread), turn, tool)}
         if verb == "POST" and path == "/v1/session":
             return sf.session_control(int(body.get("thread") or 0), body)
         if verb == "GET" and path == "/v1/inbox":

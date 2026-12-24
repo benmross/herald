@@ -590,6 +590,103 @@ _active_lock = threading.Lock()
 _active: dict[str, dict] = {}
 
 
+class _ClaudeCommands:
+    """One CLI process. Only its stream loop writes stdin and handles replies."""
+
+    def __init__(self):
+        self.foreground = {}
+        self.requests = queue.SimpleQueue()
+        self.pending = {}
+
+    def observe(self, event):
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "task_started":
+            ready = self.foreground.get(event.get("tool_use_id"))
+            if ready:
+                ready.set()
+        elif kind == "control_response":
+            reply = event.get("response") or {}
+            pending = self.pending.pop(reply.get("request_id"), None)
+            if pending:
+                tool, answer = pending
+                ok = (reply.get("subtype") == "success" and
+                      (reply.get("response") or {}).get("backgrounded") is True)
+                if ok:
+                    with _active_lock:
+                        self.foreground.pop(tool, None)
+                answer.put(ok)
+        elif kind in ("assistant", "user"):
+            for block in (event.get("message") or {}).get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                if (kind == "assistant" and block.get("type") == "tool_use"
+                        and block.get("name") == "Bash" and block.get("id")
+                        and isinstance(block.get("input") or {}, dict)
+                        and not (block.get("input") or {}).get("run_in_background")):
+                    with _active_lock:
+                        self.foreground[block["id"]] = threading.Event()
+                elif kind == "user" and block.get("type") == "tool_result":
+                    with _active_lock:
+                        ready = self.foreground.pop(block.get("tool_use_id"), None)
+                        if ready:
+                            ready.set()
+
+    def flush(self, proc):
+        while not self.requests.empty():
+            tool, deadline, answer = self.requests.get_nowait()
+            if time.monotonic() >= deadline or tool not in self.foreground or any(
+                    other == tool for other, _ in self.pending.values()):
+                answer.put(False)
+                continue
+            rid = uuid.uuid4().hex
+            request = {"type": "control_request", "request_id": rid,
+                       "request": {"subtype": "background_tasks", "tool_use_id": tool}}
+            self.pending[rid] = (tool, answer)
+            try:
+                proc.stdin.write(json.dumps(request) + "\n")
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                self.pending.pop(rid)
+                answer.put(False)
+
+    def close(self):
+        for ready in self.foreground.values():
+            ready.set()
+        for _, answer in self.pending.values():
+            answer.put(False)
+        while not self.requests.empty():
+            self.requests.get_nowait()[2].put(False)
+
+
+def can_background(key, tool):
+    with _active_lock:
+        commands = _active.get(key, {}).get("commands")
+        return commands is not None and tool in commands.foreground
+
+
+def background_command(key: str, tool: str, timeout=8) -> bool:
+    """Ask Claude to release just this Bash call. Never stop or rerun it."""
+    answer = queue.SimpleQueue()
+    with _active_lock:
+        entry = _active.get(key, {})
+        commands = entry.get("commands")
+        if not commands or not entry.get("accepting_steers") or tool not in commands.foreground:
+            return False
+        ready = commands.foreground[tool]
+    # Bash becomes a targetable task only a few seconds after tool_use.
+    deadline = time.monotonic() + timeout
+    ready.wait(min(4, timeout))
+    with _active_lock:
+        if (_active.get(key) is not entry or not entry.get("accepting_steers")
+                or commands.foreground.get(tool) is not ready):
+            return False
+        commands.requests.put((tool, deadline, answer))
+    try:
+        return answer.get(timeout=max(0, deadline - time.monotonic()))
+    except queue.Empty:
+        return False
+
+
 def cancel(key: str) -> bool:
     """Terminate the engine subprocess running under `key`, if any.
 
@@ -1086,6 +1183,8 @@ def _handle_stream_line(line: str, state: dict, on_progress,
     if not isinstance(candidate, dict):
         return
     kind_top = candidate.get("type")
+    if state.get("commands") is not None:
+        state["commands"].observe(candidate)
     mark = state.get("mark") or state.get("t0")
 
     if candidate.get("parent_tool_use_id") and kind_top in ("assistant", "user"):
@@ -2353,8 +2452,11 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                       text=True, bufsize=1)
         if cancel_key:
+            if engine == "claude" and steerable:
+                state["commands"] = _ClaudeCommands()
             with _active_lock:
                 _active[cancel_key] = {"proc": proc, "cancelled": cancelled,
+                                        "commands": state.get("commands"),
                                         "steer_queue": steer_queue,
                                         "accepting_steers": steerable, "progress": "",
                                         "process_group": _private_scratch() is not None or engine == "kiro",
@@ -2421,6 +2523,9 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
                 timeout_reason = f"went silent for {idle_timeout}s"
                 raise subprocess.TimeoutExpired(cmd, idle_timeout)
             remaining = hard_deadline - now if timeout else 0.5
+
+            if state.get("commands") is not None and not cancelled.is_set():
+                state["commands"].flush(proc)
 
             # Forward anything steer() queued, every iteration -- this is what
             # makes it *mid-turn*: it doesn't wait for a result event, it
@@ -2569,6 +2674,8 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
             with _active_lock:
                 if _active.get(cancel_key, {}).get("proc") is proc:
                     _active.pop(cancel_key, None)
+        if state.get("commands") is not None:
+            state["commands"].close()
         # A timed-out or cancelled run is exactly when someone wants to know
         # where the time went, so this belongs in `finally` rather than beside
         # the success return.

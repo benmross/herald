@@ -732,7 +732,8 @@ def handle(inbound: Inbound, state: dict) -> None:
     pv = _private.get(key)
     ts = topic_state(state, key)
     if meta.get("agent_generation") and (is_private(key) or
-            meta["agent_generation"] != ts.get("agent_generation")):
+            meta["agent_generation"] != ts.get("agent_generation") or
+            not agents.outstanding(key, meta["agent_generation"])):
         return
     if meta.get('approval_session') and (pv is not None or key in _ingress_private
                                          or ts.get('session_id') != meta['approval_session']):
@@ -1532,13 +1533,13 @@ def _handle_stop(inbound: Inbound, key: str, state: dict | None = None) -> None:
     if not is_private(key):
         tgturns.cancel(key)
         if state is not None:
-            stopped_workers = agents.abandon(key, thread_state(state, key))
+            stopped_workers = agents.abandon(key, thread_state(state, key), retire=False)
     waiting = state is not None and limitresume.cancel(thread_state(state, key))
     if state is not None:
         # A queued request for the state before /stop must also become stale.
         thread_state(state, key)["last_ts"] = time.time()
     if think.cancel(key) or stopped_workers:
-        send(address, "*Stopped. That task is abandoned.*")
+        send(address, "*Stopped. Workers won’t resume automatically.*" if stopped_workers else "*Stopped.*")
         print(f"[{key}] stopped on request")
     elif waiting:
         send(address, "*Cancelled. I won't continue that when the limit resets.*")
@@ -2441,6 +2442,26 @@ class Core:
     def running(self, key: str) -> bool:
         """A turn is running in this conversation, or waiting on its lock."""
         return key in _live_turns or _lock_for(key).locked()
+
+    def background_command(self, address: Address, turn: str, tool: str) -> bool:
+        # The running turn owns the topic lock. A control must not wait for it.
+        if not tool or is_private(address.key):
+            return False
+        live = _live_turns.get(address.key)
+        if live and live.turn == turn and think.can_background(address.key, tool):
+            return think.background_command(address.key, tool)
+        # A managed worker can outlive the parent turn that owns its card.
+        generation = self.state.get("threads", {}).get(address.key, {}).get("agent_generation")
+        if generation:
+            with db.session() as con:
+                jobs = con.execute("""SELECT id FROM agent_jobs WHERE topic=? AND generation=?
+                    AND parent_turn=? AND state='running' AND suppressed=0""",
+                    (address.key, generation, turn)).fetchall()
+            for job in jobs:
+                key = "agent-" + job[0]
+                if think.can_background(key, tool):
+                    return think.background_command(key, tool)
+        return False
 
     def context(self, address: Address) -> dict:
         from . import control

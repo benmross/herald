@@ -519,11 +519,16 @@ The data of each event is listed in `lib/herald/surfaces/model.py`
   its text arrives and again, under the same number, when it turns out to be
   the answer (`interim` false) or grows into a reply given before background
   work finished. Replace by segment.
-- `tool.started` {id, agent, parent, name?, summary?, input?} and
+- `tool.started` {id, agent, parent, name?, summary?, input?, can_background?} and
   `tool.finished` {id, agent, parent, name?, state, ms?, output?}: a call's
   one-line summary arrives first, then its full input, then its output, all
   under the call's id; `parent` (and `agent`, the same value) is the id of the
   subagent that made it, or null.
+  When `can_background` is true, show Background until the call finishes.
+  Send `POST /v1/background` with the numeric `thread`, the event's `turn`
+  and the call ID as `tool`. Only a live Claude Bash call can accept this
+  request. A true `backgrounded` means Claude confirmed the switch. If the
+  reply is false or times out, check the timeline before retrying.
 - `input.received` {message, message_id, step} and `input.steered`
   {message, message_id, step, after}: `message` is every id the input
   merged, `message_id` the first.

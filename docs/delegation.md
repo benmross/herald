@@ -63,6 +63,24 @@ herald agent cancel "$job"
 Steering works before launch and while a Claude or Codex worker accepts
 input. Kiro receives instructions at launch. Cancel interrupts the worker.
 In chat, /stop cancels outstanding work and suppresses further wakes.
+
+Use `herald agent status` to find a worker in the current conversation.
+Send a follow-up while the worker is queued, while it works or after it
+finishes. To pick up stopped work, use `herald agent resume ID [message]`.
+Omit the message to keep the original instructions.
+
+```sh
+herald agent followup "$job" 'Check the rollback path too.'
+herald agent resume "$job"
+```
+
+A live follow-up uses steering. Once the worker stops, either command
+continues its saved session with the same engine, model, effort, directory
+and permissions. Use the returned ID for the next report. Earlier reports
+remain available. Acknowledge each report separately.
+A worker cancelled before launch gets its original brief.
+If a worker ran without saving a session, Herald declines to restart it.
+After /stop, only an explicit request can resume a worker.
 Starting a new conversation or selecting a different saved session also
 retires the previous group. Inspect partial changes before restarting an
 interrupted writer.

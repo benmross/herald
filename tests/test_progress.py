@@ -656,3 +656,34 @@ class SubagentCards(_Bridge):
         self.w.settle("Done.")
         last = [kw for m, kw in self.sent if kw.get("text", "").startswith("<b>Subagent")][-1]
         self.assertIn("ended with the turn", last["text"])
+
+
+class BackgroundCommand(unittest.TestCase):
+    def test_only_targeted_foreground_shell_and_confirmed_reply(self):
+        import queue
+        import time
+
+        commands = think._ClaudeCommands()
+        commands.observe(dict(type="assistant", message=dict(content=[
+            dict(type="tool_use", id=key, name=name, input=dict(run_in_background=bg))
+            for key, name, bg in [("a", "Bash", False), ("b", "Bash", False),
+                                  ("c", "Read", False), ("d", "Bash", True)]])))
+        self.assertEqual(set(commands.foreground), {"a", "b"})
+        commands.observe(dict(type="system", subtype="task_started", tool_use_id="a"))
+        self.assertTrue(commands.foreground["a"].is_set())
+        answer = queue.SimpleQueue()
+        proc = mock.Mock()
+        commands.requests.put(("a", time.monotonic() + 5, answer))
+        commands.flush(proc)
+        request = json.loads(proc.stdin.write.call_args.args[0])
+        self.assertEqual(request["request"], dict(subtype="background_tasks", tool_use_id="a"))
+        self.assertTrue(answer.empty())
+        commands.observe(dict(type="control_response", response=dict(
+            request_id=request["request_id"], subtype="success", response=dict(backgrounded=True))))
+        self.assertTrue(answer.get_nowait())
+        self.assertEqual(set(commands.foreground), {"b"})
+        commands.requests.put(("b", time.monotonic() + 5, answer))
+        commands.observe(dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="b")])))
+        commands.flush(proc)
+        self.assertFalse(answer.get_nowait())
+        proc.stdin.write.assert_called_once()

@@ -41,6 +41,8 @@ def instruction():
             "[--model ID --effort LEVEL] 'brief'. Prefer --engine auto for interchangeable work. "
             "Use herald agent models for exact choices. Default read-only. For writes add --write --cwd DIR "
             "with separate ownership. Never duplicate work with native agents. "
+            "Reuse a worker with herald agent followup ID 'message' (live or finished) or "
+            "herald agent resume ID [message] after it stops. Use the returned ID for the next report. "
             "Do other work first. When only workers remain run herald agent yield 'objective and next steps' "
             "then end this turn with a brief progress update. Don't poll. Reports wake you automatically. "
             "Review each report and run herald agent ack ID [ID ...] before the final answer.\n")
@@ -156,6 +158,51 @@ def start(ctx, args):
         return dict(row)
 
 
+def _continue(con, ctx, row, args):
+    """A new report on the same native session. Never overwrite a previous report."""
+    if not config.get("engines.delegation.enabled", True):
+        raise ValueError("Managed delegation disabled")
+    if row["writable"] and not config.get("engines.delegation.allow_writes", True):
+        raise ValueError("Worker writes disabled")
+    if ctx.get("root") and not con.execute(
+            "SELECT 1 FROM telegram_turns WHERE id=? AND topic=? AND status='running'",
+            (ctx["root"], ctx["topic"])).fetchone():
+        raise ValueError("The requesting turn ended")
+    if not row["finished"]:
+        raise ValueError("Worker is still active. Use followup to steer it or wait for cancellation.")
+    if not row["session"] and row["started"]:
+        raise ValueError("No saved worker session. Inspect partial work before making another assignment.")
+    if str(Path(row["cwd"]).resolve(strict=True)) != row["cwd"] or not Path(row["cwd"]).is_dir():
+        raise ValueError("The worker directory changed")
+    message = (args.message or "").strip()
+    if not message and args.operation == "followup":
+        raise ValueError("Supply a follow-up message")
+    brief = message or "Continue the unfinished assignment. Check previous actions before repeating any work."
+    if not row["session"]:  # Cancelled before the first launch.
+        brief = row["brief"] + "\n" + brief
+    key = "resume/" + row["id"] + "/" + (args.key or ctx.get("root") or ctx["turn"])
+    previous = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND assignment=?",
+                           (ctx["topic"], ctx["generation"], key)).fetchone()
+    if previous:
+        if previous["brief"] != brief or any(previous[k] != row[k] for k in
+                ("engine", "model", "effort", "cwd", "writable", "device", "name")):
+            raise ValueError("Follow-up key reused for different work. Choose another --key.")
+        return previous
+    if row["session"]:
+        active = con.execute("""SELECT id FROM agent_jobs WHERE engine=? AND session=?
+            AND state IN ('queued','running','cancelling')""", (row["engine"], row["session"])).fetchone()
+        if active:
+            raise ValueError("That session is already active. Use herald agent status for its current ID.")
+    job = uuid.uuid4().hex[:16]
+    con.execute("""INSERT INTO agent_jobs
+        (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,session)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (job, ctx["topic"], ctx["generation"], json.dumps(ctx["address"]) if ctx.get("address") else None,
+         ctx["turn"], key, row["name"], brief, row["cwd"], row["writable"], row["engine"], row["model"],
+         row["effort"], time.time(), row["device"], row["session"]))
+    return con.execute("SELECT * FROM agent_jobs WHERE id=?", (job,)).fetchone()
+
+
 def register(sub):
     parser = sub.add_parser("agent", help="run and collect durable background workers")
     parser.set_defaults(fn=command)
@@ -176,6 +223,13 @@ def register(sub):
     brief = launch.add_mutually_exclusive_group(required=True)
     brief.add_argument("--brief-file")
     brief.add_argument("brief", nargs="?")
+    for name, help_text in (("resume", "continue a stopped worker with its saved session"),
+                            ("followup", "steer an active worker or continue its saved session")):
+        action = actions.add_parser(name, help=help_text, description=help_text + ". "
+            "The original scope, permissions and engine stay fixed. A continuation returns a new report ID.")
+        action.add_argument("id", help="assignment ID from herald agent status")
+        action.add_argument("message", nargs="?" if name == "resume" else None)
+        action.add_argument("--key", help="deduplicate a continuation across parent turns")
     actions.add_parser("status", help="show this conversation's workers, or the terminal inbox")
     actions.add_parser("yield", help="save a checkpoint, then end the parent turn").add_argument("checkpoint")
     actions.add_parser("ack", help="mark reviewed reports for acknowledgement on successful turn").add_argument("ids", nargs="+")
@@ -229,6 +283,9 @@ def command(args):
 def operate(ctx, args):
     op = args.operation
     where = "topic=? AND generation=? AND suppressed=0"
+    if op in ("resume", "followup", "status", "result"):
+        # /stop suppresses wakes. Only a new explicit request may resume work.
+        where = "topic=? AND generation=?"
     who = (ctx["topic"], ctx["generation"])
     with db.session() as con:
         if op == "status":
@@ -248,6 +305,9 @@ def operate(ctx, args):
             row = con.execute(f"SELECT * FROM agent_jobs WHERE {where} AND id=?", (*who, job)).fetchone()
             if not row:
                 raise ValueError("Unknown assignment in this conversation")
+            if op == "resume" or (op == "followup" and row["finished"]):
+                rows.append(_continue(con, ctx, row, args))
+                continue
             if op == "ack" and row["acknowledged"] is None:
                 if not row["finished"]:
                     raise ValueError("Worker has not finished")
@@ -255,7 +315,9 @@ def operate(ctx, args):
                             (ctx.get("root", ctx["turn"]), None if ctx.get("address") else time.time(), job))
             elif op == "cancel":
                 cancel(con, "id=?", (job,))
-            elif op == "steer":
+            elif op in ("steer", "followup"):
+                if row["suppressed"] or not args.message.strip():
+                    raise ValueError("A live worker and nonempty message are required")
                 if row["state"] != "queued" and (row["state"] != "running" or row["engine"] == "kiro"):
                     raise ValueError("Worker cannot accept live steering")
                 con.execute("UPDATE agent_jobs SET steering=coalesce(steering,'')||? WHERE id=?",
@@ -271,13 +333,13 @@ def cancel(con, where, params):
     con.execute(f"UPDATE agent_jobs SET state='cancelling' WHERE state='running' AND {where}", params)
 
 
-def abandon(topic, ts):
-    generation = ts.pop("agent_generation", None)
+def abandon(topic, ts, *, retire=True):
+    generation = ts.pop("agent_generation", None) if retire else ts.get("agent_generation")
     if not generation:
         return False
     with db.session() as con:
         params = (topic, generation)
-        where = "topic=? AND generation=? AND acknowledged IS NULL"
+        where = "topic=? AND generation=? AND acknowledged IS NULL AND suppressed=0"
         cancel(con, where, params)
         count = con.execute(f"UPDATE agent_jobs SET suppressed=1 WHERE {where}", params).rowcount
     changed.set()

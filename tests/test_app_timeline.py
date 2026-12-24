@@ -200,6 +200,19 @@ class Context(WithCore):
 
 
 class Controls(WithCore):
+    def test_background_only_live_call(self):
+        thread = self.topic()
+        key = self.address(thread).key
+        body = dict(thread=thread, turn="now", tool="shell")
+        with mock.patch.dict(self.core._live_turns, {key: types.SimpleNamespace(turn="now")}), \
+                mock.patch.object(self.core.think, "can_background", return_value=True), \
+                mock.patch.object(self.core.think, "background_command", return_value=True) as send:
+            for turn in ("old", "now"):
+                status, result = self.app("POST", "/v1/background", dict(body, turn=turn))
+                self.assertEqual(status, 200, result)
+                self.assertEqual(result["backgrounded"], turn == "now")
+            send.assert_called_once_with(key, "shell")
+
     def test_models_lists_each_engine(self):
         status, body = self.app("GET", "/v1/models")
         self.assertEqual(status, 200, body)
