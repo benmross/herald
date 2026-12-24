@@ -157,7 +157,9 @@ taken, because capacity that expires soon stops such a job. `--login NAME` takes
 one login (number, alias or email, as `herald usage` shows it) and fails if it
 has no verified room.
 
-A session cannot move to another login. When a worker stops at a limit, its
+A usage limit ends a turn at once, also while background commands of it still
+run; they are stopped, and the report names them. A session cannot move to
+another login. When a worker stops at a limit, its
 report ends with the step that goes on without it, if another login of the same
 provider has room:
 

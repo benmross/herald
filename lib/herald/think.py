@@ -1187,6 +1187,10 @@ def _handle_stream_line(line: str, state: dict, on_progress,
         state["commands"].observe(candidate)
     mark = state.get("mark") or state.get("t0")
 
+    if kind_top == "rate_limit_event":
+        state["limit_rejected"] = (candidate.get("rate_limit_info") or {}).get("status") == "rejected"
+        return
+
     if candidate.get("parent_tool_use_id") and kind_top in ("assistant", "user"):
         _handle_subagent_line(candidate, state, on_progress)
         return
@@ -2401,6 +2405,26 @@ def _run_codex_app_server(prompt: str, *, model: str | None, effort: str | None,
     return code, payload, context_tokens, "".join(out), "" if payload else "".join(err), cancelled.is_set()
 
 
+def _limit_ended(state: dict) -> bool:
+    """Whether the result just read is a subscription limit, after which no
+    model reads anything more in this process.
+
+    Such a result used to be held like any other while background commands were
+    out. On 24 December 2026 two workers hit the five-hour limit at 5:17 and
+    5:18 AM with one command each still running. When those ended, 13 and 5
+    minutes later, the CLI could only answer with an empty result; that replaced
+    the held one, so the limit was noticed late and then reported as a failure
+    whose first line was the account launcher's notice. A passing "too many
+    requests" is not this: the CLI can still go on when its work comes back.
+    """
+    payload = state.get("payload") or {}
+    if not payload.get("is_error"):
+        return False
+    from .limitchoice import hard_quota  # noqa: PLC0415 -- only this needs it
+    return hard_quota(payload.get("result")) or bool(
+        state.get("limit_rejected") and payload.get("api_error_status") == 429)
+
+
 def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: bool,
                  handler, finish, cwd: Path, timeout: int, idle_timeout: int,
                  on_progress=None, cancel_key: str | None = None,
@@ -2561,6 +2585,9 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
                     proc.kill()
                 break
 
+            if _limit_ended(state):
+                break
+
             if state["payload"] is not None and _waiting_on_work(state):
                 # A result while background work is still out is a pause, not
                 # the end. The CLI keeps the process alive, and when a task
@@ -2625,6 +2652,11 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
         if not proc.stdin.closed:
             proc.stdin.close()
         watchers_only = state["payload"] is not None and bool(state.get("bg_tasks"))
+        if watchers_only and _limit_ended(state):
+            # Nobody is left to read what these would say, and the CLI would
+            # wait for them. Say what was cut off; the next session needs it.
+            state["payload"]["stopped_tasks"] = list(state["bg_tasks"])
+            proc.terminate()
         if watchers_only:
             # Answered with only watchers left (`_waiting_on_work`). They die
             # with the process; do not let one keep it alive past its answer.
@@ -3494,6 +3526,9 @@ def think(prompt: str, *, label: str,
     limited = _looks_rate_limited(code, payload, stderr)
     if limited:
         engine_error = f"{engine.capitalize()} is rate limited or out of quota: {engine_error}"
+        if (payload or {}).get("stopped_tasks"):
+            engine_error += "\nBackground commands stopped with it, their results unread: " + "; ".join(
+                " ".join(t.split())[:200] for t in payload["stopped_tasks"])
 
     failed_session = (payload or {}).get('session_id') or _session_from_stream(out) or resume
     _record(timing=timing, label=label, engine=engine, model=model,
