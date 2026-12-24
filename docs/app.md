@@ -382,6 +382,8 @@ GET /v1/context?thread=1042
 - `requests`: questions, approvals and choices still showing buttons.
   `todos`: the running turn's plan, else the latest one recorded. `agents`:
   the running turn's subagents, else those of the latest turn that had any.
+  `worker_sessions` groups managed agent IDs that share a saved session,
+  oldest run first. Single runs and private conversations contribute no groups.
   `outputs`: up to 200, oldest first.
 
 ```

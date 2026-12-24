@@ -761,6 +761,18 @@ class AppSurface(Surface):
             raise server.Refused()
         return self.core
 
+    @staticmethod
+    def _worker_sessions(topic: str) -> list[list[str]]:
+        """Group runs oldest first without sending engine session IDs to clients."""
+        from ... import db
+        groups = {}
+        for row in db.query("""SELECT id, generation, engine, session FROM agent_jobs
+                               WHERE topic=? AND started IS NOT NULL AND session IS NOT NULL
+                               AND session != '' ORDER BY created, id""", (topic,)):
+            key = (row["generation"], row["engine"], row["session"])
+            groups.setdefault(key, []).append("managed-" + row["id"])
+        return [runs for runs in groups.values() if len(runs) > 1]
+
     def context(self, thread: int) -> dict:
         """GET /v1/context: the session (from the core) and what this
         conversation's turn events say about its requests, outputs, plan and
@@ -802,9 +814,11 @@ class AppSurface(Surface):
                 a["state"] = e["data"].get("state") or "done"
                 if e["turn"] != last_turn:
                     agents.pop(e["data"].get("id"), None)
+        private = bool(info.get("private")) or store.is_private(thread)
         return {**info, "requests": requests, "outputs": outputs[-200:], "todos": todos,
                 "agents": list(agents.values()), "queued": store.queued(thread),
-                "private": bool(info.get("private")) or store.is_private(thread)}
+                "worker_sessions": [] if private else self._worker_sessions(address.key),
+                "private": private}
 
     def usage(self, *, cached: bool = False) -> dict:
         return self._need_core().usage(cached=cached)

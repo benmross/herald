@@ -174,6 +174,26 @@ class Api(Harness):
             self.store.set_private(thread, True)
             self.assertEqual(fetch(thread), (200, {"prompt": None}))
 
+    def test_context_groups_only_started_runs_of_the_same_worker_session(self):
+        thread = self.topic()
+        topic = self.address(thread).key
+        self.surface.core = mock.Mock()
+        self.surface.core.context.return_value = {}
+        con = sqlite3.connect(":memory:", check_same_thread=False)
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE agent_jobs(id, topic, generation, engine, session, created, started)")
+        con.executemany("INSERT INTO agent_jobs VALUES(?,?,?,?,?,?,?)", [
+            ("new", topic, "g", "e", "s", 3, 3), ("old", topic, "g", "e", "s", 1, 1),
+            ("other", "elsewhere", "g", "e", "s", 2, 2), ("reset", topic, "h", "e", "s", 2, 2),
+            ("engine", topic, "g", "x", "s", 2, 2), ("queued", topic, "g", "e", "s", 4, None),
+            ("a", topic, "g", "e", "", 1, 1), ("b", topic, "g", "e", "", 2, 2)])
+        with mock.patch("herald.db.query", side_effect=lambda sql, args: con.execute(sql, args).fetchall()):
+            path = f"/v1/context?thread={thread}"
+            self.assertEqual(self.app("GET", path)[1]["worker_sessions"], [["managed-old", "managed-new"]])
+            self.store.set_private(thread, True)
+            self.assertEqual(self.app("GET", path)[1]["worker_sessions"], [])
+
     def test_identity_and_auth(self):
         self.assertEqual(self.app("GET", "/v1/settings")[0], 200)  # pins this device's token
         self.assertEqual(self.app("GET", "/v1/bootstrap", token="b" * 64)[0], 403)
