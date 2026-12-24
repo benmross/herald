@@ -295,7 +295,7 @@ CREATE TABLE IF NOT EXISTS waits (
     id TEXT PRIMARY KEY, topic TEXT NOT NULL, generation TEXT NOT NULL, address TEXT, worker TEXT,
     kind TEXT NOT NULL, target TEXT NOT NULL, machine TEXT, file TEXT, next_steps TEXT, seen TEXT,
     state TEXT NOT NULL DEFAULT 'waiting', created REAL NOT NULL, deadline REAL, next_at REAL,
-    failing INTEGER NOT NULL DEFAULT 0, note TEXT, outcome TEXT, exit_code INTEGER, tail TEXT, fired REAL, turn TEXT
+    failing INTEGER NOT NULL DEFAULT 0, note TEXT, outcome TEXT, exit_code INTEGER, tail TEXT, fired REAL, turn TEXT, bad INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS waits_open ON waits(state, topic, generation);
 -- One row owns the assignment and the report pending parent acknowledgement.
@@ -328,7 +328,8 @@ CREATE TABLE IF NOT EXISTS telegram_turns (
     attempts INTEGER NOT NULL DEFAULT 0,
     error TEXT,
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    silent TEXT                    -- why it asked to end without a message
 );
 CREATE INDEX IF NOT EXISTS idx_telegram_turns_pending ON telegram_turns(status,created_at);
 
@@ -611,6 +612,7 @@ def _migrate(con: sqlite3.Connection) -> None:
     _add_column_if_missing(con, "actions", "approval_id", "INTEGER")
     _add_column_if_missing(con, "actions", "account", "TEXT")
     _add_column_if_missing(con, "questions", "waiter", "TEXT")
+    _add_column_if_missing(con, "telegram_turns", "silent", "TEXT")
     _add_column_if_missing(con, "agent_jobs", "login", "TEXT")
     _add_column_if_missing(con, "agent_jobs", "long", "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(con, "telegram_log", "surface", "TEXT NOT NULL DEFAULT 'telegram'")

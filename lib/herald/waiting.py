@@ -91,7 +91,7 @@ def look(row: dict) -> dict:
             code = found.get("ExecMainStatus", "")
             good = found["ActiveState"] != "failed" and found.get("Result") == "success"
             return dict(state="over", outcome="ended" if good else f"failed ({found.get('Result')})",
-                        code=int(code) if code.isdigit() else None, tail=tail)
+                        code=int(code) if code.isdigit() else None, tail=tail, bad=not good)
         return {"state": "open", "seen": run}
     if row["kind"] == "process" and "identity" in found:
         now = found.get("identity", "").strip()
@@ -183,9 +183,10 @@ def drop_in(con, topic: str, generation: str) -> int:
 
 # ---------------------------------------------------------------- the daemon side
 
-def fire(con, ident: str, outcome: str, code=None, tail: str = "") -> None:
-    con.execute("UPDATE waits SET state='fired',fired=?,outcome=?,exit_code=?,tail=? WHERE id=? AND state='waiting'",
-                (time.time(), outcome, code, tail, ident))
+def fire(con, ident: str, outcome: str, code=None, tail: str = "", *, bad: bool = False) -> None:
+    """`bad`: something the user must hear of, whoever is woken for it."""
+    con.execute("UPDATE waits SET state='fired',fired=?,outcome=?,exit_code=?,tail=?,bad=? WHERE id=? AND state='waiting'",
+                (time.time(), outcome, code, tail, int(bad or code not in (None, 0)), ident))
 
 
 def settle(con) -> None:
@@ -195,9 +196,10 @@ def settle(con) -> None:
                    (SELECT 1 FROM agent_jobs WHERE id=waits.worker AND finished IS NULL AND suppressed=0)""")
     for r in con.execute("""SELECT w.id,j.state,j.exit_code,j.tail,j.note FROM waits w JOIN device_jobs j ON j.id=w.target
                             WHERE w.kind='job' AND w.state='waiting' AND j.finished IS NOT NULL""").fetchall():
-        fire(con, r["id"], r["state"] + (": " + r["note"] if r["note"] else ""), r["exit_code"], r["tail"] or "")
+        fire(con, r["id"], r["state"] + (": " + r["note"] if r["note"] else ""), r["exit_code"], r["tail"] or "",
+             bad=r["state"] not in ("done", "cancelled"))
     for r in con.execute("""SELECT id,note,failing FROM waits WHERE state='waiting' AND deadline<=?""", (now,)).fetchall():
-        fire(con, r["id"], "the time given for this passed and it is not over" + (f". Last: {r['note']}" if r["note"] else ""))
+        fire(con, r["id"], "the time given for this passed and it is not over" + (f". Last: {r['note']}" if r["note"] else ""), bad=True)
 
 
 def due(con) -> list[str]:
@@ -218,9 +220,9 @@ def check(ident: str) -> None:
     pause = (3 if local else 10) if now - row["created"] < 600 else 30
     with db.session() as con:
         if found["state"] == "over":
-            fire(con, ident, found["outcome"], found.get("code"), found["tail"])
+            fire(con, ident, found["outcome"], found.get("code"), found["tail"], bad=found.get("bad", False))
         elif found["state"] == "broken" and row["failing"] + 1 >= BROKEN:
-            fire(con, ident, f"the check itself is failing, so this is not known: {found['note']}")
+            fire(con, ident, f"the check itself is failing, so this is not known: {found['note']}", bad=True)
         elif found["state"] == "broken":
             con.execute("UPDATE waits SET failing=failing+1,note=?,next_at=? WHERE id=?",
                         ("check failing: " + found["note"], now + 5, ident))

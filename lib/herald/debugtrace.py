@@ -18,7 +18,7 @@ from . import config, private
 
 class Trace:
     def __init__(self, **metadata):
-        self.file = None
+        self.file = self.path = None
         self.lock = threading.Lock()
         self.start = time.monotonic_ns()
         self.seq = 0
@@ -41,6 +41,7 @@ class Trace:
             path = directory / (dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S-") + uuid.uuid4().hex + ".jsonl")
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             self.file = os.fdopen(fd, "w", buffering=1)
+            self.path = path
             self.emit("launch", metadata)
         except (OSError, ValueError):
             self.file = None
@@ -63,6 +64,20 @@ class Trace:
                 self.file.write(json.dumps(self.clean(row), ensure_ascii=False) + "\n")
         except (OSError, ValueError):
             pass  # Observability must never interrupt a conversation.
+
+    @classmethod
+    def after(cls, path, channel, data):
+        """One more record on a trace that is closed: what was decided about a
+        run once its result was known."""
+        if path is None:
+            return
+        try:
+            from .debugui import redactor
+            row = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds"), "channel": channel, "data": data}
+            with open(path, "a") as f:
+                f.write(json.dumps(redactor()(row), ensure_ascii=False) + "\n")
+        except (OSError, ValueError):
+            pass
 
     def close(self, **result):
         self.emit("finish", result)

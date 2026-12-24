@@ -1115,6 +1115,7 @@ class Store:
     def turn_finished(self, thread: int, turn: str, state: str) -> None:
         """A turn ended. If its answer went out as narration only, notify for
         the end of the turn as a reply would."""
+        quiet, state = state == "silent", "ok" if state == "silent" else state
         with self.lock:
             self._notified_turns.discard((thread, turn))
             self.turn_done[turn] = state
@@ -1122,7 +1123,7 @@ class Store:
             self._event({"type": "tools", "thread": thread, "turn": turn}, persist=False)
             self.turns.pop((thread, turn), None)
             alert = None
-            if state == "ok":
+            if state == "ok" and not quiet:
                 rows = [m for m in self.mem_messages.values() if m["turn"] == turn] + [
                     self._decode(r) for r in self.db.execute("SELECT * FROM messages WHERE turn=? ORDER BY id", (turn,))]
                 if rows and not any(m["kind"] == "reply" for m in rows):

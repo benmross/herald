@@ -90,8 +90,8 @@ class Surface:
         return None
 
     def turn_done(self, address: Address, turn: str, state: str) -> None:
-        """The turn ended (ok, cancelled or failed), whether or not a separate
-        reply carried its answer."""
+        """The turn ended (ok, cancelled, failed, or silent: it went well and has
+        nothing to tell), whether or not a separate reply carried its answer."""
 
     def event(self, address: Address, event: TurnEvent) -> None:
         """One event of the turn event stream (model.EVENTS), for a surface

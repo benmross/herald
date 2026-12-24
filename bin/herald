@@ -3573,6 +3573,8 @@ def main() -> int:
     agents.register(sub)
     from herald import waiting  # noqa: PLC0415
     waiting.register(sub)
+    from herald.conversation import silence  # noqa: PLC0415
+    silence.register(sub)
     t = sub.add_parser("think", help="one metered agent invocation")
     t.add_argument("prompt", nargs="?")
     t.add_argument("--label", default="ask")

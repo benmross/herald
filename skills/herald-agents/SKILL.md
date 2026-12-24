@@ -32,6 +32,8 @@ Never poll, and never start a worker only to wait. For work that ends on a
 machine use `herald devices submit ... --wake 'next step'`; for a unit, a
 process or a line in a file use `herald wait`. Then end the turn (a write
 worker too). You are woken once with the outcome, exit code and log tail.
+If a wake or a report leaves nothing the user needs to know, run `herald silent
+'why'` and end the turn. Failures and questions are always sent.
 
 Use `herald agent followup ID 'message'` to steer a queued or running worker
 or continue its saved session after it finishes. Kiro takes follow-ups before

@@ -717,6 +717,11 @@ def cancel(key: str) -> bool:
     return True
 
 
+def last_trace():
+    """The debug trace of this thread's last launch, or None."""
+    return getattr(_private, "last_trace", None)
+
+
 def steering_target(key: str):
     """Opaque identity for input preparation; steer() rechecks it atomically."""
     with _active_lock:
@@ -3386,6 +3391,7 @@ def think(prompt: str, *, label: str,
             engine=engine, model=model, effort=effort, label=label, cwd=str(cwd),
             resume=resume_id, prompt=text, append_system_prompt=append_system_prompt)
         _private.debug_trace = trace
+        _private.last_trace = trace.path if trace else None
         try:
             result = _run_launch(text, resume_id, timing)
             if trace:

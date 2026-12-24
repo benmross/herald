@@ -132,6 +132,23 @@ continues in its own session. Its report comes when it really finishes. A
 read-only worker cannot save a wait. /stop does not end a job that is running
 on a machine; the reply names it, and `herald devices cancel` ends it.
 
+## Turns with nothing to say
+
+A worker's report, a wake or a watch starts a turn that nobody asked for. If it
+leaves nothing the user needs to know, the session runs `herald silent 'why'` and
+ends the turn. The reply is then not sent and nothing notifies. Such a turn also
+holds its narration and its progress block back for the first two minutes, so a
+short one leaves no trace in the chat. A longer one leaves its closed progress
+block.
+
+The bridge decides when the turn has ended. The reply is sent as always if the
+user began the turn or wrote during it, if the turn failed or was told of a
+failure (a worker that did not finish, a non-zero exit, a failing check, a time
+limit that passed), or if the reply has a question mark. An empty or short reply
+is never taken for silence. The reason, or why it was overruled, is on the turn
+in `facts.db`, in the daemon's log, and at the end of the run's debug trace with
+the unsent reply. The app shows the turn in its timeline without a notification.
+
 ## Delivery and recovery
 
 A worker has a distinct cancellation key and process scope. Its

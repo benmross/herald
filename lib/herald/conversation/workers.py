@@ -233,7 +233,8 @@ def deliver(state, rows):
             con.executemany("UPDATE agent_jobs SET offered=?,deliveries=deliveries+1 WHERE id=?",
                             [(time.time(), r["id"]) for r in rows])
         if acquired and ts.get("agent_generation") == generation:
-            core.handle(core.local_inbound(address, text, agent_generation=generation), state)
+            core.handle(core.local_inbound(address, text, agent_generation=generation,
+                                           reports=[r["id"] for r in rows]), state)
             core._checkpoint(state)
     finally:
         if acquired:

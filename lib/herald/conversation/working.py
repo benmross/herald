@@ -40,6 +40,7 @@ TYPING_REFRESH = 4         # Telegram clears the typing indicator after ~5s
 # be edited after that. The delay exists so a two-second answer never gets a
 # progress message at all.
 PROGRESS_AFTER_SECONDS = 6
+HOLD_SECONDS = 120         # a turn nobody asked for shows nothing sooner; it may have nothing to say
 PROGRESS_EDIT_SECONDS = 4
 # A turn can go minutes without an event: a slow or retried model request, or
 # a tool that runs long. The block used to be edited only when something new
@@ -111,7 +112,7 @@ class Working:
     """One progress block per turn, updated as the turn runs."""
 
     def __init__(self, address: Address, *, surface=None, narration: str | None = None,
-                 private: bool = False, turn: str | None = None):
+                 private: bool = False, turn: str | None = None, hold: bool = False):
         from .. import surfaces
         self.address = address
         self.surface = surface or surfaces.get(address.surface)
@@ -125,6 +126,8 @@ class Working:
         self._tool_detail = bool(caps.tool_calls)
         self._pending: str | None = None     # a text block not yet known to be narration
         self.started = time.monotonic()
+        # Messages of an internal turn kept back until it is due or ends (silence.py).
+        self._held: list[tuple] | None = [] if hold else None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._lock = threading.Lock()
@@ -180,6 +183,7 @@ class Working:
         # settle() is the normal path and knows what the answer was. This is
         # the backstop for the paths that never reach it.
         if not self._settled:
+            self.release()
             self._finish(failed=exc[0] is not None)
         return False
 
@@ -519,6 +523,10 @@ class Working:
         `segment`: True emits a new text segment (or the one a held block
         left for it), a number means that segment was already emitted, False
         emits none. Returns whether every piece landed."""
+        with self._publish_lock:
+            if self._held is not None:
+                self._held.append((text, attach, segment))
+                return True
         attach = attach and self._attach
         with self._publish_lock:
             with self._lock:
@@ -563,6 +571,7 @@ class Working:
         this transcript. It is a reply and is sent as one. The transcript so
         far is closed; later progress continues beneath this reply.
         """
+        self.release()
         with self._lock:
             self._drop_tail(text)
         delivered = self._post(text)
@@ -667,8 +676,27 @@ class Working:
             state = self._state(done=done, failed=failed)
         return self.surface.render_progress(state)
 
+    def release(self) -> None:
+        """Say what was held back, in order; from now on nothing is."""
+        with self._publish_lock:
+            held, self._held = self._held, None
+            for text, attach, segment in held or []:
+                self._post(text, attach=attach, segment=segment)
+
+    def hush(self) -> None:
+        """The turn ends silently: what was held back, and the text that would
+        have been its reply, are not said. What is already shown is closed."""
+        with self._publish_lock, self._lock:
+            self._pending = None
+            if self._held is not None:
+                self._held = []
+                if self._msg_id is None:
+                    self._lines = []
+
     def _publish(self, *, done: bool = False, failed: bool = False) -> None:
         with self._publish_lock:
+            if self._held is not None:
+                return
             self._publish_current(done=done, failed=failed)
 
     def _publish_current(self, *, done: bool = False, failed: bool = False) -> None:
@@ -742,6 +770,8 @@ class Working:
 
     def _run(self) -> None:
         while not self._stop.is_set():
+            if self._held is not None and self.elapsed >= HOLD_SECONDS:
+                self.release()
             self._send_typing()
             with self._lock:
                 dirty = self._dirty

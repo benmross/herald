@@ -55,7 +55,9 @@ from .commands import (COMMANDS, DEBUG_COMMANDS, EFFORT_COMMANDS, ENGINE_COMMAND
                        unknown_command)
 from .prompts import (DOCUMENT_PREAMBLE, PREAMBLE, PRIVATE_PREAMBLE, VOICE_REPLY, attachment_request,
                       preamble, private_on, replied_to, sent_at_line)
+from . import silence
 from .working import AgentCard, Working
+from ..debugtrace import Trace as DebugTrace
 
 NAME = "telegram"          # the state row and private-scratch owner keep their first name
 INBOX = "documents/inbox"
@@ -1023,7 +1025,8 @@ def handle(inbound: Inbound, state: dict) -> None:
 
     if meta.get("agent_generation"):
         # An internal event never represents a new request or an approval.
-        body = moved + "\n---\nInternal event. No new user message.\n" + text
+        body = (moved + "\n---\nInternal event. No new user message. If it leaves nothing the user needs to know, "
+                "run herald silent 'why' and end the turn. Never do that to hide a failure or a question.\n" + text)
     if cmd in PROMPT_COMMANDS:
         body += "\n\n" + PROMPT_COMMANDS[cmd]
 
@@ -1178,7 +1181,8 @@ def handle(inbound: Inbound, state: dict) -> None:
     turn_id = uuid.uuid4().hex[:16]
     with activity.Turn("telegram", key):
         posted: list = [*inbound.message_ids, *notices]
-        with Working(address, surface=surface, private=pv is not None, turn=turn_id) as working:
+        with Working(address, surface=surface, private=pv is not None, turn=turn_id,
+                     hold=bool(meta.get("agent_generation"))) as working:
             _live_turns[key] = working
             working.emit("turn.started", by=[] if meta.get("herald_input") else list(inbound.message_ids), engine=engine, model=model,
                          effort=effort if effort is not None else config.get(f'engines.{engine}.effort'),
@@ -1186,6 +1190,12 @@ def handle(inbound: Inbound, state: dict) -> None:
                          else _account_label(ts, engine))
             result = attempt(working, bool(reason), resume)
             took = working.elapsed
+            silent, overruled = silence.verdict(journal_root, inbound, result)
+            if silent or overruled:
+                print(f"[{key}] " + (f"ends silently: {silent}" if silent else f"asked to end silently, but {overruled}"))
+                DebugTrace.after(think.last_trace(), "silent", dict(type="silent turn", silent=bool(silent),
+                                 text=silent or f"Overruled: {overruled}", reply=result.text))
+            working.hush() if silent else working.release()
             working.settle(result.text if result.ok else "",
                            stopped=result.cancelled or not result.ok)
 
@@ -1228,7 +1238,10 @@ def handle(inbound: Inbound, state: dict) -> None:
             ts.pop("handoff_after_new", None)
             ts["context_tokens"] = getattr(result, "context_tokens", None)
             ts["context_window"] = getattr(result, "context_window", None)
-            if not working.already_sent(result.text):
+            if silent:
+                with db.session() as con:
+                    tgturns.finish_in(con, journal_root)
+            elif not working.already_sent(result.text):
                 working.answer_event(result.text or "(no reply)")
                 answer_ids = send(address, result.text or "(no reply)",
                                   durable=pv is None, session_id=result.session_id or ts.get("session_id"),
@@ -1298,11 +1311,11 @@ def handle(inbound: Inbound, state: dict) -> None:
         if _live_turns.get(key) is working:
             _live_turns.pop(key, None)
         _turn_done(address, working.turn, result, working=working, answer=answer_ids,
-                   took=took, model=getattr(result, "model", None) or model)
+                   took=took, model=getattr(result, "model", None) or model, silent=silent if result.ok else None)
 
 
 def _turn_done(address: Address, turn: str, result, *, working=None, answer=None,
-               took: float | None = None, model: str | None = None) -> None:
+               took: float | None = None, model: str | None = None, silent: str | None = None) -> None:
     """Tell the surface the turn has ended, so it can stop showing it as
     running and, when the answer already went out as narration (no separate
     reply was sent), still notify for the end of the turn."""
@@ -1315,10 +1328,10 @@ def _turn_done(address: Address, turn: str, result, *, working=None, answer=None
                      ms=int((took or 0) * 1000), cost_usd=getattr(result, "cost_usd", None), model=model,
                      usage=_turn_usage(result, private=working.private or is_private(address.key)),
                      context={"tokens": tokens, "window": window},
-                     context_tokens=tokens, context_window=window,
+                     context_tokens=tokens, context_window=window, **({"silent": silent} if silent else {}),
                      **({"error": (result.error or "")[:300]} if not result.ok and not result.cancelled else {}))
     try:
-        surface_of(address).turn_done(address, turn, state_name)
+        surface_of(address).turn_done(address, turn, "silent" if silent else state_name)
     except Exception as exc:  # noqa: BLE001 -- the turn itself is finished
         print(f"turn end not signalled ({type(exc).__name__})", file=sys.stderr)
 
@@ -1773,6 +1786,8 @@ def _try_steer(inbound: Inbound, key: str, state: dict | None = None) -> bool:
 
     snippet = think.current_progress(key)
     live = _live_turns.get(key)
+    if live is not None:
+        live.release()  # the user is here now, so the turn is theirs too
     surface = surface_of(address)
     if live is not None:
         ids = [] if meta.get("herald_input") else list(inbound.message_ids)
