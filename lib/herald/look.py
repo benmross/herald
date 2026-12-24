@@ -16,6 +16,7 @@ a worker has besides Read, Glob and Grep; there is no Bash to reach around it.
 """
 from __future__ import annotations
 
+import posixpath
 import re
 import shlex
 
@@ -221,6 +222,29 @@ PROGRAMS = {
 }
 
 
+_PROC = re.compile(r"/proc/((\d+|self)/(stat|status|statm|cmdline|comm|cgroup|limits|io|wchan|sched|oom_score)|"
+                   r"loadavg|meminfo|cpuinfo|uptime|version|mounts|swaps|stat|vmstat|diskstats|partitions|modules|"
+                   r"pressure/(cpu|io|memory)|driver/nvidia/version)")
+
+
+def _no_environment(program, arg):
+    """/proc holds every process's environment, which is where keys are. Naming
+    `environ` is not the only way to it: `/proc/1/env*`, `/pr?c/1/e*` and a
+    search through / read it as well. So /proc is a short list of exact files."""
+    path = arg.split("=", 1)[-1] if arg.startswith("-") else arg
+    if not path.startswith(("/", ".")):
+        return
+    # However many ../ it takes, from wherever the command runs, it ends at /.
+    path = "/" + posixpath.normpath("/" + path.lstrip("/") if path.startswith("/") else path).lstrip("./")
+    first = path.split("/")[1]
+    if first == "proc" and not _PROC.fullmatch(path):
+        raise No("of /proc only single files such as /proc/loadavg or /proc/PID/status")
+    if re.search(r"[*?]", first) and (arg.startswith("/") or ".." in arg):
+        raise No("a pattern cannot stand for a directory right under /")
+    if path == "/" and (arg.startswith("/") or ".." in arg) and program in ("grep", "egrep", "fgrep", "rg"):
+        raise No("a search starts further down than /")
+
+
 def rebuild(text: str) -> str:
     """The same line, checked, with nothing left for a shell to interpret but
     the pipes, a leading ~/ and file name patterns that begin with a path."""
@@ -233,8 +257,7 @@ def rebuild(text: str) -> str:
         for a in args:
             if re.search(r"(^|=)/dev/(?!null$)", a):
                 raise No("devices are not files to look at")
-            if "environ" in a and "/proc" in a:
-                raise No("the environment of processes is not available")
+            _no_environment(name, a)
         check(args)
         wild = {w for w, is_wild in words[1:] if is_wild}
         if name == "git":

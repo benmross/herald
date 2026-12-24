@@ -100,6 +100,19 @@ ps aux e
 jq -n env
 jq -n $ENV
 cat /proc/self/environ
+cat /proc/self/env*
+cat /proc/self/e?viron
+cat //proc/1/env*
+cat /./proc/1/env*
+cat /tmp/../proc/1/env*
+cat ./../../../../../../proc/1/env*
+cat /pro?/1/env*
+cat /*/1/environ
+grep -a KEY /proc/1/task/1/environ
+grep -ra KEY /proc
+grep -ra KEY /proc/self/
+grep -ra KEY /
+rg KEY //
 cat /dev/sda
 ssh other touch x
 curl http://example.com
