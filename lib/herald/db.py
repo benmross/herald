@@ -289,6 +289,15 @@ CREATE TABLE IF NOT EXISTS device_jobs (
     note TEXT, next_at REAL, away_since REAL, free_since REAL, broken INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS device_job_queue ON device_jobs(finished, machine, created);
+-- What a conversation or worker ended its turn to wait for (waiting.py).
+-- state: waiting, fired (over, not told yet), delivered, dropped.
+CREATE TABLE IF NOT EXISTS waits (
+    id TEXT PRIMARY KEY, topic TEXT NOT NULL, generation TEXT NOT NULL, address TEXT, worker TEXT,
+    kind TEXT NOT NULL, target TEXT NOT NULL, machine TEXT, file TEXT, next_steps TEXT, seen TEXT,
+    state TEXT NOT NULL DEFAULT 'waiting', created REAL NOT NULL, deadline REAL, next_at REAL,
+    failing INTEGER NOT NULL DEFAULT 0, note TEXT, outcome TEXT, exit_code INTEGER, tail TEXT, fired REAL, turn TEXT
+);
+CREATE INDEX IF NOT EXISTS waits_open ON waits(state, topic, generation);
 -- One row owns the assignment and the report pending parent acknowledgement.
 CREATE TABLE IF NOT EXISTS agent_jobs (
     id TEXT PRIMARY KEY, topic TEXT NOT NULL, generation TEXT NOT NULL,

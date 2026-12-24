@@ -32,17 +32,21 @@ def _meta(event) -> dict:
 
 
 def receive(event, topic: str) -> str | None:
+    with db.session() as con:
+        return receive_in(con, event, topic)
+
+
+def receive_in(con, event, topic: str) -> str | None:
     uid = getattr(event, "uid", None) if hasattr(event, "to_dict") else (
         f"update:{event['update_id']}" if event.get('update_id', -1) >= 0 else None)
     identifier = uid or f"local:{uuid.uuid4().hex}"
     payload = _payload(event)
     if "meta" in payload:
         payload["meta"] = {k: v for k, v in payload["meta"].items() if k != "cursor"}
-    with db.session() as con:
-        con.execute("""INSERT OR IGNORE INTO telegram_turns
-            (id,topic,payload,created_at,updated_at) VALUES (?,?,?,?,?)""",
-                    (identifier, topic, json.dumps(payload), time.time(), time.time()))
-        row = con.execute('SELECT status FROM telegram_turns WHERE id=?', (identifier,)).fetchone()
+    con.execute("""INSERT OR IGNORE INTO telegram_turns
+        (id,topic,payload,created_at,updated_at) VALUES (?,?,?,?,?)""",
+                (identifier, topic, json.dumps(payload), time.time(), time.time()))
+    row = con.execute('SELECT status FROM telegram_turns WHERE id=?', (identifier,)).fetchone()
     return identifier if row['status'] in ('queued', 'running') else None
 
 
@@ -167,7 +171,7 @@ def coalesce_queued() -> None:
         event = events.get(row['id'])
         if row['id'] in used or event is None:
             continue
-        if event.meta.get('approval_session'):
+        if event.meta.get('approval_session') or event.meta.get('wake'):
             continue  # Never merge an approval answer into somebody else's paste.
         group = [row]
         if event.group:
@@ -181,7 +185,7 @@ def coalesce_queued() -> None:
                     continue
                 other = events.get(candidate['id'])
                 ct = (other.text if other else '') or ''
-                if (other is None or other.meta.get('approval_session')
+                if (other is None or other.meta.get('approval_session') or other.meta.get('wake')
                         or candidate['created_at'] - last['created_at'] > 2.5 or not ct or ct.startswith('/')
                         or other.attachments or other.group):
                     break

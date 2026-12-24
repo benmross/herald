@@ -196,8 +196,9 @@ def guard(command: str, cwd: str | None = None) -> None:
 
 def submit(machine: str, name: str, command: str, *, ctx: dict | None = None, cwd: str | None = None,
            limit: int | None = None, check: str | None = None, again: bool = False, free_for: int = 0,
-           exclusive: bool = False, mem_gb: float | None = None) -> dict:
-    """Queue a command for a machine. Returns the row."""
+           exclusive: bool = False, mem_gb: float | None = None, wake: str | None = None) -> dict:
+    """Queue a command for a machine. Returns the row. `wake` (what to do next,
+    or "") continues this conversation or worker when the job has ended."""
     private.refuse("a machine job")
     ctx = ctx or {}
     if ctx.get("readonly"):
@@ -218,12 +219,17 @@ def submit(machine: str, name: str, command: str, *, ctx: dict | None = None, cw
     guard(command, cwd if spec.get("local") else None)
     if check:
         guard(check)
+    from . import waiting
+    if wake is not None:
+        waiting.owner(ctx)  # refuses before anything is queued
     row = dict(id=uuid.uuid4().hex[:8], machine=machine, name=name.strip(), command=command, cwd=cwd or "",
                limit_s=limit, check_cmd=check, again=int(again), free_for=int(free_for), exclusive=int(exclusive),
                mem_gb=mem_gb, topic=ctx.get("topic"), holder=devices._holder(), created=time.time())
     with db.session() as con:
         con.execute(f"INSERT INTO device_jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                     tuple(row.values()))
+    if wake is not None:
+        waiting.add(ctx, "job", row["id"], then=wake or None)
     return get(row["id"])
 
 
@@ -486,6 +492,8 @@ def register(dv_sub) -> None:
                    "machine is needed now, so the job stops or does not begin; 1 means free; anything else is a broken check")
     s.add_argument("--again", action="store_true", help="after --stop-when stopped it, run it again from its start later")
     s.add_argument("--free-for", metavar="TIME", default="0", help="begin only after --stop-when has said free for this long")
+    s.add_argument("--wake", nargs="?", const="", metavar="NEXT", help="when it ends, continue this conversation or worker, with its "
+                   "exit code and the end of its log, and NEXT as your own note on what to do then")
     j = dv_sub.add_parser("jobs", help="jobs waiting and running, and the last few that ended")
     j.add_argument("machine", nargs="?")
     j.add_argument("--all", action="store_true", help="the last 50 that ended instead of 5")
@@ -504,11 +512,12 @@ def command(args) -> int:
         text = args.command or pathlib.Path(args.file).read_text()
         job = submit(args.machine, args.name, text, ctx=scope(), cwd=args.cwd,
                      limit=duration(args.limit) if args.limit else None, check=args.check, again=args.again,
-                     free_for=duration(args.free_for), exclusive=args.exclusive, mem_gb=args.mem)
+                     free_for=duration(args.free_for), exclusive=args.exclusive, mem_gb=args.mem, wake=args.wake)
         ahead = [r for r in listing(args.machine) if r["created"] < job["created"]]
         print(f"queued {job['id']} on {job['machine']}"
               + (f" behind {len(ahead)} earlier job(s)" if ahead else "")
-              + f". See `herald devices job {job['id']}`.")
+              + f". See `herald devices job {job['id']}`."
+              + (" It wakes you when it ends; do not poll it." if args.wake is not None else ""))
         return 0
     if args.op == "jobs":
         rows = listing(args.machine, ended=50 if args.all else 5)

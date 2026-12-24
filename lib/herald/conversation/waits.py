@@ -1,17 +1,82 @@
-"""What the surfaces daemon watches so that no model has to: machine jobs.
+"""What the surfaces daemon watches so that no model has to: machine jobs and
+what conversations and workers wait for.
 
 One thread looks at what is due; each machine is looked at on a thread of its
 own, so one that does not answer holds up nothing else.
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
 
-from .. import jobs
+from .. import db, jobs, tgturns, think, waiting
+from ..surfaces import Address
+from . import core
 
 log = logging.getLogger(__name__)
+
+
+def record(address, rows, generation):
+    """Hand waits over to the turn journal in one commit: from here on the wake
+    is an unfinished turn like any other, which a restart resumes and /stop ends.
+    None if they are not to be told any more."""
+    inbound = core.local_inbound(address, waiting.message(rows), agent_generation=generation,
+                                 wake=[r["id"] for r in rows], herald_input=True)
+    inbound.uid = "wake:" + rows[0]["id"]
+    with db.session() as con:
+        con.execute("BEGIN IMMEDIATE")
+        for r in rows:
+            if not con.execute("UPDATE waits SET state='delivered',turn=? WHERE id=? AND state='fired'",
+                               (inbound.uid, r["id"])).rowcount:
+                con.rollback()
+                return None
+        inbound.meta["turn_ids"] = [tgturns.receive_in(con, inbound, address.key)]
+    return inbound
+
+
+def deliver(state, rows) -> None:
+    """Continue the conversation: into the turn that is running, or as the next one."""
+    address = Address.from_dict(json.loads(rows[0]["address"]))
+    key, generation = address.key, rows[0]["generation"]
+    lock = core._lock_for(key)
+    acquired = lock.acquire(blocking=False)
+    try:
+        ts = core.thread_state(state, key)
+        if (key != rows[0]["topic"] or ts.get("agent_generation") != generation or core.is_private(key)
+                or ts.get("limit_choice") or ts.get("limit_resume")):
+            return
+        if acquired:
+            inbound = record(address, rows, generation)
+            if inbound:
+                try:
+                    core.handle(inbound, state)
+                finally:
+                    tgturns.acknowledge(inbound)
+                    core._checkpoint(state)
+            return
+        with core._journal_lock:
+            root, target = core._running_turns.get(key), think.steering_target(key)
+            inbound = record(address, rows, generation) if root and target else None
+            if inbound is None:
+                return
+            if tgturns.attach(root, inbound.meta["turn_ids"]) and think.steer(key, inbound.text, target=target):
+                return
+            # That turn was just closing. Nothing was told, so it is still to tell.
+            with db.session() as con:
+                con.execute("DELETE FROM telegram_turns WHERE id=?", (inbound.uid,))
+                con.execute("UPDATE waits SET state='fired',turn=NULL WHERE turn=?", (inbound.uid,))
+    finally:
+        if acquired:
+            lock.release()
+
+
+def resume_worker(con, rows) -> None:
+    """A parked worker goes back into the queue with what it waited for."""
+    if con.execute("UPDATE agent_jobs SET state='queued',steering=coalesce(steering,'')||? WHERE id=? AND state='waiting'",
+                   ("\n" + waiting.message(rows), rows[0]["worker"])).rowcount:
+        con.executemany("UPDATE waits SET state='delivered' WHERE id=?", [(r["id"],) for r in rows])
 
 
 class Watcher:
@@ -36,6 +101,22 @@ class Watcher:
     def tick(self) -> None:
         for machine in jobs.waiting_machines():
             self._look("machine:" + machine, jobs.step, machine)
+        with db.session() as con:
+            waiting.settle(con)
+            due = waiting.due(con)
+            told: dict[tuple, list] = {}
+            for r in con.execute("SELECT * FROM waits WHERE state='fired' ORDER BY fired").fetchall():
+                told.setdefault((r["topic"], r["generation"], r["worker"]), []).append(dict(r))
+            for (_, _, worker), rows in told.items():
+                if worker:
+                    resume_worker(con, rows)
+        for ident in due:
+            self._look("wait:" + ident, waiting.check, ident)
+        for (_, _, worker), rows in told.items():
+            if not worker:
+                self._look("wake:" + rows[0]["id"], deliver, self.state, rows)
+        for key in [k for k, t in self.looking.items() if not t.is_alive()]:
+            del self.looking[key]
 
     def serve(self) -> None:
         while True:

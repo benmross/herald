@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from . import capacity, claude_accounts, codex_accounts, config, db, private, think, usage
+from . import capacity, claude_accounts, codex_accounts, config, db, private, think, usage, waiting
 
 changed = threading.Event()
 
@@ -43,6 +43,7 @@ def instruction():
             "with separate ownership. Never duplicate work with native agents. "
             "Reuse a worker with herald agent followup ID 'message' (live or finished) or "
             "herald agent resume ID [message] after it stops. Use the returned ID for the next report. "
+            "To wait for a machine job, unit, process or log line run herald wait and end the turn; no model polls. "
             "Do other work first. When only workers remain run herald agent yield 'objective and next steps' "
             "then end this turn with a brief progress update. Don't poll. Reports wake you automatically. "
             "Review each report and run herald agent ack ID [ID ...] before the final answer.\n")
@@ -190,7 +191,7 @@ def _continue(con, ctx, row, args):
         return previous
     if row["session"]:
         active = con.execute("""SELECT id FROM agent_jobs WHERE engine=? AND session=?
-            AND state IN ('queued','running','cancelling')""", (row["engine"], row["session"])).fetchone()
+            AND state IN ('queued','running','waiting','cancelling')""", (row["engine"], row["session"])).fetchone()
         if active:
             raise ValueError("That session is already active. Use herald agent status for its current ID.")
     job = uuid.uuid4().hex[:16]
@@ -318,18 +319,22 @@ def operate(ctx, args):
             elif op in ("steer", "followup"):
                 if row["suppressed"] or not args.message.strip():
                     raise ValueError("A live worker and nonempty message are required")
-                if row["state"] != "queued" and (row["state"] != "running" or row["engine"] == "kiro"):
+                if row["state"] not in ("queued", "waiting") and (row["state"] != "running" or row["engine"] == "kiro"):
                     raise ValueError("Worker cannot accept live steering")
                 con.execute("UPDATE agent_jobs SET steering=coalesce(steering,'')||? WHERE id=?",
                             ("\n" + args.message, job))
+                # One that ended its turn to wait goes on now; what it waits for stays saved.
+                con.execute("UPDATE agent_jobs SET state='queued' WHERE id=? AND state='waiting'", (job,))
                 print("Queued. Any undelivered instruction will appear in the report.")
             rows.append(con.execute("SELECT * FROM agent_jobs WHERE id=?", (job,)).fetchone())
         return rows
 
 
 def cancel(con, where, params):
-    con.execute(f"""UPDATE agent_jobs SET state='cancelled',finished=?,report='Cancelled before launch'
-                    WHERE state='queued' AND {where}""", (time.time(), *params))
+    con.execute(f"""UPDATE agent_jobs SET state='cancelled',finished=?,
+                    report=coalesce(report||char(10),'')||CASE WHEN started IS NULL THEN 'Cancelled before launch'
+                    ELSE 'Cancelled while it waited' END
+                    WHERE state IN ('queued','waiting') AND {where}""", (time.time(), *params))
     con.execute(f"UPDATE agent_jobs SET state='cancelling' WHERE state='running' AND {where}", params)
 
 
@@ -342,5 +347,6 @@ def abandon(topic, ts, *, retire=True):
         where = "topic=? AND generation=? AND acknowledged IS NULL AND suppressed=0"
         cancel(con, where, params)
         count = con.execute(f"UPDATE agent_jobs SET suppressed=1 WHERE {where}", params).rowcount
+        count += waiting.drop_in(con, topic, generation)
     changed.set()
     return bool(count)

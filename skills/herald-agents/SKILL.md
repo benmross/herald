@@ -24,6 +24,11 @@ writes, then run `herald agent ack ID [ID ...]`. Use status, steer and cancel
 for intervention. A terminal has an inbox only and requires a running surfaces
 daemon as described in `docs/delegation.md`.
 
+Never poll, and never start a worker only to wait. For work that ends on a
+machine use `herald devices submit ... --wake 'next step'`; for a unit, a
+process or a line in a file use `herald wait`. Then end the turn (a write
+worker too). You are woken once with the outcome, exit code and log tail.
+
 Use `herald agent followup ID 'message'` to steer a queued or running worker
 or continue its saved session after it finishes. Kiro takes follow-ups before
 launch or after it stops. Use `herald agent resume ID [message]` to pick up

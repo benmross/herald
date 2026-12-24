@@ -866,7 +866,7 @@ A claim is for continuous use. A task that ends is a job:
 ```sh
 herald devices submit big-box "bake the light" 'cd ~/scene && ./bake.sh' --limit 3h
 herald devices submit big-box "render" --file render.sh \
-  --stop-when '~/bin/person-is-here' --again --free-for 5m
+  --stop-when '~/bin/person-is-here' --again --free-for 5m --wake 'check the frames'
 herald devices jobs            # waiting, running and the last few that ended
 herald devices job <id>        # its end, exit code, duration and the end of its log
 herald devices cancel <id>     # a waiting one, or a running one with all it started
@@ -887,6 +887,9 @@ it and 1 while they do not. The job then does not begin, or stops within a few
 seconds. With `--again` it keeps its place and later runs again from its start,
 so such a command must be safe to repeat. Any other exit is a broken check;
 three in a row end the job as failed, with what the check said.
+
+`--wake` continues the conversation that submitted it when it ends, as `herald
+wait` does ([delegation.md](delegation.md#waiting-without-a-model)).
 
 The states are `queued`, `starting`, `running`, `cancelling`, and the ends `done`
 (exit 0), `failed`, `timeout`, `cancelled`, `stopped` (by the check) and `lost`: the

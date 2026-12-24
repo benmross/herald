@@ -187,8 +187,9 @@ def run(machine: str, script: str, timeout: float = 30) -> dict:
 
     `reached` is True only if the machine itself answered. ssh reports its own
     failures and the remote command's through one exit status, so the script
-    says hello first, and it is wrapped so that a connection cut while it is
-    being sent runs none of it instead of half."""
+    says hello first: a script that then does not even parse is a fault of the
+    script and not a machine that is away. The rest is wrapped, so a connection
+    cut while it is being sent runs none of it instead of half."""
     spec = machines()[machine]
     argv = ["bash", "-s"] if spec.get("local") else [
         "ssh", "-o", "ConnectTimeout=6", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5",
@@ -197,7 +198,7 @@ def run(machine: str, script: str, timeout: float = 30) -> dict:
     for name in ("NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC", "INVOCATION_ID"):
         env.pop(name, None)
     try:
-        r = subprocess.run(argv, input="herald_main() {\necho herald-reached\n" + script + "\n}\nherald_main\n",
+        r = subprocess.run(argv, input="echo herald-reached\nherald_main() {\n" + script + "\n}\nherald_main\n",
                            capture_output=True, text=True, errors="replace", timeout=timeout, env=env,
                            cwd=str(pathlib.Path.home()))
     except subprocess.TimeoutExpired:

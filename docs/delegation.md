@@ -85,6 +85,45 @@ Starting a new conversation or selecting a different saved session also
 retires the previous group. Inspect partial changes before restarting an
 interrupted writer.
 
+## Waiting without a model
+
+A turn, or a worker, that has only waiting left to do ends and is woken:
+
+```sh
+herald devices submit big-box "bake" './bake.sh' --wake 'compare the two images'
+herald wait job "$id"
+herald wait unit nightly-build --on big-box --for 3h --then 'read the report'
+herald wait process 41532
+herald wait line ~/build/log '^(DONE|FAILED)' --on big-box
+herald wait list                # and: herald wait drop ID
+```
+
+The command looks once and refuses a mistake (no such unit, a file it cannot
+read, a broken pattern). What is already over is reported at once and saves no
+wait. After that the surfaces daemon looks, every few seconds at first and
+every half minute later, without a model, a worker slot or a topic lock.
+
+The same conversation and session continues when it is over, when `--for`
+(`devices.wait_limit_hours` by default) has passed, or when the check itself
+failed three times in a row. That last case is reported as a failing check. A
+machine that does not answer is neither: the wait goes on and says so in its
+list. The wake carries the outcome, the exit code where one can be known, the
+end of the log and the `--then` note. It is marked as no message from the user
+and no approval, and log text in it as data. The exit code of a process Herald
+did not start, or of a transient unit that is already gone, cannot be known, and
+the wake says that instead of guessing.
+
+A wake joins a running turn that accepts input, or else comes after it. It is
+held while a limit choice is open or the topic is private. /stop and /new drop
+the waits of that conversation. Handing a wake over is one commit with the
+turn journal, so a daemon restart neither loses nor repeats it.
+
+A worker with a `--write` assignment waits the same way. It gives up its slot and
+its device claim, shows as `waiting`, keeps its directory to itself, and
+continues in its own session. Its report comes when it really finishes. A
+read-only worker cannot save a wait. /stop does not end a job that is running
+on a machine; the reply names it, and `herald devices cancel` ends it.
+
 ## Delivery and recovery
 
 A worker has a distinct cancellation key and process scope. Its
