@@ -29,7 +29,8 @@ start a VM, a simulator, an emulator, a render or a long build claims the
 machine, says what it is doing and roughly how much memory it needs, and
 releases it when done. Another session sees the claim in `herald devices` and
 either shares (non-exclusive claims stack) or waits. Every lease expires, so a
-session that dies does not hold a machine forever.
+session that dies does not hold a machine forever. A task that ends is a job
+instead (jobs.py): it waits its turn and holds a claim only while it runs.
 
 GPU wedges. On 3 December 2026 the Legion ran out of memory with two EGL
 renders open and the NVIDIA driver wedged: one process sat in `drm_release`
@@ -181,6 +182,35 @@ def probe(name: str, spec: dict, timeout: int = 8, script: str | None = None) ->
     return info
 
 
+def run(machine: str, script: str, timeout: float = 30) -> dict:
+    """Run a bash script on a machine: {"reached", "out", "error", "code"}.
+
+    `reached` is True only if the machine itself answered. ssh reports its own
+    failures and the remote command's through one exit status, so the script
+    says hello first, and it is wrapped so that a connection cut while it is
+    being sent runs none of it instead of half."""
+    spec = machines()[machine]
+    argv = ["bash", "-s"] if spec.get("local") else [
+        "ssh", "-o", "ConnectTimeout=6", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5",
+        "-o", "ServerAliveCountMax=3", spec["ssh"], "bash -s"]
+    env = config.agent_env()
+    for name in ("NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC", "INVOCATION_ID"):
+        env.pop(name, None)
+    try:
+        r = subprocess.run(argv, input="herald_main() {\necho herald-reached\n" + script + "\n}\nherald_main\n",
+                           capture_output=True, text=True, errors="replace", timeout=timeout, env=env,
+                           cwd=str(pathlib.Path.home()))
+    except subprocess.TimeoutExpired:
+        return {"reached": False, "out": "", "error": "timed out", "code": None}
+    except OSError as exc:
+        return {"reached": False, "out": "", "error": str(exc), "code": None}
+    head, _, out = r.stdout.partition("\n")
+    if head != "herald-reached" or (r.returncode == 255 and not spec.get("local")):
+        err = (r.stderr.strip().splitlines() or ["unreachable"])[-1]
+        return {"reached": False, "out": out, "error": err[:160], "code": r.returncode}
+    return {"reached": True, "out": out, "error": r.stderr.strip()[-400:], "code": r.returncode}
+
+
 def _meta(spec: dict) -> dict:
     return {"role": spec.get("role", ""), "os": spec.get("os", "linux"),
             "ssh": spec.get("ssh", "") if not spec.get("local") else "(local)"}
@@ -256,6 +286,30 @@ def claim(machine: str, what: str, hours: float = 2.0, exclusive: bool = False,
         rows.append(lease)
         _save(rows)
         return lease, []
+
+
+def hold(machine: str, what: str, by: str, hours: float, *, exclusive: bool = False,
+         mem_gb: float | None = None) -> None:
+    """Keep the one claim of something that is running, whatever became of its
+    record: extend it, or write it again if it expired or was released by hand.
+    It cannot conflict; it states what is already so."""
+    until = (_now() + dt.timedelta(hours=hours)).isoformat(timespec="seconds")
+    with _locked():
+        rows = _load()
+        mine = next((r for r in rows if r["by"] == by and r["machine"] == machine), None)
+        if mine is None:
+            rows.append(mine := {"id": _secrets.token_hex(3), "machine": machine, "what": what,
+                                 "exclusive": exclusive, "mem_gb": mem_gb, "by": by,
+                                 "started": _now().isoformat(timespec="seconds")})
+        mine["expires"] = until
+        _save(rows)
+
+
+def release_holder(by: str) -> None:
+    """Drop every claim one holder has."""
+    with _locked():
+        rows = _load()
+        _save([r for r in rows if r["by"] != by])
 
 
 def release(ident: str) -> list[dict]:

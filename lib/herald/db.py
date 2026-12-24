@@ -279,6 +279,16 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 CREATE INDEX IF NOT EXISTS idx_notif_ts ON notifications (ts DESC);
 
+-- Commands queued for a machine (jobs.py). Written by the CLI, run by the daemon.
+CREATE TABLE IF NOT EXISTS device_jobs (
+    id TEXT PRIMARY KEY, machine TEXT NOT NULL, name TEXT NOT NULL, command TEXT NOT NULL,
+    cwd TEXT NOT NULL DEFAULT '', limit_s INTEGER NOT NULL, check_cmd TEXT, again INTEGER NOT NULL DEFAULT 0,
+    free_for INTEGER NOT NULL DEFAULT 0, exclusive INTEGER NOT NULL DEFAULT 0, mem_gb REAL,
+    topic TEXT, holder TEXT, state TEXT NOT NULL DEFAULT 'queued', attempt INTEGER NOT NULL DEFAULT 0,
+    created REAL NOT NULL, launched REAL, started REAL, finished REAL, exit_code INTEGER, tail TEXT, log TEXT,
+    note TEXT, next_at REAL, away_since REAL, free_since REAL, broken INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS device_job_queue ON device_jobs(finished, machine, created);
 -- One row owns the assignment and the report pending parent acknowledgement.
 CREATE TABLE IF NOT EXISTS agent_jobs (
     id TEXT PRIMARY KEY, topic TEXT NOT NULL, generation TEXT NOT NULL,

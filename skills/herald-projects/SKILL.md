@@ -60,6 +60,12 @@ herald devices claim legion "GPU render" --exclusive   # nothing else heavy mean
 herald devices release <id>                            # when done, and stop what you started
 ```
 
+Work that ends (a build, a render, a test run) is a job, not a claim:
+`herald devices submit <machine> "<what>" '<command>' --limit 2h` queues it
+there, runs it detached from your turn and claims the machine only meanwhile.
+`herald devices jobs`, `job <id>` and `cancel <id>` follow it. Never build
+locks, queues or `nohup` launchers of your own.
+
 A refused claim names the holder: wait, share it without `--exclusive`, or ask.
 
 Claims also cover a project's releases and shared branches. On 3 December 2026

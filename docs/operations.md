@@ -861,6 +861,41 @@ claims. `herald devices claim <machine> "<what>" [--exclusive] [--mem GB]
 claims expire, so a dead session never holds a machine. `release <id|machine>`
 drops them.
 
+A claim is for continuous use. A task that ends is a job:
+
+```sh
+herald devices submit big-box "bake the light" 'cd ~/scene && ./bake.sh' --limit 3h
+herald devices submit big-box "render" --file render.sh \
+  --stop-when '~/bin/person-is-here' --again --free-for 5m
+herald devices jobs            # waiting, running and the last few that ended
+herald devices job <id>        # its end, exit code, duration and the end of its log
+herald devices cancel <id>     # a waiting one, or a running one with all it started
+```
+
+Jobs of one machine run one at a time, in the order they were submitted, behind
+its exclusive claims. A job holds a claim only while it runs: a shared one, or
+with `--exclusive` one that also waits for shared claims. The surfaces daemon
+starts and follows jobs, but a job depends on neither the daemon nor the
+session that submitted it: it runs under its own small runner on its machine (a
+`herald-job-<id>-<attempt>` user unit where systemd lingers, a session of its
+own elsewhere). The runner enforces the time limit (`devices.job_limit_hours`
+unless given) and the stop rule. The command and the check pass the same guard
+as a session's own commands, when they are submitted.
+
+`--stop-when` names a command on that machine that exits 0 while a person needs
+it and 1 while they do not. The job then does not begin, or stops within a few
+seconds. With `--again` it keeps its place and later runs again from its start,
+so such a command must be safe to repeat. Any other exit is a broken check;
+three in a row end the job as failed, with what the check said.
+
+The states are `queued`, `starting`, `running`, `cancelling`, and the ends `done`
+(exit 0), `failed`, `timeout`, `cancelled`, `stopped` (by the check) and `lost`: the
+machine restarted or the runner was killed, so nobody knows. A machine that does
+not answer changes no state; the job says since when and is looked at again. Its
+directory on the machine, `~/.local/state/herald-jobs/<id>-<attempt>`, holds the
+full log for 30 days. Without systemd (macOS) a process that a job deliberately
+detaches into a session of its own after its parent ended is not found by cancel.
+
 `herald preview start <dir|port> --name <name>` serves a directory (a transient
 `herald-preview-<name>` user unit) or exposes a local port with
 `tailscale serve` on an HTTPS port from 8470, then loads it in headless Chromium

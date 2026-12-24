@@ -124,6 +124,8 @@ def run() -> int:
     if config.get("engines.delegation.enabled", True):
         from .workers import Supervisor
         threading.Thread(target=Supervisor(state).serve, name="managed-workers", daemon=True).start()
+    from .waits import Watcher
+    threading.Thread(target=Watcher(state).serve, name="jobs-and-waits", daemon=True).start()
     threading.Thread(target=core._approval_answers, args=(state,), daemon=True).start()
     for surface in running:
         _start(surface, state)

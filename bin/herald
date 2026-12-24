@@ -2185,7 +2185,7 @@ def cmd_macinstall(args) -> int:
 
 def cmd_devices(args) -> int:
     """Machines a session can use: live state and who has claimed them. See lib/herald/devices.py."""
-    from herald import devices  # noqa: PLC0415
+    from herald import devices, jobs  # noqa: PLC0415
 
     op = args.op or "status"
     if op == "status":
@@ -2200,7 +2200,16 @@ def cmd_devices(args) -> int:
             extra = devices.render_repo_claims(held)
             if extra:
                 print("\n" + extra)
+            queue = jobs.listing()
+            if queue:
+                print("\njobs\n" + "\n".join("  " + jobs.line(j) for j in queue))
         return 0
+    if op in ("submit", "jobs", "job", "cancel"):
+        try:
+            return jobs.command(args)
+        except (ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     if op == "claim":
         try:
             lease, conflicts = devices.claim(args.machine, args.what, hours=args.hours,
@@ -3338,7 +3347,7 @@ def main() -> int:
     mi.add_argument("--drain", action="store_true", help=argparse.SUPPRESS)
     mi.set_defaults(fn=cmd_macinstall)
 
-    dv = sub.add_parser("devices", help="machines to work on: live state, and claims on them")
+    dv = sub.add_parser("devices", help="machines to work on: live state, claims on them, and jobs queued for them")
     dv_sub = dv.add_subparsers(dest="op")
     dvs = dv_sub.add_parser("status", help="probe every machine (the default)")
     dvs.add_argument("names", nargs="*")
@@ -3356,6 +3365,8 @@ def main() -> int:
                                           "(herald-gpu-wedge.timer runs it every 2 minutes)")
     dvw.add_argument("names", nargs="*")
     dvw.add_argument("--notify", action="store_true", help="message the user once per incident")
+    from herald import jobs as jobs_mod  # noqa: PLC0415
+    jobs_mod.register(dv_sub)
     dv.set_defaults(fn=cmd_devices, names=[], json=False, notify=False)
 
     pv = sub.add_parser("preview", help="tailnet previews, checked in a browser before sending")

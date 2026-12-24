@@ -332,6 +332,9 @@
   "devices": {
     "_comment": "Machines sessions may work on, for `herald devices`: name -> {ssh, os: linux|macos, role, local, gpu_watch, gpu_wedge_fix}. This machine is listed as \"here\" unless one entry sets local: true. herald-gpu-wedge.timer checks every Linux machine unless gpu_watch is false; gpu_wedge_fix is the one-line command the alert names for that machine.",
     "machines": {},
+    "job_limit_hours": 4,
+    "job_poll_seconds": 10,
+    "_job_comment": "For `herald devices submit`: the time limit of a job that names none, and how often the surfaces daemon looks at a job running on another machine. The limit and the stop rule are enforced on that machine itself, at once.",
     "gpu_wedge_minutes": 5,
     "_gpu_wedge_minutes_comment": "A process waiting inside a GPU driver (uninterruptible sleep, wait channel drm_*, nvidia*, nv_*, amdgpu*, i915*) longer than this counts as a wedge.",
     "unit_owners": [],
