@@ -155,6 +155,11 @@ def card_for(job):
     return view
 
 
+def mark_offered(con, key, through):
+    con.execute("""UPDATE agent_instructions SET offered=? WHERE job=? AND id<=?
+                   AND offered IS NULL AND historical=0""", (time.time(), key, through))
+
+
 def run(job):
     key = job["id"]
     view = None
@@ -215,6 +220,8 @@ def run(job):
                     raise RuntimeError("Cancelled before launch")
                 con.execute("UPDATE agent_jobs SET account=?,steering=NULL WHERE id=? AND steering IS ?",
                             (json.dumps(account), key, row["steering"]))
+                if row["steering"]:
+                    mark_offered(con, key, con.execute("SELECT max(id) FROM agent_instructions WHERE job=?", (key,)).fetchone()[0])
             if job["session"]:
                 rules += (" Resume your existing session. Check what already happened before repeating work. "
                           "This follow-up supersedes prior instructions only within your original scope. "
@@ -329,13 +336,17 @@ class Supervisor:
                 "SELECT task_id FROM agent_jobs WHERE finished IS NULL AND task_id IS NOT NULL")})
             self.refresh_at = now + 30
         peers.dispatch(con, core.is_private)
-        for r in con.execute("SELECT id,state,steering FROM agent_jobs WHERE state IN ('running','cancelling')"):
+        for r in con.execute("SELECT id,state,steering, (SELECT max(id) FROM agent_instructions WHERE job=agent_jobs.id) AS through FROM agent_jobs WHERE state IN ('running','cancelling')"):
             key = "agent-" + r["id"]
             if r["state"] == "cancelling":
                 think.cancel(key)
             elif r["steering"] and think.steer(key, r["steering"]):
                 with con:
-                    con.execute("UPDATE agent_jobs SET steering=NULL WHERE id=? AND steering IS ?", (r["id"], r["steering"]))
+                    # A concurrent follow-up may have appended to this batch during delivery.
+                    con.execute("""UPDATE agent_jobs SET steering=nullif(substr(steering,length(?)+1),'')
+                        WHERE id=? AND substr(steering,1,length(?))=?""",
+                        (r["steering"], r["id"], r["steering"], r["steering"]))
+                    mark_offered(con, r["id"], r["through"])
         if self.running and now - self.tick_at >= 15:
             with con:
                 con.execute("UPDATE agent_jobs SET heartbeat=? WHERE state IN ('running','cancelling')", (now,))

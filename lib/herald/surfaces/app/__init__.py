@@ -657,6 +657,49 @@ class AppSurface(Surface):
     def bootstrap(self, device: str) -> dict:
         return server.api_bootstrap(self, device)
 
+    def agent_messages(self, thread: int, agent: str = "") -> list[dict]:
+        """Read only exchanges touching this topic or the requested assignment."""
+        from ... import db
+        topic = self._address(thread).key
+        if not self.store.topic(thread) or self.store.is_private(thread) or self.is_private(topic):
+            return []
+        task = None
+        if agent:
+            if not agent.startswith("managed-"):
+                return []
+            jobs = db.query("SELECT coalesce(task_id,id) FROM agent_jobs WHERE id=? AND topic=?",
+                            (agent.removeprefix("managed-"), topic))
+            if not jobs:
+                return []
+            task = jobs[0][0]
+        messages = [dict(r) for r in db.query("""
+            SELECT 'instruction-'||i.id AS id, 'Main session' AS sender, j.name AS recipient,
+                   i.body, i.created, CASE WHEN i.historical THEN 'history'
+                   WHEN i.offered IS NOT NULL THEN 'offered' WHEN j.finished IS NOT NULL
+                   OR j.suppressed THEN 'unsent' ELSE 'pending' END AS status
+            FROM agent_instructions i JOIN agent_jobs j ON j.id=i.job
+            WHERE j.topic=? AND (? IS NULL OR coalesce(j.task_id,j.id)=?)""", (topic, task, task))]
+        peer = "work-" + task if task else None
+        hidden = set()
+        for r in db.query("""
+            SELECT 'peer-'||m.id AS id, a.name AS sender, b.name AS recipient,
+                   a.topic AS src, b.topic AS dst, m.body, m.created,
+                   CASE WHEN m.offered IS NOT NULL THEN 'offered' WHEN m.expires<=?
+                   THEN 'expired' ELSE 'pending' END AS status
+            FROM agent_messages m JOIN agent_peers a ON a.id=m.sender
+            JOIN agent_peers b ON b.id=m.recipient
+            WHERE (a.topic=? OR b.topic=?) AND (? IS NULL OR m.sender=? OR m.recipient=?)""",
+                          (time.time(), topic, topic, peer, peer, peer)):
+            message = dict(r)
+            other = {message.pop("src"), message.pop("dst")} - {topic}
+            for key in other:
+                tail = key.rsplit(":", 1)[-1]
+                if self.is_private(key) or self.store.is_private(int(tail) if tail.isdigit() else 0):
+                    hidden.add(key)
+            if not other & hidden:
+                messages.append(message)
+        return sorted(messages, key=lambda m: m["created"])
+
     def agent_prompt(self, thread: int, turn: str, agent: str) -> dict:
         """Link earlier runs by assignment or legacy saved engine session, never by the worker's display name."""
         from ... import db

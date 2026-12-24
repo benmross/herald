@@ -55,6 +55,16 @@ class Managed(Fixture):
                 self.assertIn("verify it", call.call_args.args[0])
                 self.assertIn("first report", agents.operate(self.ctx, Args(operation="result", id=first))[0]["report"])
 
+    def test_followup_survives_prompt_delivery(self):
+        job = self.launch()["id"]
+        agents.operate(self.ctx, Args(operation="followup", id=job, message="new scope"))
+        with mock.patch.object(think, "think", return_value=think.Result(ok=True, text="done")):
+            workers.run(workers.claim(self.con, 1))
+        self.assertIsNone(self.rows()[0]["steering"])
+        row = self.con.execute("SELECT * FROM agent_instructions WHERE job=?", (job,)).fetchone()
+        self.assertEqual(row["body"], "new scope")
+        self.assertIsNotNone(row["offered"])
+
     def test_stop_then_explicit_resume(self):
         first = self.launch()["id"]
         args = Args(operation="followup", id=first, message="more", key=None)

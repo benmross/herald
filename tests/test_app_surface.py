@@ -148,6 +148,31 @@ class Harness(unittest.TestCase):
 
 
 class Api(Harness):
+    def test_agent_messages_scope_and_privacy(self):
+        from herald import db
+        thread, other = self.topic(), self.topic("Other")
+        topic, outside = self.address(thread).key, self.address(other).key
+        con = sqlite3.connect(":memory:", check_same_thread=False)
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.executescript(db.SCHEMA)
+        con.execute("""INSERT INTO agent_jobs(id,topic,parent_turn,generation,assignment,name,brief,cwd,
+            engine,effort,created,task_id,writable,state) VALUES('job',?,'t','g','a','Worker','b','.','e','high',1,'task',1,'running')""", (topic,))
+        con.execute("INSERT INTO agent_instructions(job,body,created) VALUES('job','new scope',2)")
+        con.executemany("INSERT INTO agent_peers(id,topic,generation,name) VALUES(?,?,'g',?)",
+                        [('work-task',topic,'Worker'),('main',outside,'Other')])
+        con.execute("INSERT INTO agent_messages VALUES(1,'work-task','main','reply',3,4,5)")
+        path = f"/v1/agent-messages?thread={thread}&agent=managed-job"
+        with mock.patch("herald.db.query", side_effect=lambda sql, args: con.execute(sql, args).fetchall()):
+            rows = self.app("GET", path)[1]
+            self.assertEqual([(r["body"], r["status"]) for r in rows], [('new scope','pending'),('reply','offered')])
+            self.assertEqual(self.app("GET", path.replace("managed-job","managed-other"))[1], [])
+            self.assertEqual(len(self.app("GET", f"/v1/agent-messages?thread={other}")[1]), 1)
+            self.store.set_private(other, True)
+            self.assertEqual(len(self.app("GET", path)[1]), 1)
+            self.store.set_private(thread, True)
+            self.assertEqual(self.app("GET", path)[1], [])
+
     def test_managed_prompt_is_scoped_to_its_conversation_and_turn(self):
         thread = self.topic()
         other = self.topic("Other")

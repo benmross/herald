@@ -44,7 +44,7 @@ def _start(surface, state) -> None:
 #: 0016 prepares the worker queue. 0017 links assignments before recovery.
 #: `herald update` runs every migration; this covers an install updated by
 #: other means (a git pull and a restart).
-OWN_MIGRATIONS = ("0015_surface_outbox_and_log", "0016_agent_jobs", "0017_agent_peers", "0018_worker_admission")
+OWN_MIGRATIONS = ("0015_surface_outbox_and_log", "0016_agent_jobs", "0017_agent_peers", "0018_worker_admission", "0019_agent_instructions")
 
 
 def adopt_migrations() -> list[str]:

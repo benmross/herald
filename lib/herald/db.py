@@ -329,6 +329,11 @@ CREATE TABLE IF NOT EXISTS agent_messages (
     body TEXT NOT NULL, created REAL NOT NULL, offered REAL, expires REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_pending ON agent_messages(recipient, offered, expires);
+CREATE TABLE IF NOT EXISTS agent_instructions (
+    id INTEGER PRIMARY KEY, job TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL,
+    offered REAL, historical INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS agent_instruction_job ON agent_instructions(job, offered);
 -- Completed replies and terminal progress edits awaiting Telegram recovery.
 -- Private conversations never enter this table.
 CREATE TABLE IF NOT EXISTS telegram_turns (

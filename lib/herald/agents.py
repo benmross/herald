@@ -495,6 +495,8 @@ def operate(ctx, args):
                     raise ValueError("Worker cannot accept live steering")
                 con.execute("UPDATE agent_jobs SET steering=coalesce(steering,'')||? WHERE id=?",
                             ("\n" + args.message, job))
+                con.execute("INSERT INTO agent_instructions(job,body,created) VALUES(?,?,?)",
+                            (job, args.message, time.time()))
                 # One that ended its turn to wait goes on now; what it waits for stays saved.
                 con.execute("UPDATE agent_jobs SET state='queued' WHERE id=? AND state='waiting' AND retry_at IS NULL", (job,))
                 print("Queued. Any undelivered instruction will appear in the report.")
