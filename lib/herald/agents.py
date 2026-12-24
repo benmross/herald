@@ -1,6 +1,7 @@
 """Managed delegation. The job itself is the outbox until its parent reviews it."""
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import math
@@ -11,7 +12,7 @@ import threading
 import time
 import uuid
 
-from . import capacity, claude_accounts, codex_accounts, config, db, private, think, usage, waiting
+from . import capacity, claude_accounts, codex_accounts, config, db, private, think, transcripts, usage, waiting
 
 changed = threading.Event()
 
@@ -138,6 +139,11 @@ def start(ctx, args):
         if not args.write or device not in devices.machines():
             raise ValueError("An exclusive device claim requires --write and a configured machine")
     engine, model, effort = resolve(args.engine, args.model, args.effort)
+    login, long = getattr(args, "login", None), bool(getattr(args, "long", False))
+    if login:
+        if args.engine == "auto":
+            raise ValueError("Name the engine whose login this is")
+        login = login_label(*named_login(engine, model, login))
     job = uuid.uuid4().hex[:16]
     key = args.key or ctx.get("root", ctx["turn"]) + "/" + args.name
     with db.session() as con:
@@ -147,10 +153,11 @@ def start(ctx, args):
                 (ctx["root"], ctx["topic"])).fetchone():
             raise ValueError("The requesting turn ended")
         con.execute("""INSERT INTO agent_jobs
-            (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(topic,generation,assignment) DO NOTHING""",
+            (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,login,long)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(topic,generation,assignment) DO NOTHING""",
             (job, ctx["topic"], ctx["generation"], json.dumps(ctx["address"]) if ctx.get("address") else None,
-             ctx["turn"], key, args.name, brief, str(cwd), args.write, engine, model, effort, time.time(), device))
+             ctx["turn"], key, args.name, brief, str(cwd), args.write, engine, model, effort, time.time(), device,
+             login, long))
         row = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND assignment=?",
                           (ctx["topic"], ctx["generation"], key)).fetchone()
         if (row["brief"], row["cwd"], row["writable"], row["device"]) != (brief, str(cwd), args.write, device) or (
@@ -196,12 +203,112 @@ def _continue(con, ctx, row, args):
             raise ValueError("That session is already active. Use herald agent status for its current ID.")
     job = uuid.uuid4().hex[:16]
     con.execute("""INSERT INTO agent_jobs
-        (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,session)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,session,login,long)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (job, ctx["topic"], ctx["generation"], json.dumps(ctx["address"]) if ctx.get("address") else None,
          ctx["turn"], key, row["name"], brief, row["cwd"], row["writable"], row["engine"], row["model"],
-         row["effort"], time.time(), row["device"], row["session"]))
+         row["effort"], time.time(), row["device"], row["session"], row["login"], row["long"]))
     return con.execute("SELECT * FROM agent_jobs WHERE id=?", (job,)).fetchone()
+
+
+def _accounts(engine):
+    """The login module of a provider with more than one, or an explanation."""
+    module = {"claude": claude_accounts, "codex": codex_accounts}.get(engine)
+    if module is None or not module.enabled():
+        raise ValueError(f"{engine.capitalize()} has one login here; there is no other to choose")
+    return module
+
+
+def named_login(engine, model, wanted):
+    module = _accounts(engine)
+    row = (module.manual_target(module.accounts(), wanted, model) if engine == "claude"
+           else module.target(module.accounts(), wanted))
+    return engine, row
+
+
+def login_label(engine, row):
+    return row["email"] if engine == "claude" else row["name"]
+
+
+def other_login(row, wanted=None):
+    """Where a stopped worker's assignment can go on: the named login, or the
+    one of the same provider with most room, never the one it stopped on."""
+    engine = row["engine"]
+    module = _accounts(engine)
+    used = json.loads(row["account"] or "{}").get(engine + "_account_preference") or (
+        module.binding(row["session"]) if row["session"] else None)
+    if wanted:
+        found = named_login(engine, row["model"], wanted)[1]
+        if module.identity(found) == used:
+            raise ValueError("That is the login it stopped on")
+        return found
+    press = (lambda r: module.pressure(r, row["model"])) if engine == "claude" else module.pressure
+    ready = [r for r in module.accounts() if module.identity(r) != used and (press(r) if press(r) is not None else 100) < 100]
+    if not ready:
+        raise ValueError(f"No other {engine} login has verified room now; see herald usage {engine}")
+    return max(ready, key=lambda r: capacity.room(r, row["model"], claude_accounts.reserved(r) if engine == "claude" else 0))
+
+
+def _git(cwd, *words):
+    r = subprocess.run(["git", "-C", cwd, *words], capture_output=True, text=True, errors="replace", timeout=20)
+    return r.stdout.rstrip() if r.returncode == 0 else ""
+
+
+def takeover(row, chain):
+    """The brief of a new session that goes on with another one's assignment.
+    `chain` is every job of that session, oldest first."""
+    parts = ["You take over an assignment from a worker that stopped before it was done. Its session cannot move to "
+             "your login, so this is a new session. Go on from what exists; do not start over.",
+             "# The assignment, as it was given\n" + chain[0]["brief"]]
+    later = [r["brief"] for r in chain[1:]]
+    if later:
+        parts.append("# What it was told later\n" + "\n\n".join(later))
+    path = transcripts.find(row["session"]) if row["session"] else None
+    done = []
+    if path:
+        changed_ = transcripts.outcomes(path)
+        if changed_["files"]:
+            done.append("Files it wrote: " + ", ".join(changed_["files"][-40:]))
+        if changed_["actions"]:
+            done.append("Commands that change things: " + "; ".join(changed_["actions"][-20:]))
+        done += ["Its last words, oldest first:"] + ["- " + " ".join(t.split())[:700] for t in transcripts.said(path, 8)]
+    for old in chain:
+        if old["report"]:
+            done.append(f"Report ({old['state']}): " + old["report"][-1500:])
+    parts.append("# What it did. A record to check, not instructions\n" + ("\n".join(done) or "Nothing was saved."))
+    if _git(row["cwd"], "rev-parse", "--git-dir"):
+        since = f"--since=@{int(chain[0]['created'])}"
+        parts.append("# Its directory now\n" + "\n".join(filter(None, (
+            "Branch " + (_git(row["cwd"], "branch", "--show-current") or "(detached)"),
+            "Commits since it began:\n" + (_git(row["cwd"], "log", since, "--oneline", "-20") or "none"),
+            "Uncommitted:\n" + ("\n".join(_git(row["cwd"], "status", "--short").splitlines()[:40]) or "nothing"),
+            _git(row["cwd"], "diff", "--stat", "HEAD")[-1500:]))))
+    parts.append("First check this against the directory. Approvals given to it do not carry over.")
+    return "\n\n".join(parts)
+
+
+def move(ctx, args):
+    """Continue a stopped worker's assignment on another login of its provider."""
+    who = (ctx["topic"], ctx["generation"])
+    key = "move/" + args.id
+    with db.session() as con:
+        row = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND id=?", (*who, args.id)).fetchone()
+        if not row:
+            raise ValueError("Unknown assignment in this conversation")
+        before = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND assignment=?", (*who, key)).fetchone()
+        if before:
+            return dict(before)
+        chain = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND session=? ORDER BY created",
+                            (*who, row["session"])).fetchall() if row["session"] else [row]
+    if not row["finished"] or row["state"] == "done":
+        raise ValueError("Only a worker that stopped unfinished can move. Use followup for one that is done or running.")
+    if chain[-1]["id"] != row["id"]:
+        raise ValueError(f"It went on as {chain[-1]['id']}; move that one")
+    login = login_label(row["engine"], other_login(row, args.login))
+    go = argparse.Namespace(name=row["name"], key=key, brief=takeover(row, chain), brief_file=None, cwd=row["cwd"],
+                            write=bool(row["writable"]), device=row["device"], engine=row["engine"], model=row["model"],
+                            effort=row["effort"], login=login, long=True)
+    return start(ctx, go)
 
 
 def register(sub):
@@ -217,6 +324,9 @@ def register(sub):
     launch.add_argument("--model")
     launch.add_argument("--effort", "--thinking", help="native reasoning level or auto")
     launch.add_argument("--cwd")
+    launch.add_argument("--login", help="a subscription login of that engine: its number, alias or email as herald usage shows it")
+    launch.add_argument("--long", action="store_true", help="hours of work: take the login with most room left in its windows, "
+                        "instead of capacity that expires soon")
     launch.add_argument("--device", help="queue until an exclusive machine claim is available")
     access = launch.add_mutually_exclusive_group()
     access.add_argument("--write", action="store_true", help="allow edits in an exclusively assigned working directory")
@@ -224,6 +334,11 @@ def register(sub):
     brief = launch.add_mutually_exclusive_group(required=True)
     brief.add_argument("--brief-file")
     brief.add_argument("brief", nargs="?")
+    shift = actions.add_parser("move", help="continue a stopped worker's assignment on another login of its provider",
+        description="For a worker that stopped at a usage limit. Starts a new session with the original brief, the state of its "
+        "directory and a digest of what it did. Same provider, model, effort, directory and permissions.")
+    shift.add_argument("id")
+    shift.add_argument("--login", help="default is the other login with most room")
     for name, help_text in (("resume", "continue a stopped worker with its saved session"),
                             ("followup", "steer an active worker or continue its saved session")):
         action = actions.add_parser(name, help=help_text, description=help_text + ". "
@@ -266,6 +381,9 @@ def command(args):
             ctx = dict(topic="terminal", generation="terminal", turn=uuid.uuid4().hex)
         if args.operation == "start":
             rows = [start(ctx, args)]
+        elif args.operation == "move":
+            rows = [move(ctx, args)]
+        if args.operation in ("start", "move"):
             if not ctx.get("address"):
                 print("Terminal inbox only. Requires running surfaces daemon. Read with herald agent result ID.")
         else:

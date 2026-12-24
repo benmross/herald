@@ -131,6 +131,27 @@ def turns(path: pathlib.Path) -> list[dict]:
     return out
 
 
+def find(session_id: str) -> pathlib.Path | None:
+    """One session's transcript, wherever it was run: a worker has a directory
+    of its own, and `locate` lists only this checkout's."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id or ""):
+        return None
+    home = pathlib.Path.home()
+    for folder, pattern in ((config.RAW / "kiro-sessions", f"{session_id}.jsonl"),
+                            (home / ".claude" / "projects", f"*/{session_id}.jsonl"),
+                            (home / ".codex" / "sessions", f"**/rollout-*{session_id}.jsonl")):
+        found = next(folder.glob(pattern), None) if folder.is_dir() else None
+        if found:
+            return found
+    return None
+
+
+def said(path: pathlib.Path, last: int) -> list[str]:
+    """The last things the agent wrote, narration included, oldest first."""
+    read = _codex if path.name.startswith("rollout-") else _claude
+    return [text.strip() for _, role, text in read(path) if role == "assistant"][-last:]
+
+
 def locate(session_ids=None) -> dict[str, pathlib.Path]:
     """{session id: transcript}, for sessions run from this checkout."""
     found = {}

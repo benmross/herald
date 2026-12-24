@@ -308,6 +308,7 @@ CREATE TABLE IF NOT EXISTS agent_jobs (
     heartbeat REAL, finished REAL, report TEXT, checkpoint TEXT, steering TEXT,
     attempt INTEGER DEFAULT 0, suppressed INTEGER DEFAULT 0, offered REAL,
     deliveries INTEGER DEFAULT 0, reviewed TEXT, acknowledged REAL, card TEXT, alerted REAL,
+    login TEXT, long INTEGER NOT NULL DEFAULT 0,
     UNIQUE(topic, generation, assignment)
 );
 CREATE INDEX IF NOT EXISTS agent_queue ON agent_jobs(state, created);
@@ -610,6 +611,8 @@ def _migrate(con: sqlite3.Connection) -> None:
     _add_column_if_missing(con, "actions", "approval_id", "INTEGER")
     _add_column_if_missing(con, "actions", "account", "TEXT")
     _add_column_if_missing(con, "questions", "waiter", "TEXT")
+    _add_column_if_missing(con, "agent_jobs", "login", "TEXT")
+    _add_column_if_missing(con, "agent_jobs", "long", "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(con, "telegram_log", "surface", "TEXT NOT NULL DEFAULT 'telegram'")
     for col in ("announced_at", "confirmed_at", "asked_at"):
         _add_column_if_missing(con, "commitments", col, "TEXT")

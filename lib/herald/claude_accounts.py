@@ -362,7 +362,7 @@ def manual_switch(session: str, previous: dict, target: dict, model: str | None)
     return True
 
 
-def select(resume: str | None, model: str | None, *, preferred: dict | None = None) -> dict:
+def select(resume: str | None, model: str | None, *, preferred: dict | None = None, long: bool = False) -> dict:
     rows = accounts()
 
     def target(row):
@@ -403,6 +403,7 @@ def select(resume: str | None, model: str | None, *, preferred: dict | None = No
         five = float(((item[1].get("usage") or {}).get("fiveHour") or {}).get("pct", 0))
         return capacity(item[1]) * (100 - five - reserved(item[1], session=resume))
     return target(min(candidates, key=lambda item: (
+        -round(quotas.room(item[1], model, reserved(item[1], session=resume)), 2) if long else 0,
         -quotas.rank(quotas.claude(item[1], model, reserved(item[1], session=resume))),
         bool(preferred_plan and item[1]["plan"].get("label") != preferred_plan),
         -room(item), item[0], not item[1].get("active", False), item[1]["number"]))[1])

@@ -10,6 +10,10 @@ model and effort for specialized tasks. Use `--engine auto` when any enabled
 provider can do the assignment. Herald picks a login. Never change providers
 to retry a failed worker without authorization.
 
+Add `--long` for hours of work, or name a login with `--login`. A worker that
+stopped at a limit names its next step: `herald agent move ID` goes on in a new
+session on another login of the same provider.
+
 Give each worker a unique name, scope, evidence to return and stopping point.
 Use a stable --key across recovery. Prefer read-only. Give writers separate
 working directories and respect device claims. Do not duplicate assignments

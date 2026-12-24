@@ -151,6 +151,26 @@ overlapping limit. Plan preferences break ties. Auto also accounts for
 queued work and requires fresh credit evidence for Kiro. Scores are
 estimates. Providers measure different kinds of usage.
 
+For hours of work add `--long`. The score above is then only a tie-break: the
+login with the largest share free in its fullest window, times plan size, is
+taken, because capacity that expires soon stops such a job. `--login NAME` takes
+one login (number, alias or email, as `herald usage` shows it) and fails if it
+has no verified room.
+
+A session cannot move to another login. When a worker stops at a limit, its
+report ends with the step that goes on without it, if another login of the same
+provider has room:
+
+```sh
+herald agent move "$job" [--login NAME]
+```
+
+That starts a new session with the original brief and later instructions, the
+branch, commits and uncommitted files of its directory, and a digest of what the
+old session wrote and changed. Engine, model, effort, directory and permissions
+stay the same, and approvals do not carry over. It never changes the provider.
+For another provider, start a worker there yourself if you may.
+
 Explicit selections, existing conversation bindings, switch permissions,
 cold-resume budgets and cooldowns still apply. Herald never switches providers to retry a failed worker. Set `engines.optimize_resets`
 to false for the previous fresh-account ordering. The settings under

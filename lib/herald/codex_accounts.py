@@ -152,7 +152,7 @@ def target(rows, wanted):
     return row
 
 
-def select(session=None, preferred=None):
+def select(session=None, preferred=None, *, long=False):
     """Keep a usable previous account; move at quota without changing models."""
     if not enabled():
         if preferred or (session and (config.RAW / 'codex-accounts.sqlite3').exists() and binding(session)):
@@ -187,7 +187,7 @@ def select(session=None, preferred=None):
     if not ready:
         raise AccountError('No Codex account has verified subscription capacity; check herald usage codex')
     # Use expiring room first, then the least-used short and weekly windows.
-    return min(ready, key=lambda r: (-quotas.rank(quotas.codex(r)),) + tuple(w['used_percent'] for w in sorted(r['windows'], key=lambda w: w['window_minutes'])))
+    return min(ready, key=lambda r: (-round(quotas.room(r), 2) if long else 0, -quotas.rank(quotas.codex(r))) + tuple(w['used_percent'] for w in sorted(r['windows'], key=lambda w: w['window_minutes'])))
 
 
 def switching_enabled():

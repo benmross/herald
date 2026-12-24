@@ -54,6 +54,18 @@ def finish(job, state, report):
     agents.changed.set()
 
 
+def elsewhere(key):
+    """The one step that goes on with a worker stopped by a limit, if there is one."""
+    with db.session() as con:
+        row = con.execute("SELECT * FROM agent_jobs WHERE id=?", (key,)).fetchone()
+    try:
+        label = agents.login_label(row["engine"], agents.other_login(row))
+    except (ValueError, OSError, RuntimeError, KeyError) as exc:
+        return f"This session stays with its login. {exc}"
+    return (f"This session stays with its login. To go on now in a new session on {label}, with this one's brief, "
+            f"directory state and a digest of what it did: herald agent move {key}")
+
+
 def park(job, result):
     """A worker that ended its turn with `herald wait` open is not finished. It
     gives up its slot and its machine, and goes on in the same session later."""
@@ -139,7 +151,8 @@ def run(job):
             raise RuntimeError("Worker writes disabled before launch")
         with (activity.Turn("telegram", "agent-" + key),
               agents.scope(dict(worker=key, readonly=not job["writable"])),
-              capacity.allocate(job["engine"], job["model"], job["session"]) as account):
+              capacity.allocate(job["engine"], job["model"], job["session"], login=job["login"],
+                                long=bool(job["long"])) as account):
             with db.session() as con:
                 con.execute("BEGIN IMMEDIATE")
                 row = con.execute("SELECT state,steering FROM agent_jobs WHERE id=?", (key,)).fetchone()
@@ -166,6 +179,8 @@ def run(job):
                  "done" if result.ok else "timeout" if any(w in (result.error or "").lower()
                  for w in ("timed out", "timeout", "deadline")) else "failed")
         report = result.text if result.ok else "\n".join(filter(None, [result.error, result.text, *partial]))
+        if state == "quota":
+            report += "\n" + elsewhere(key)
     except Exception as exc:
         state, report = "failed", f"{type(exc).__name__}: {exc}\n" + "".join(partial)
     try:

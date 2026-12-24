@@ -29,6 +29,17 @@ def claude(row, model, reserved=0):
     return urgency(windows, reserved=reserved) * ca.capacity(row) / share(row)
 
 
+def room(row, model=None, reserved=0):
+    """What a long job needs: the smallest share still free in any window, over
+    the plan's size. That it expires soon is no merit here; the job would hit the
+    limit and stop. Morning-long work began on a login at 55 % this way on 24
+    December 2026, while another had just come back empty."""
+    if "organizationUuid" in row:
+        from . import claude_accounts as ca
+        return min(100 - float(w['pct']) - reserved for _, w in ca.windows(row, model)) * ca.capacity(row) / share(row)
+    return min(100 - w['used_percent'] for w in row["windows"]) / share(row)
+
+
 def codex(row):
     return urgency([(w['used_percent'], w['resets_at']) for w in row["windows"]]) / share(row)
 
@@ -55,16 +66,20 @@ def share(row):
 
 
 @contextlib.contextmanager
-def allocate(engine, model, session=None):
+def allocate(engine, model, session=None, *, login=None, long=False):
+    """Pick and count the login of a worker. A saved session keeps its own; a
+    fresh one takes the named login, or the one with most room if it is long."""
     from . import claude_accounts, codex_accounts
     with lock:
         row = None
         options = {}
         if engine == "claude" and claude_accounts.enabled():
-            row = claude_accounts.select(session, model)
+            row = (claude_accounts.manual_target(claude_accounts.accounts(), login, model) if login and not session
+                   else claude_accounts.select(session, model, long=long))
             options["claude_account_preference"] = claude_accounts.identity(row)
         if engine == "codex" and codex_accounts.enabled():
-            row = codex_accounts.select(session)
+            row = (codex_accounts.target(codex_accounts.accounts(), login) if login and not session
+                   else codex_accounts.select(session, long=long))
             options["codex_account_preference"] = codex_accounts.identity(row)
         if row:
             key = key_for(row)
