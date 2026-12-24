@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from .. import db, jobs, longrun, tgturns, think, waiting
+from .. import activity, db, jobs, longrun, tgturns, think, waiting
 from ..surfaces import Address
 from . import core
 
@@ -75,7 +75,7 @@ def deliver(state, rows) -> None:
 
 def resume_worker(con, rows) -> None:
     """A parked worker goes back into the queue with what it waited for."""
-    if con.execute("UPDATE agent_jobs SET state='queued',steering=coalesce(steering,'')||? WHERE id=? AND state='waiting'",
+    if con.execute("UPDATE agent_jobs SET state='queued',steering=coalesce(steering,'')||? WHERE id=? AND state='waiting' AND retry_at IS NULL",
                    ("\n" + waiting.message(rows), rows[0]["worker"])).rowcount:
         con.executemany("UPDATE waits SET state='delivered' WHERE id=?", [(r["id"],) for r in rows])
 
@@ -152,6 +152,8 @@ class Watcher:
             runs = [r[0] for r in con.execute("SELECT topic FROM topic_runs WHERE state='watching'")]
         for ident in due:
             self._look("wait:" + ident, waiting.check, ident)
+        if activity.restarting or activity.pending_restart():
+            return
         for (_, _, worker), rows in told.items():
             if not worker:
                 self._look("wake:" + rows[0]["id"], deliver, self.state, rows)

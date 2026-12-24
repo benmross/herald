@@ -315,6 +315,7 @@ CREATE TABLE IF NOT EXISTS agent_jobs (
     attempt INTEGER DEFAULT 0, suppressed INTEGER DEFAULT 0, offered REAL,
     deliveries INTEGER DEFAULT 0, reviewed TEXT, acknowledged REAL, card TEXT, alerted REAL,
     login TEXT, long INTEGER NOT NULL DEFAULT 0, task_id TEXT, outcome TEXT, job_machines TEXT,
+    policy TEXT, retry_at REAL, blocked TEXT,
     UNIQUE(topic, generation, assignment)
 );
 CREATE INDEX IF NOT EXISTS agent_queue ON agent_jobs(state, created);
@@ -620,6 +621,11 @@ def _add_column_if_missing(con: sqlite3.Connection, table: str, column: str,
         con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")
 
 
+def migrate_admission(con):
+    for col, typ in (("policy", "TEXT"), ("retry_at", "REAL"), ("blocked", "TEXT")):
+        _add_column_if_missing(con, "agent_jobs", col, typ)
+
+
 def migrate_assignments(con):
     _add_column_if_missing(con, "agent_jobs", "task_id", "TEXT")
     _add_column_if_missing(con, "agent_jobs", "outcome", "TEXT")
@@ -646,6 +652,7 @@ def _migrate(con: sqlite3.Connection) -> None:
     _add_column_if_missing(con, "questions", "waiter", "TEXT")
     _add_column_if_missing(con, "telegram_turns", "silent", "TEXT")
     migrate_assignments(con)
+    migrate_admission(con)
     _add_column_if_missing(con, "agent_jobs", "login", "TEXT")
     _add_column_if_missing(con, "agent_jobs", "long", "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(con, "telegram_log", "surface", "TEXT NOT NULL DEFAULT 'telegram'")

@@ -114,3 +114,36 @@ def allocate(engine, model, session=None, *, login=None, long=False):
         if row:
             with lock:
                 _busy[key] -= 1
+
+
+def verified_reset(engine, model, session, *, fresh=False):
+    """Wait for the owner, or the earliest usable login for unassigned work."""
+    from . import claude_accounts, codex_accounts, limitresume
+    import subprocess
+    module = {"claude": claude_accounts, "codex": codex_accounts}.get(engine)
+    if not module or not module.enabled() or not (session or fresh):
+        return None
+    try:
+        owner = module.binding(session) if session else None
+        if session and not owner:
+            return None
+        rows = [r for r in module.accounts() if not owner or module.identity(r) == owner]
+        ready = []
+        for row in rows:
+            if engine == "claude":
+                if module.pressure(row, model) != 100:
+                    return None
+                ends = [dt.datetime.fromisoformat(w["resetsAt"].replace("Z", "+00:00")).timestamp()
+                        for _, w in module.windows(row, model) if float(w["pct"]) == 100]
+            else:
+                if module.pressure(row) != 100:
+                    return None
+                ends = [w["resets_at"] for w in row["windows"] if w["used_percent"] == 100]
+            if not ends or min(ends) <= time.time():
+                return None
+            ready.append(max(ends))
+        if ready:
+            return min(ready) + limitresume.GRACE_SECONDS
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError, subprocess.SubprocessError):
+        return None
+    return None

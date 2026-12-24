@@ -2087,10 +2087,23 @@ def _maybe_restart() -> None:
         return
     if activity.active():
         return  # still someone mid-turn somewhere; try again later
-    activity.clear_restart_request()
+    # The worker activity file covers the model call, not the interval between
+    # claiming the row and saving the final report or a durable wait.
+    with db.session() as con:
+        con.execute("BEGIN IMMEDIATE")
+        if activity.restarting or con.execute(
+                "SELECT 1 FROM agent_jobs WHERE state IN ('running','cancelling') LIMIT 1").fetchone():
+            return
+        if activity.active():
+            return
+        activity.restarting = True
+        activity.clear_restart_request()
     print(f"restarting {', '.join(req['units'])}: {req.get('reason', '')}")
-    for unit in req["units"]:
-        subprocess.run(["systemctl", "--user", "restart", unit])
+    try:
+        for unit in req["units"]:
+            subprocess.run(["systemctl", "--user", "restart", unit])
+    finally:
+        activity.restarting = False
         # This process is very likely one of those units. If so, everything
         # from here on never runs -- systemd has already sent the signal.
 

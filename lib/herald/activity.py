@@ -30,6 +30,7 @@ from . import config
 
 ACTIVE_DIR = config.LOGS / "active"
 RESTART_REQUEST = config.LOGS / "restart_request.json"
+restarting = False
 
 
 class Turn:
@@ -96,9 +97,11 @@ def request_restart(units: list[str], reason: str) -> None:
     main loop) is responsible for noticing this and acting on it.
     """
     RESTART_REQUEST.parent.mkdir(parents=True, exist_ok=True)
-    RESTART_REQUEST.write_text(json.dumps({
+    tmp = RESTART_REQUEST.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({
         "units": units, "reason": reason, "requested_at": time.time(),
     }))
+    os.replace(tmp, RESTART_REQUEST)
 
 
 def pending_restart() -> dict | None:
@@ -112,3 +115,31 @@ def pending_restart() -> dict | None:
 
 def clear_restart_request() -> None:
     RESTART_REQUEST.unlink(missing_ok=True)
+
+
+def checkpoint_workers():
+    """Ask steerable writers to end at a safe boundary, without stopping a command.
+
+    Use an ordinary process wait so a bridge predating this option can drain too.
+    A queued message cannot grant authority. The writer chooses its safe point.
+    """
+    from . import db
+    live = {t["key"]: t["pid"] for t in active() if t["service"] == "telegram"}
+    asked = 0
+    with db.session() as con:
+        con.execute("BEGIN IMMEDIATE")
+        for row in con.execute("""SELECT id FROM agent_jobs WHERE state='running'
+                AND writable=1 AND suppressed=0 AND session IS NOT NULL AND engine IN ('claude','codex')""").fetchall():
+            pid = live.get("agent-" + row["id"])
+            if not pid:
+                continue
+            command = f"herald wait process {int(pid)}"
+            text = ("\nHerald maintenance: a bridge reload is pending. At your next safe boundary, "
+                    "finish any in-flight edit or foreground command. If finished, report normally. "
+                    "If already waiting for a job, end your turn with that wait. Otherwise, if unfinished, "
+                    "save a short checkpoint and run " + command +
+                    " --then 'Bridge reloaded. Check partial changes and existing jobs before continuing the assignment.' "
+                    "Then end your turn if the wait was saved. Do not stop machine jobs. No new permissions.")
+            asked += con.execute("""UPDATE agent_jobs SET steering=coalesce(steering,'')||?
+                WHERE id=? AND instr(coalesce(steering,''),?)=0""", (text, row["id"], command)).rowcount
+    return asked

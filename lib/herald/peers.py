@@ -38,7 +38,8 @@ def offered(con, rows):
 @contextlib.contextmanager
 def online(ctx, job=None, *, name=None):
     """Only the daemon registers participants. Private and terminal turns have no endpoint."""
-    if not ctx or not (job or ctx).get("address"):
+    if (not ctx or not (job or ctx).get("address")
+            or (job and json.loads(job.get("policy") or "{}").get("peers") == "off")):
         yield ""
         return
     owner = job or ctx
@@ -62,6 +63,15 @@ def online(ctx, job=None, *, name=None):
             con.execute("UPDATE agent_peers SET token=NULL WHERE id=? AND token=?", (peer, digest))
 
 
+def visible(con, me, other):
+    if not other:
+        return False
+    if me["topic"] == other["topic"]:
+        return True
+    return not con.execute("""SELECT 1 FROM agent_jobs WHERE id IN (?,?)
+        AND json_extract(policy,'$.peers') IN ('topic','off')""", (me["worker"], other["worker"])).fetchone()
+
+
 def command(ctx, args):
     with db.session() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -69,9 +79,10 @@ def command(ctx, args):
         if not me:
             raise ValueError("Only live nonprivate chat sessions and managed workers can coordinate")
         if args.operation == "peers":
-            return [dict(r) for r in con.execute("""SELECT id,name,worker IS NOT NULL AS worker,active_since,id=? AS self,
+            return [dict(id=r["id"], name=r["name"], worker=bool(r["worker"]), active_since=r["active_since"],
+                         self=r["self"], same_topic=r["same_topic"]) for r in con.execute("""SELECT *,id=? AS self,
                 topic=? AS same_topic FROM agent_peers WHERE token IS NOT NULL ORDER BY active_since""",
-                (me["id"], me["topic"]))]
+                (me["id"], me["topic"])) if visible(con, me, r)]
         if args.operation == "inbox":
             return [dict(r) for r in con.execute("""SELECT id,sender,recipient,body,created,offered,expires
                 FROM agent_messages WHERE sender=? OR recipient=? ORDER BY id DESC LIMIT 20""",
@@ -86,9 +97,10 @@ def command(ctx, args):
         now = time.time()
         # A question can outlive its sender's turn. Allow a reply to the same address
         # until the original message expires, unless /stop or /new retired it.
-        if args.peer == me["id"] or not con.execute("""SELECT 1 FROM agent_peers WHERE id=? AND
+        other = con.execute("""SELECT * FROM agent_peers WHERE id=? AND
                 (token IS NOT NULL OR EXISTS (SELECT 1 FROM agent_messages
-                 WHERE sender=? AND recipient=? AND expires>?))""", (args.peer, args.peer, me["id"], now)).fetchone():
+                 WHERE sender=? AND recipient=? AND expires>?))""", (args.peer, args.peer, me["id"], now)).fetchone()
+        if args.peer == me["id"] or not visible(con, me, other):
             raise ValueError("Choose a live peer or reply to a recent sender")
         if con.execute("SELECT count(*) FROM agent_messages WHERE sender=? AND created>?",
                        (me["id"], now - 60)).fetchone()[0] >= 10:

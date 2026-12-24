@@ -11,6 +11,11 @@ from herald.conversation import core, workers
 class Managed(Fixture):
     def setUp(self):
         super().setUp()
+        for patch in (mock.patch.object(workers.activity, "pending_restart", return_value=None),
+                      mock.patch.object(workers.admission, "pressure", return_value=False),
+                      mock.patch.object(workers.devices, "refresh_projects")):
+            patch.start()
+            self.addCleanup(patch.stop)
         engines = mock.patch.object(config, "enabled_engines", return_value=["claude", "kiro", "codex"])
         engines.start()
         self.addCleanup(engines.stop)

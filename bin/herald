@@ -327,6 +327,9 @@ def cmd_restart(args) -> int:
     reported as skipped rather than restarted blind, which would reintroduce
     the exact bug this exists to prevent, just for the other surface.
     """
+    if getattr(args, "checkpoint_workers", False) and not args.defer:
+        print("--checkpoint-workers requires --defer", file=sys.stderr)
+        return 2
     if cmd_check(args) != 0:
         print(_c("\nnot restarting: fix the failures above first", BAD),
               file=sys.stderr)
@@ -338,8 +341,10 @@ def cmd_restart(args) -> int:
         skipped = [u for u in units if u != "herald-telegram.service"]
         if deferrable:
             activity.request_restart(deferrable, args.reason or "requested")
+            if getattr(args, "checkpoint_workers", False):
+                print(f"  asked {activity.checkpoint_workers()} active writer(s) to checkpoint")
             print(f"  requested: {', '.join(deferrable)} "
-                  f"(will restart once no Telegram topic is mid-turn)")
+                  f"(will restart after chat and worker turns finish)")
         for u in skipped:
             print(f"  skipped {u}: no idle signal for this surface -- "
                   f"restart it by hand (`herald restart {u}`) when nothing "
@@ -2231,7 +2236,11 @@ def cmd_devices(args) -> int:
         print("Wait for it, share it without --exclusive, or ask the user.", file=sys.stderr)
         return 3
     if op == "release":
-        gone = devices.release(args.ident)
+        try:
+            gone = devices.release(args.ident, requester=devices._holder() if jobs.scope() else None)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 2
         print("released: " + (", ".join(f"{g['id']} {g['what']}" for g in gone) or "nothing"))
         return 0
     if op == "watch":
@@ -3563,6 +3572,8 @@ def main() -> int:
     rs.add_argument("--defer", action="store_true",
                     help="request a restart instead of doing one now -- safe "
                          "mid-turn; see cmd_restart's docstring")
+    rs.add_argument("--checkpoint-workers", action="store_true",
+                    help="with --defer, ask active writers to pause safely and resume after reload")
     rs.add_argument("--reason", help="why, for whoever reads the request later")
     rs.add_argument("--force", action="store_true",
                     help="restart even while a Telegram topic is mid-turn, "

@@ -313,11 +313,14 @@ def release_holder(by: str) -> None:
         _save([r for r in rows if r["by"] != by])
 
 
-def release(ident: str) -> list[dict]:
+def release(ident: str, *, requester=None) -> list[dict]:
     """Release by lease id, or every lease on a machine name. Returns what was dropped."""
     with _locked():
         rows = _load()
         gone = [r for r in rows if r["id"] == ident or r["machine"] == ident]
+        if requester and any(r.get("assignment") or
+                (r["machine"].startswith("repo:") and r["by"] != requester) for r in gone):
+            raise ValueError("This claim belongs to another session or managed assignment")
         _save([r for r in rows if r not in gone])
         return gone
 
@@ -655,3 +658,37 @@ def render(rows: list[dict]) -> str:
                          f"{lease['id']}): {lease['what']}  [{lease['by']}]")
         out.append("\n".join(lines))
     return "\n\n".join(out)
+
+
+def reserve_projects(names, ident, what):
+    """Take every named resource under the same lock as manual claims, or none."""
+    if not names:
+        return None
+    with _locked():
+        rows = _load()
+        mine = set()
+        for row in rows:
+            if row["machine"] in names:
+                if row.get("assignment") != ident:
+                    return f"{row['machine']} held by {row['what']}"
+                mine.add(row["machine"])
+        now = _now()
+        for name in set(names) - mine:
+            rows.append(dict(id=_secrets.token_hex(3), machine=name, what=what,
+                by="work-" + ident, assignment=ident, exclusive=True, mem_gb=None,
+                started=now.isoformat(), expires=(now + dt.timedelta(hours=2)).isoformat()))
+        if len(mine) != len(names):
+            _save(rows)
+    return None
+
+
+def refresh_projects(live):
+    """Keep parked writers' claims. Reap finished, cancelled or interrupted work."""
+    with _locked():
+        rows = _load()
+        if not any(r.get("assignment") for r in rows):
+            return
+        for row in rows:
+            if row.get("assignment") in live:
+                row["expires"] = (_now() + dt.timedelta(hours=2)).isoformat()
+        _save([r for r in rows if not r.get("assignment") or r["assignment"] in live])

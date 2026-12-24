@@ -6,13 +6,14 @@ import contextlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 import threading
 import time
 import uuid
 
-from . import capacity, claude_accounts, codex_accounts, config, db, longrun, peers, private, think, transcripts, usage, waiting
+from . import admission, capacity, claude_accounts, codex_accounts, config, db, longrun, peers, private, think, transcripts, usage, waiting
 
 changed = threading.Event()
 
@@ -37,11 +38,15 @@ def instruction():
         return ""
     options = ", ".join(f"{e} {m or 'default'} {f}" for e in config.enabled_engines()
                         for m, f in [defaults(e)])
-    return (f"\nManaged workers ({config.get('engines.delegation.max_workers', 3)} slots, defaults: {options}). "
+    slots = f"{admission.limit()} slots" if admission.limit() else "no fixed count, subject to available memory"
+    return (f"\nManaged workers ({slots}, defaults: {options}). "
             + peers.GUIDE + "For permitted independent work use herald agent start --name NAME --engine ENGINE "
             "[--model ID --effort LEVEL] 'brief'. Prefer --engine auto for interchangeable work. "
             "Use herald agent models for exact choices. Default read-only. For writes add --write --cwd DIR "
             "with separate ownership. Limit queue access with --no-jobs or repeated --job-machine NAME. Never duplicate work with native agents. "
+            "For shared branches or deployments reserve repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV via "
+            "herald devices claim --exclusive, or --owns on a writer. Queue unattended work with --long --wait-reset even when a login is near its limit. Use an explicit engine without --login, "
+            "and --peers topic or off to narrow coordination. "
             "Reuse a worker with herald agent followup ID 'message' (live or finished) or "
             "herald agent resume ID [message] after it stops. Use the returned ID for the next report. "
             "To wait for a machine job, unit, process or log line run herald wait and end the turn; no model polls. "
@@ -117,7 +122,7 @@ def outstanding(topic, generation, root=None):
     if not generation:
         return []
     with db.session() as con:
-        return [dict(r) for r in con.execute("""SELECT id,name,state,checkpoint FROM agent_jobs
+        return [dict(r) for r in con.execute("""SELECT id,name,state,checkpoint,blocked,retry_at FROM agent_jobs
             WHERE topic=? AND generation=? AND acknowledged IS NULL AND suppressed=0
             AND (? IS NULL OR reviewed IS NOT ?) ORDER BY created""", (topic, generation, root, root))]
 
@@ -141,6 +146,11 @@ def start(ctx, args, *, previous=None):
     policy = json.dumps(sorted(set(allowed))) if allowed is not None else None
     if previous:
         policy = previous["job_machines"]
+    resources = sorted(set(getattr(args, "owns", None) or []))
+    if resources and (not args.write or any(not re.fullmatch(r"repo:[\w.-]+/[\w./-]+", r) for r in resources)):
+        raise ValueError("--owns requires a writer and repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV")
+    rules = dict(owns=resources, peers=getattr(args, "peers", "all"), wait_reset=getattr(args, "wait_reset", False))
+    encoded = previous["policy"] if previous else json.dumps(rules)
     device = getattr(args, "device", None)
     if device:
         from . import devices
@@ -163,13 +173,15 @@ def start(ctx, args, *, previous=None):
         if previous:
             check_latest(con, previous, key)
         con.execute("""INSERT INTO agent_jobs
-            (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,login,long,task_id,job_machines)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(topic,generation,assignment) DO NOTHING""",
+            (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,login,long,task_id,job_machines,policy)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(topic,generation,assignment) DO NOTHING""",
             (job, ctx["topic"], ctx["generation"], json.dumps(ctx["address"]) if ctx.get("address") else None,
              ctx["turn"], key, args.name, brief, str(cwd), args.write, engine, model, effort, time.time(), device,
-             login, long, previous["task_id"] if previous else job, policy))
+             login, long, previous["task_id"] if previous else job, policy, encoded))
         row = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND assignment=?",
                           (ctx["topic"], ctx["generation"], key)).fetchone()
+        if row["policy"] != encoded and (row["policy"] or rules != dict(owns=[], peers="all", wait_reset=False)):
+            raise ValueError("Assignment key reused with a different policy")
         if row["job_machines"] != policy or (row["brief"], row["cwd"], row["writable"], row["device"]) != (
                 brief, str(cwd), args.write, device) or (
                 args.engine != "auto" and (row["engine"], row["model"], row["effort"]) != (engine, model, effort)):
@@ -223,11 +235,11 @@ def _continue(con, ctx, row, args):
     check_latest(con, row, key)
     job = uuid.uuid4().hex[:16]
     con.execute("""INSERT INTO agent_jobs
-        (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,session,login,long,task_id,job_machines)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,session,login,long,task_id,job_machines,policy)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (job, ctx["topic"], ctx["generation"], json.dumps(ctx["address"]) if ctx.get("address") else None,
          ctx["turn"], key, row["name"], brief, row["cwd"], row["writable"], row["engine"], row["model"],
-         row["effort"], time.time(), row["device"], row["session"], row["login"], row["long"], row["task_id"], row["job_machines"]))
+         row["effort"], time.time(), row["device"], row["session"], row["login"], row["long"], row["task_id"], row["job_machines"], row["policy"]))
     return con.execute("SELECT * FROM agent_jobs WHERE id=?", (job,)).fetchone()
 
 
@@ -348,6 +360,9 @@ def register(sub):
     launch.add_argument("--long", action="store_true", help="hours of work: take the login with most room left in its windows, "
                         "instead of capacity that expires soon")
     launch.add_argument("--device", help="queue until an exclusive machine claim is available")
+    launch.add_argument("--owns", action="append", help="exclusive repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV (repeatable)")
+    launch.add_argument("--peers", choices=("all", "topic", "off"), default="all", help="internal coordination scope")
+    launch.add_argument("--wait-reset", action="store_true", help="queue unpinned new work or resume a saved worker after a verified login reset")
     jobs = launch.add_mutually_exclusive_group()
     jobs.add_argument("--job-machine", dest="job_machines", action="append", metavar="NAME",
                       help="restrict queued jobs to this machine (repeatable). Does not sandbox a shell")
@@ -427,6 +442,7 @@ def command(args):
         for row in rows:
             info = {k: row[k] for k in ("id", "task_id", "name", "state", "outcome", "engine", "model", "effort",
                                         "created", "finished", "acknowledged")}
+            info.update(policy=json.loads(row["policy"] or "{}"), blocked=row["blocked"], retry_at=row["retry_at"])
             info["job_machines"] = json.loads(row["job_machines"] or "null") if row["writable"] else []
             print(json.dumps(info))
             if args.operation == "result":
@@ -480,7 +496,7 @@ def operate(ctx, args):
                 con.execute("UPDATE agent_jobs SET steering=coalesce(steering,'')||? WHERE id=?",
                             ("\n" + args.message, job))
                 # One that ended its turn to wait goes on now; what it waits for stays saved.
-                con.execute("UPDATE agent_jobs SET state='queued' WHERE id=? AND state='waiting'", (job,))
+                con.execute("UPDATE agent_jobs SET state='queued' WHERE id=? AND state='waiting' AND retry_at IS NULL", (job,))
                 print("Queued. Any undelivered instruction will appear in the report.")
             rows.append(con.execute("SELECT * FROM agent_jobs WHERE id=?", (job,)).fetchone())
         return rows

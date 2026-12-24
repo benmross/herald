@@ -43,7 +43,7 @@ still use `herald think --background NAME`. That launcher rejects other engines.
 
 ## Assignment history and internal notes
 
-A topic can have successive conversations. A worker may need several turns or a new engine
+A worker may need several turns or a new engine
 session for the same assignment. The CLI shows a stable `task_id` alongside
 each report ID. Use the latest report ID to continue the work. The app
 groups these reports across login moves. A successful model exit sets
@@ -77,8 +77,7 @@ Terminal sessions and private conversations do not participate.
 Read-only workers use Claude's restricted tool list, Kiro's read-only
 profile or the Codex read-only sandbox. A read-only Claude worker has Read,
 Glob, Grep and one command tool, `view`, on this machine or over SSH on one from
-`devices.machines`. It has no shell. The tool takes a command
-line apart, runs only listed programs with arguments that read (`cat`, `tail`,
+`devices.machines`. It has no shell. The tool runs only listed programs with arguments that read (`cat`, `tail`,
 `grep`, `find`, `ps`, `git log`, `systemctl status`, `journalctl`, `nvidia-smi` and
 others), allows `|` and nothing else a shell offers, and passes the line through
 the guard. Looks end after 35 seconds. Set `read_only_commands` to false to take it
@@ -159,7 +158,7 @@ list. The wake carries the outcome, the exit code where one can be known, the
 end of the log and the `--then` note. It is marked as no message from the user
 and no approval, and log text in it as data. The exit code of a process Herald
 did not start, or of a transient unit that is already gone, cannot be known, and
-the wake says that instead of guessing.
+the wake says that.
 
 A wake joins a running turn that accepts input, or else comes after it. It is
 held while a limit choice is open or the topic is private. /stop and /new drop
@@ -167,7 +166,7 @@ the waits of that conversation. A daemon restart neither loses nor repeats it.
 
 A worker with a `--write` assignment waits the same way. It gives up its slot and
 its device claim, shows as `waiting`, keeps its directory to itself, and
-continues in its own session. Its report comes when it really finishes. A
+continues in its own session. The worker reports when the assignment ends. A
 read-only worker cannot save a wait. /stop does not end a job that is running
 on a machine; the reply names it, and `herald devices cancel` ends it.
 
@@ -238,10 +237,12 @@ count and acknowledgement. Inspect these separately from model runtime.
 
 ## Capacity and settings
 
-The worker limit applies across topics. Each free slot goes to an eligible
+By default there is no fixed worker count. Herald staggers launches by two
+seconds and checks available host and work slice memory before each launch.
+A positive `engines.delegation.max_workers` caps concurrent workers across topics.
+Each launch goes to an eligible
 topic with the fewest occupied slots, breaking ties by least recent service
-and then queue order. Waiting workers keep their directories and release
-their slots. Interactive chat turns have their own limit.
+and then queue order. Interactive chat turns have their own limit.
 
 Herald chooses among verified logins. Fresh work favors unused capacity expiring soon. The score
 uses remaining percentage per hour, applicable model and weekly windows,
@@ -252,14 +253,31 @@ estimates. Providers measure different kinds of usage.
 
 For hours of work add `--long`. The score above is then only a tie-break: the
 login with the largest share free in its fullest window, times plan size, is
-taken, because capacity that expires soon stops such a job. `--login NAME` takes
+taken. `--login NAME` takes
 one login (number, alias or email, as `herald usage` shows it) and fails if it
 has no verified room.
 
-If the login has reached a verified limit, Herald can pause a resume before launching the model.
+For unattended work, use `--long --wait-reset` with an explicit Claude or
+Codex engine and omit `--login`. If every login is verifiably full, new work
+waits for the first reset that frees a login. A saved worker can wait for its
+own account. Herald checks capacity again before launch. Missing or stale
+usage data cannot schedule a reset. A nearly full login can still start work.
+
+Use `--owns repo:PROJECT/BRANCH` or `--owns repo:PROJECT/deploy/ENV` on a writer.
+Herald takes all requested claims together and keeps them across waits.
+These coordinate with exclusive device claims on the same names. They cannot
+prevent direct shell writes. Use `--peers topic` to limit worker messages to
+the parent topic or `--peers off` to disable peer messaging.
+
+For maintenance, run `herald restart herald-telegram.service --defer --checkpoint-workers`.
+The supervisor pauses launches and asks active Claude and Codex writers with
+saved sessions to finish or save a wait at a safe point. Other turns finish
+normally. Queued work and saved waits survive the reload. A forced restart can
+interrupt commands and leave partial edits.
+
+Without a scheduled retry, a worker reports its limit to the parent.
 A usage limit ends a turn at once, also while background commands of it still
-run; they are stopped, and the report names them. A session cannot move to
-another login. When a worker stops at a limit, its
+run; they are stopped, and the report names them. When a worker stops at a limit, its
 report ends with the step that goes on without it, if another login of the same
 provider has room:
 
@@ -277,5 +295,5 @@ Explicit selections, existing conversation bindings, switch permissions,
 cold-resume budgets and cooldowns still apply. Herald never switches providers to retry a failed worker. Set `engines.optimize_resets`
 to false for the previous fresh-account ordering. The settings under
 `engines.delegation` are `enabled`, `allow_writes`, `read_only_commands` and
-`max_workers` (default three). Disable writes for a read-only rollout. Drain work before
+`max_workers` (default zero). Disable writes for a read-only rollout. Drain work before
 disabling the supervisor.

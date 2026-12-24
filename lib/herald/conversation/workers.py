@@ -8,7 +8,8 @@ from pathlib import Path
 import threading
 import time
 
-from .. import activity, agents, capacity, config, db, devices, peers, think, waiting
+from .. import activity, admission, agents, capacity, config, db, devices, peers, think, waiting
+from .. import claude_accounts, codex_accounts
 from ..surfaces import Address
 from . import core
 from .working import AgentCard, Working
@@ -21,31 +22,46 @@ def overlaps(left, right):
     return a == b or a in b.parents or b in a.parents
 
 
+def blocked(con, job, why):
+    if job["blocked"] != why:
+        con.execute("UPDATE agent_jobs SET blocked=? WHERE id=?", (why, job["id"]))
+
+
 def claim(con, limit):
     """The singleton daemon owns all running rows. Never claim a write twice."""
     with con:
         con.execute("BEGIN IMMEDIATE")
         active = con.execute("SELECT * FROM agent_jobs WHERE state IN ('running','cancelling')").fetchall()
-        if len(active) >= limit:
+        if activity.restarting or activity.pending_restart() or (limit and len(active) >= limit):
             return
         # One that waits holds no slot, but its half-finished directory is still its own.
-        parked = con.execute("SELECT * FROM agent_jobs WHERE state='waiting'").fetchall()
+        parked = con.execute("""SELECT * FROM agent_jobs WHERE state='waiting'
+            OR (state='queued' AND attempt>0)""").fetchall()
         # Prefer topics with fewer occupied slots, then the least recently served.
         for job in con.execute("""WITH service AS (
                 SELECT topic, sum(state IN ('running','cancelling')) AS busy, max(started) AS last
                 FROM agent_jobs GROUP BY topic)
             SELECT j.* FROM agent_jobs j JOIN service USING(topic) WHERE state='queued'
             ORDER BY busy, last, created, j.rowid"""):
-            if job["writable"] and any(r["writable"] and overlaps(job["cwd"], r["cwd"]) for r in (*active, *parked)):
+            if job["writable"] and any(r["id"] != job["id"] and r["writable"] and overlaps(job["cwd"], r["cwd"])
+                                       for r in (*active, *parked)):
+                blocked(con, job, "another writer owns this directory")
                 continue
             lease = None
             if job["device"]:
                 lease, _ = devices.claim(job["device"], job["name"], exclusive=True,
                     by="agent-" + job["id"], hours=1 + (config.get("engines.think_timeout_seconds") or 7200)/3600)
                 if not lease:
+                    blocked(con, job, "waiting for " + job["device"])
                     continue
+            conflict = devices.reserve_projects(json.loads(job["policy"] or "{}").get("owns"), job["task_id"], job["name"])
+            if conflict:
+                if lease:
+                    devices.release(lease["id"])
+                blocked(con, job, conflict)
+                continue
             now = time.time()
-            con.execute("""UPDATE agent_jobs SET state='running',started=?,heartbeat=?,attempt=attempt+1
+            con.execute("""UPDATE agent_jobs SET state='running',blocked=NULL,retry_at=NULL,started=?,heartbeat=?,attempt=attempt+1
                            WHERE id=?""", (now, now, job["id"]))
             return dict(job, started=now, lease=lease)
 
@@ -79,6 +95,27 @@ def park(job, result):
     with db.session() as con:
         return bool(con.execute("""UPDATE agent_jobs SET state='waiting',report=?
             WHERE id=? AND state='running' AND session IS NOT NULL""", (result.text, job["id"])).rowcount)
+
+
+def wait_for_reset(key, report, *, fresh=False):
+    with db.session() as con:
+        row = con.execute("SELECT * FROM agent_jobs WHERE id=?", (key,)).fetchone()
+    if not row or not json.loads(row["policy"] or "{}").get("wait_reset"):
+        return False
+    at = capacity.verified_reset(row["engine"], row["model"], row["session"], fresh=fresh)
+    if not at:
+        return False
+    with db.session() as con:
+        return bool(con.execute("""UPDATE agent_jobs SET state='waiting',blocked='login at limit',
+            retry_at=?,report=? WHERE id=? AND state='running' AND suppressed=0""", (at, report, key)).rowcount)
+
+
+def due_resets(con, now):
+    with con:
+        con.execute("""UPDATE agent_jobs SET state='queued',retry_at=NULL,blocked=NULL,
+            steering=coalesce(steering,'')||? WHERE state='waiting' AND retry_at<=? AND suppressed=0""",
+            ("\nThe verified reset time passed. Inspect partial work and pending machine jobs "
+             "before continuing. No approvals carry over.", now))
 
 
 def recover(con):
@@ -122,6 +159,7 @@ def run(job):
     key = job["id"]
     view = None
     partial = []
+    fresh = False
     try:
         try:
             view = card_for(job)
@@ -158,7 +196,10 @@ def run(job):
         if job["writable"] and not config.get("engines.delegation.allow_writes", True):
             raise RuntimeError("Worker writes disabled before launch")
         ctx = dict(worker=key, readonly=not job["writable"])
-        if job["writable"] and job.get("address"):
+        policy = json.loads(job.get("policy") or "{}")
+        if policy.get("owns"):
+            rules += " The supervisor owns these resources for your assignment: " + json.dumps(policy["owns"])
+        if job["writable"] and job.get("address") and policy.get("peers") != "off":
             rules += " " + peers.GUIDE
         if job.get("job_machines") is not None:
             rules += " Allowed machines for queue submissions: " + job["job_machines"] + "."
@@ -195,12 +236,19 @@ def run(job):
         report = result.text if result.ok else "\n".join(filter(None, [result.error, result.text, *partial]))
         if state == "quota":
             report += "\n" + elsewhere(key)
+    except (claude_accounts.AccountError, codex_accounts.AccountError) as exc:
+        state, report = "failed", str(exc)
+        fresh = not job["session"] and not job["login"]
     except capacity.Exhausted as exc:
         state, report = "quota", str(exc) + "\n" + elsewhere(key)
     except Exception as exc:
         state, report = "failed", f"{type(exc).__name__}: {exc}\n" + "".join(partial)
     try:
+        if (state == "quota" or fresh) and wait_for_reset(key, report, fresh=fresh):
+            return
         finish(key, state, report or state)
+        if json.loads(job.get("policy") or "{}").get("owns"):
+            devices.release_holder("work-" + job["task_id"])
     finally:
         if job.get("lease"):
             devices.release(job["lease"]["id"])
@@ -261,6 +309,8 @@ class Supervisor:
         self.running = {}
         self.delivering = {}
         self.tick_at = 0
+        self.next_launch = 0
+        self.refresh_at = 0
 
     def tick(self, con):
         now = time.time()
@@ -273,6 +323,11 @@ class Supervisor:
                                 report=coalesce(report,'Worker exited without a report. Inspect partial work.')
                                 WHERE id=? AND finished IS NULL AND state IN ('running','cancelling')""", (now, key))
                     del group[key]
+        due_resets(con, now)
+        if now >= self.refresh_at:
+            devices.refresh_projects({r[0] for r in con.execute(
+                "SELECT task_id FROM agent_jobs WHERE finished IS NULL AND task_id IS NOT NULL")})
+            self.refresh_at = now + 30
         peers.dispatch(con, core.is_private)
         for r in con.execute("SELECT id,state,steering FROM agent_jobs WHERE state IN ('running','cancelling')"):
             key = "agent-" + r["id"]
@@ -285,9 +340,14 @@ class Supervisor:
             with con:
                 con.execute("UPDATE agent_jobs SET heartbeat=? WHERE state IN ('running','cancelling')", (now,))
             self.tick_at = now
-        limit = int(config.get("engines.delegation.max_workers", 3))
-        while (len(self.running) < limit and con.execute("SELECT 1 FROM agent_jobs WHERE state='queued' LIMIT 1").fetchone()
-               and (job := claim(con, limit))):
+        # Admit one launch at a time so new processes register in memory accounting.
+        limit = admission.limit()
+        if activity.restarting or activity.pending_restart():
+            return
+        if (now >= self.next_launch and (not limit or len(self.running) < limit)
+                and con.execute("SELECT 1 FROM agent_jobs WHERE state='queued' LIMIT 1").fetchone()
+                and not admission.pressure() and (job := claim(con, limit))):
+            self.next_launch = now + 2
             thread = self.running[job["id"]] = threading.Thread(target=run, args=(job,), daemon=True)
             thread.start()
 
