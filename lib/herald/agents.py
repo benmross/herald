@@ -36,13 +36,19 @@ def defaults(engine):
 def instruction():
     if not config.get("engines.delegation.enabled", True):
         return ""
+    preferred = config.get("engines.delegation.default_engine")
+    choice = (f"Default worker engine is {preferred}. Use --engine auto only when any enabled engine is suitable. "
+              if preferred else "Prefer --engine auto for interchangeable work. ")
+    guidance = config.get("engines.delegation.guidance")
+    if guidance:
+        choice += guidance.strip() + " "
     options = ", ".join(f"{e} {m or 'default'} {f}" for e in config.enabled_engines()
                         for m, f in [defaults(e)])
     slots = f"{admission.limit()} slots" if admission.limit() else "no fixed count, subject to available memory"
     return (f"\nManaged workers ({slots}, defaults: {options}). "
-            + peers.GUIDE + "For permitted independent work use herald agent start --name NAME --engine ENGINE "
-            "[--model ID --effort LEVEL] 'brief'. Prefer --engine auto for interchangeable work. "
-            "Use herald agent models for exact choices. Default read-only. For writes add --write --cwd DIR "
+            + peers.GUIDE + "For permitted independent work use herald agent start --name NAME [--engine ENGINE] "
+            "[--model ID --effort LEVEL] 'brief'. " + choice
+            + "Use herald agent models for exact choices. Default read-only. For writes add --write --cwd DIR "
             "with separate ownership. Limit queue access with --no-jobs or repeated --job-machine NAME. Engines' own subagent tools are off, so delegate only this way. "
             "For shared branches or deployments reserve repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV via "
             "herald devices claim --exclusive, or --owns on a writer. Queue unattended work with --long --wait-reset even when a login is near its limit. Use an explicit engine without --login, "
@@ -100,7 +106,7 @@ def resolve(engine, model, effort):
         if model or effort:
             raise ValueError("Select an engine for a specific model or effort")
         engine = select_engine()
-    engine = think.resolve_engine(engine)
+    engine = think.resolve_engine(engine or config.get("engines.delegation.default_engine"))
     default_model, default_effort = defaults(engine)
     model = model or default_model
     level = effort or default_effort
@@ -350,7 +356,7 @@ def register(sub):
     models = actions.add_parser("models", help="list enabled models and thinking levels")
     models.add_argument("--engine", choices=think.ENGINES)
     launch = actions.add_parser("start", help="queue a worker with the surfaces daemon and return immediately")
-    launch.add_argument("--engine", choices=[*think.ENGINES, "auto"], help="default is the configured engine")
+    launch.add_argument("--engine", choices=[*think.ENGINES, "auto"], help="defaults to engines.delegation.default_engine, then engines.default_engine")
     launch.add_argument("--name", required=True)
     launch.add_argument("--key", help="unique assignment within conversation, default turn/name")
     launch.add_argument("--model")

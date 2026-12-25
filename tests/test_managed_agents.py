@@ -56,6 +56,25 @@ class Managed(Fixture):
                 self.assertIn("verify it", call.call_args.args[0])
                 self.assertIn("first report", agents.operate(self.ctx, Args(operation="result", id=first))[0]["report"])
 
+    def test_worker_default_and_guidance_are_independent_of_topic_engine(self):
+        settings = {"engines.delegation.default_engine": "claude",
+                    "engines.delegation.guidance": "Use high for difficult reviews.",
+                    "engines.claude.default_subagent_model": "exact",
+                    "engines.claude.default_subagent_reasoning_effort": "high"}
+        with mock.patch.object(config, "get", side_effect=settings.get), \
+             mock.patch.object(config, "default_engine", return_value="codex"), \
+             mock.patch.object(agents, "select_engine", return_value="kiro"):
+            self.assertEqual(agents.resolve(None, None, None), ("claude", "exact", "high"))
+            self.assertEqual(agents.resolve("codex", None, None)[0], "codex")
+            self.assertEqual(agents.resolve("auto", None, None)[0], "kiro")
+            prompt = agents.instruction()
+            self.assertIn("Default worker engine is claude", prompt)
+            self.assertIn(settings["engines.delegation.guidance"], prompt)
+            self.assertNotIn("Prefer --engine auto", prompt)
+            settings.clear()
+            self.assertEqual(agents.resolve(None, None, None)[0], "codex")
+            self.assertIn("Prefer --engine auto", agents.instruction())
+
     def test_followup_survives_prompt_delivery(self):
         job = self.launch()["id"]
         agents.operate(self.ctx, Args(operation="followup", id=job, message="new scope"))

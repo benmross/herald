@@ -14,8 +14,13 @@ herald agent start --name second-review --engine auto --brief-file review.md
 herald agent yield 'Check both reviews against the diff and summarize confirmed findings.'
 ```
 
-Use the model IDs and levels listed by the installed provider. Omit the engine for the configured
-default. Choose auto when the assignment can run on any enabled provider.
+Use the model IDs and levels listed by the installed provider. Omitting the engine uses
+`engines.delegation.default_engine` when set, otherwise `engines.default_engine`.
+Set the worker default to an enabled engine name. An explicit engine or
+`--engine auto` takes precedence. Auto selects by available capacity.
+Use `engines.delegation.guidance` for plain text about which models and effort
+levels to choose. Sessions see this advice when delegating. Herald does not
+classify briefs or override explicit choices.
 For a specific model or effort select its engine. A worker inherits
 `engines.<engine>.default_subagent_model` and
 `default_subagent_reasoning_effort` when set, then the engine defaults. An
@@ -299,6 +304,6 @@ For another provider, start a worker there yourself if you may.
 Explicit selections, existing conversation bindings, switch permissions,
 cold-resume budgets and cooldowns still apply. Herald never switches providers to retry a failed worker. Set `engines.optimize_resets`
 to false for the previous fresh-account ordering. The settings under
-`engines.delegation` are `enabled`, `allow_writes`, `read_only_commands` and
+`engines.delegation` include `enabled`, `allow_writes`, `read_only_commands` and
 `max_workers` (default zero). Disable writes for a read-only rollout. Drain work before
 disabling the supervisor.
