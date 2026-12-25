@@ -105,7 +105,7 @@ machines. The policy follows the assignment. Workers may cancel only jobs
 linked to their own assignment. These checks cover the Herald queue.
 They do not restrict direct shell commands or SSH. For queued commands,
 `herald devices submit --mem GB` checks available memory before starting.
-This is a point-in-time estimate. It does not reserve RAM or enforce a
+Memory requested by running jobs counts as taken. Nothing enforces a
 runtime ceiling. A job requesting more than installed memory fails.
 
 Use `--device MACHINE` on a write assignment to queue behind an exclusive

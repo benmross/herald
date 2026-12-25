@@ -176,7 +176,7 @@ publish, enter credentials or push unrelated repositories without authorization.
 Commit project milestones. Before a VM, simulator, emulator, render or long
 build on any machine, run `herald devices`, then `herald devices claim` it and
 release the claim when done; stop what you started. Queue work that ends with
-`herald devices submit` instead; it outlives the turn and takes its turn there. Before cutting a release,
+`herald devices submit` instead, saying what it needs (`--mem`, `--no-gpu`); it outlives the turn and runs beside others that fit. Before cutting a release,
 publishing, or pushing a branch another session may also push, claim
 `repo:<project>/release` (or the branch) with `--exclusive`. Send a preview link only
 after `herald preview start` or `herald preview check` passes, and stop

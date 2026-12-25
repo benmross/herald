@@ -623,8 +623,16 @@ class Subagents(unittest.TestCase):
         self.assertEqual([e.kind for e in seen], ["tool", "agent_start", "agent_done", "tool_done"])
         self.assertEqual(seen[-2].text, "Report.")
 
+    def test_a_command_that_ends_while_the_model_works_is_no_wake(self):
+        task = [dict(type="system", subtype="task_started", task_id="x", task_type="local_bash", description="Check build"),
+                dict(type="system", subtype="task_notification", task_id="x", status="completed")]
+        said = dict(type="assistant", message={"content": []})
+        for before in ([], [dict(type="result", result="Waiting."), said]):
+            seen, _ = self.feed(*before, *task)
+            self.assertEqual([e for e in seen if e.kind == "wake"], [])
+
     def test_named_background_command_wakes_once_without_log_output(self):
-        seen, _ = self.feed(dict(type="system", subtype="task_started", task_id="x",
+        seen, _ = self.feed(dict(type="result", result="Waiting for the build."), dict(type="system", subtype="task_started", task_id="x",
                                  task_type="local_bash", description="Check build"),
                             dict(type="system", subtype="task_notification", task_id="x",
                                  status="completed", summary="private log line"))

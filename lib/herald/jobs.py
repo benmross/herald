@@ -1,4 +1,4 @@
-"""Jobs on a machine: commands that end, run one after another.
+"""Jobs on a machine: commands that end, run when there is room for them.
 
 A claim (devices.py) is for continuous use: a session says it is on a machine
 and lets go when it is done. A task that ends needs more. On the night of
@@ -6,7 +6,8 @@ and lets go when it is done. A task that ends needs more. On the night of
 shell scripts on one GPU machine, and sat in model turns to wait for each
 other. A job is that, once, for every machine in `devices.machines`:
 
-- It waits behind the machine's exclusive claims and every earlier job there,
+- It waits behind the machine's exclusive claims and until memory, cores and
+  the graphics card have room for it (jobqueue.py says when and in what order),
   and holds a claim of its own only while it runs.
 - It runs on the machine, detached, under a runner (`RUNNER`) that enforces the
   time limit and the stop rule itself. The end of a turn, a dropped connection
@@ -15,6 +16,12 @@ other. A job is that, once, for every machine in `devices.machines`:
   are stored here when it ends.
 - A machine that does not answer is waited for. Nothing is concluded from
   silence: a job ends only when the machine itself says how.
+
+A person comes first. While `devices.person` holds a machine, jobs there that
+use the graphics card are stopped and queued again, because a stopped process
+still holds the card's memory; the rest are paused where they stand. `follow`
+reads that from the claim on every look, so ending the claim, or letting it
+expire, puts everything back.
 
 The surfaces daemon is the only one that starts and follows jobs
 (conversation/waits.py). The CLI writes rows. A job is started at most once per
@@ -28,6 +35,7 @@ stop rule that does not work must not look like a free machine.
 """
 from __future__ import annotations
 
+import datetime as dt
 import importlib.util
 import json
 import math
@@ -38,10 +46,10 @@ import shlex
 import time
 import uuid
 
-from . import config, db, devices, private
+from . import config, db, devices, jobqueue, private
+from .jobqueue import ACTIVE
 
 ENDED = ("done", "failed", "timeout", "cancelled", "stopped", "lost")
-ACTIVE = ("starting", "running", "cancelling")
 BROKEN = 3             # broken answers of a check in a row before it counts
 STARTING_GRACE = 30    # seconds a started job may take to show its runner
 KEEP_DAYS = 30         # a finished job's directory stays this long on its machine
@@ -60,11 +68,18 @@ tree() {
   ps -eo pid=,ppid= | awk -v root="$1" '{kids[$2]=kids[$2]" "$1}
     function walk(p,  n,a,i){print p; n=split(kids[p],a," "); for(i=1;i<=n;i++) walk(a[i])} END{walk(root)}'
 }
+marked() {  # what left the tree still carries the name it was started with
+  if [ -d /proc/self ]; then grep -lsxz "HERALD_JOB_RUN=$d" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3
+  else ps -Eww -Axo pid=,command= 2>/dev/null | awk -v m="HERALD_JOB_RUN=$d" 'index($0, m) && !/awk -v m=/{print $1}'; fi
+}
+freeze() { all=$(tree "$job"); kill "-$1" -- "-$job" 2>/dev/null; kill "-$1" $all 2>/dev/null; }
 stop_all() {
   [ -n "$job" ] || return
   # Listed first: once a parent is gone its children are nobody's.
-  all=$(tree "$job")
+  all="$(tree "$job") $(marked)"
   kill -TERM -- "-$job" 2>/dev/null; kill -TERM $all 2>/dev/null
+  # A paused process takes the signal only once it goes on.
+  kill -CONT -- "-$job" 2>/dev/null; kill -CONT $all 2>/dev/null
   i=0; while [ $i -lt 50 ]; do
     left=; for p in $all; do kill -0 "$p" 2>/dev/null && left=1; done
     kill -0 -- "-$job" 2>/dev/null && left=1
@@ -90,16 +105,20 @@ if [ -f check ]; then
 fi
 [ -f cancel ] && finish cancelled -
 cwd=$(cat cwd); case $cwd in "~") cwd=$HOME;; "~/"*) cwd=$HOME/${cwd#"~/"};; esac
-SECONDS=0
+SECONDS=0; held=
 set -m
-( cd "${cwd:-$HOME}" && exec bash "$d/command" ) >> log 2>&1 < /dev/null &
+( export HERALD_JOB_RUN="$d"; cd "${cwd:-$HOME}" && exec bash "$d/command" ) >> log 2>&1 < /dev/null &
 job=$!
 set +m
 while kill -0 $job 2>/dev/null; do
   [ -f cancel ] && { stop_all; finish cancelled -; }
   [ $SECONDS -ge "$limit" ] && { stop_all; finish timeout -; }
   [ -f check ] && needed && { stop_all; finish needed -; }
-  sleep 1
+  if [ -f pause ]; then
+    [ -n "$held" ] || held=$SECONDS
+    freeze STOP; sleep 1; SECONDS=$held   # the time limit stands still too
+  elif [ -n "$held" ]; then held=; freeze CONT
+  else sleep 1; fi
 done
 wait $job; code=$?
 stop_all   # what it left running belongs to it, and the next job is waiting
@@ -124,6 +143,12 @@ report() {
   elif [ -f "$d/runner" ]; then echo "gone=1"; fi
   echo "tail="; tail -c "$BYTES" "$d/log" 2>/dev/null
 }
+"""
+
+#: How a running job is looked at: the look carries whether it is to stand still.
+LOOK = r"""
+if [ -n "$PAUSE" ]; then [ -d "$d" ] && : > "$d/pause"; else rm -f "$d/pause"; fi
+report
 """
 
 START = r"""
@@ -197,18 +222,31 @@ def guard(command: str, cwd: str | None = None) -> None:
 
 def submit(machine: str, name: str, command: str, *, ctx: dict | None = None, cwd: str | None = None,
            limit: int | None = None, check: str | None = None, again: bool = False, free_for: int = 0,
-           exclusive: bool = False, mem_gb: float | None = None, wake: str | None = None) -> dict:
-    """Queue a command for a machine. Returns the row. `wake` (what to do next,
-    or "") continues this conversation or worker when the job has ended."""
+           exclusive: bool = False, mem_gb: float | None = None, wake: str | None = None,
+           gpu_gb: float | None = None, cores: float | None = None, about: int | None = None,
+           any_order: bool = False, with_person: bool = False, once: bool = False) -> dict:
+    """Queue a command for a machine, or for the first free one of several
+    ("a,b"). Returns the row. `wake` (what to do next, or "") continues this
+    conversation or worker when the job has ended. `gpu_gb` is -1 for the whole
+    card, 0 for none and None if nobody said."""
     private.refuse("a machine job")
     ctx = ctx or {}
     if ctx.get("readonly"):
         raise ValueError("A read-only worker cannot run jobs")
-    spec = devices.machines().get(machine)
-    if spec is None:
-        raise ValueError(f"no machine called {machine}; see `herald devices`")
+    places = list(dict.fromkeys(m.strip() for m in machine.split(",") if m.strip()))
+    for place in places or [machine]:
+        if place not in devices.machines():
+            raise ValueError(f"no machine called {place}; see `herald devices`")
+    machine = places[0]
+    local = any(devices.machines()[m].get("local") for m in places)
     if mem_gb is not None and (not math.isfinite(mem_gb) or mem_gb <= 0):
         raise ValueError("--mem needs a positive finite number of GB")
+    if cores is not None and (not math.isfinite(cores) or cores <= 0):
+        raise ValueError("--cores needs a positive number")
+    if gpu_gb is not None and gpu_gb != -1 and (not math.isfinite(gpu_gb) or gpu_gb < 0):
+        raise ValueError("--gpu needs a number of GB, or nothing for the whole card")
+    if about is not None and about <= 0:
+        raise ValueError("--about must be positive")
     if not command.strip() or not name.strip():
         raise ValueError("a job needs a name and a command")
     if (again or free_for) and not check:
@@ -217,9 +255,9 @@ def submit(machine: str, name: str, command: str, *, ctx: dict | None = None, cw
         limit = int(float(config.get("devices.job_limit_hours", 4)) * 3600)
     if limit <= 0:
         raise ValueError("the time limit must be positive")
-    if cwd is None and spec.get("local"):
+    if cwd is None and local and len(places) == 1:
         cwd = os.getcwd()
-    guard(command, cwd if spec.get("local") else None)
+    guard(command, cwd if local else None)
     if check:
         guard(check)
     from . import waiting
@@ -227,12 +265,16 @@ def submit(machine: str, name: str, command: str, *, ctx: dict | None = None, cw
         waiting.owner(ctx)  # refuses before anything is queued
     row = dict(id=uuid.uuid4().hex[:8], machine=machine, name=name.strip(), command=command, cwd=cwd or "",
                limit_s=limit, check_cmd=check, again=int(again), free_for=int(free_for), exclusive=int(exclusive),
+               machines=json.dumps(places) if len(places) > 1 else None, gpu_gb=gpu_gb, cores=cores, about_s=about,
+               any_order=int(any_order), with_person=int(with_person), once=int(once),
                mem_gb=mem_gb, topic=ctx.get("topic"), holder=devices._holder(), created=time.time())
     with db.session() as con:
         if ctx.get("worker"):
             con.execute("BEGIN IMMEDIATE")
-            owner = worker_owner(con, ctx["worker"], machine)
+            for place in places:
+                owner = worker_owner(con, ctx["worker"], place)
             row.update(topic=owner["topic"], task_id=owner["task_id"])
+        row["about_s"] = about or jobqueue.learnt(con, row["name"])
         con.execute(f"INSERT INTO device_jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                     tuple(row.values()))
     if wake is not None:
@@ -253,7 +295,8 @@ def listing(machine: str | None = None, *, ended: int = 0) -> list[dict]:
     """Every job still to end, oldest first, after the last `ended` finished ones."""
     with db.session() as con:
         where, args = ("AND machine=?", (machine,)) if machine else ("", ())
-        live = con.execute(f"SELECT * FROM device_jobs WHERE finished IS NULL {where} ORDER BY created", args).fetchall()
+        live = [r for r in map(dict, con.execute("SELECT * FROM device_jobs WHERE finished IS NULL ORDER BY created"))
+                if machine is None or machine in jobqueue.candidates(r)]
         past = con.execute(f"SELECT * FROM device_jobs WHERE finished IS NOT NULL {where} "
                            "ORDER BY finished DESC LIMIT ?", (*args, ended)).fetchall()
     return [dict(r) for r in (*reversed(past), *live)]
@@ -280,8 +323,8 @@ def cancel(ident: str, *, ctx=None) -> dict:
                 raise ValueError("Workers can cancel only their own assignment's jobs")
         con.execute("UPDATE device_jobs SET state='cancelled',finished=?,note=NULL WHERE id=? AND state='queued'",
                     (time.time(), job["id"]))
-        con.execute("UPDATE device_jobs SET state='cancelling',next_at=0 WHERE id=? AND state IN ('starting','running')",
-                    (job["id"],))
+        con.execute("UPDATE device_jobs SET state='cancelling',yielded=NULL,next_at=0 WHERE id=? AND state IN (?,?,?)",
+                    (job["id"], *ACTIVE))
     return get(job["id"])
 
 
@@ -327,9 +370,21 @@ def _holder(job: dict) -> str:
 
 def _end(job: dict, state: str, found: dict, *, code=None, note=None, at: float | None = None) -> None:
     now = time.time()
+    if state == "cancelled" and job["state"] == "cancelling" and get(job["id"])["yielded"]:
+        if not job["once"]:
+            _again(job, found, "stopped for a person at the machine; runs again from its start")
+            return
+        state, note = "stopped", "a person needed the machine, and it was not to run twice"
     if _set(job, state=state, exit_code=code, finished=at or now, note=note, tail=found.get("tail", ""),
             log=found.get("log") or job["log"]):
         devices.release_holder(_holder(job))
+
+
+def _again(job: dict, found: dict, note: str, pause: float = 0) -> None:
+    """Back into the queue, with the age it had."""
+    _set(job, state="queued", started=None, free_since=None, yielded=None, mem_free=None,
+         next_at=time.time() + pause, tail=found.get("tail", ""), log=found.get("log") or job["log"], note=note)
+    devices.release_holder(_holder(job))
 
 
 def _away(job: dict, why: str) -> None:
@@ -339,7 +394,7 @@ def _away(job: dict, why: str) -> None:
          note=f"{job['machine']} is not answering: {why}")
 
 
-def _absorb(job: dict, found: dict) -> None:
+def _absorb(job: dict, found: dict, note: str | None = None) -> None:
     """What the machine says about the job it was given."""
     now = time.time()
     # Both ends are measured on the machine's clock and placed on this one.
@@ -353,9 +408,7 @@ def _absorb(job: dict, found: dict) -> None:
         if why == "exit":
             _end(job, "done" if code == "0" else "failed", found, code=int(code), at=at)
         elif why == "needed" and job["again"] and job["state"] != "cancelling":
-            _set(job, state="queued", started=None, free_since=None, next_at=now + 15, tail=found["tail"],
-                 log=found["log"], note="stopped because the machine was needed; runs again from its start")
-            devices.release_holder(_holder(job))
+            _again(job, found, "stopped because the machine was needed; runs again from its start", 15)
         elif why == "needed":
             _end(job, "stopped", found, note="the machine was needed", at=at)
         elif why == "check-broken":
@@ -375,20 +428,24 @@ def _absorb(job: dict, found: dict) -> None:
         pause = 2 if devices.machines().get(job["machine"], {}).get("local") else float(
             config.get("devices.job_poll_seconds", 10))
         _set(job, _from="starting", state="running")
-        _set(job, away_since=None, note=None, next_at=now + pause, tail=found["tail"], log=found["log"])
+        _set(job, away_since=None, note=note, next_at=now + pause, tail=found["tail"], log=found["log"])
 
 
-def _check_free(job: dict) -> bool:
+def _check_free(job: dict, machine: str) -> bool:
     """Whether a waiting job may begin under its stop rule."""
-    answer = devices.run(job["machine"], f"CHECK={shlex.quote(job['check_cmd'])}\n" + CHECK, timeout=25)
+    answer = devices.run(machine, f"CHECK={shlex.quote(job['check_cmd'])}\n" + CHECK, timeout=25)
     now = time.time()
     if not answer["reached"]:
-        _away(job, answer["error"])
+        if job["machines"]:
+            _hold_off(job, machine, f"not answering: {answer['error']}", 30)
+        else:
+            _away(job, answer["error"])
         return False
     found = _read(answer["out"])
     code = found.get("check")
     if code == "0":
-        _set(job, free_since=None, broken=0, away_since=None, next_at=now + 15, note="waiting: the machine is needed")
+        _set(job, free_since=None, broken=0, away_since=None)
+        _hold_off(job, machine, "waiting: the machine is needed", 15)
         return False
     if code != "1":
         job["broken"] = (job["broken"] or 0) + 1
@@ -406,47 +463,55 @@ def _check_free(job: dict) -> bool:
     return True
 
 
-def step(machine: str) -> None:
-    """One look at one machine: follow the job that is there, or begin the next."""
-    rows = listing(machine)
+def due() -> list[str]:
+    """The jobs on a machine that are to be looked at now."""
+    with db.session() as con:
+        return [r[0] for r in con.execute("SELECT id FROM device_jobs WHERE finished IS NULL AND state IN (?,?,?) "
+                                          "AND coalesce(next_at,0)<=?", (*ACTIVE, time.time()))]
+
+
+def waiting_machines() -> list[str]:
+    """The machines some queued job could run on."""
+    with db.session() as con:
+        rows = con.execute("SELECT DISTINCT state,machine,machines FROM device_jobs WHERE state='queued'").fetchall()
+    return sorted({m for r in rows for m in jobqueue.candidates(dict(r))})
+
+
+def tidy() -> None:
+    """Drop the claims of jobs that have ended, whatever interrupted their end."""
+    held = {c["by"] for c in devices.leases() if c["by"].startswith("job-")}
+    if held:
+        with db.session() as con:
+            over = [h for h in held if con.execute("SELECT 1 FROM device_jobs WHERE id=? AND finished IS NOT NULL",
+                                                   (h[4:],)).fetchone()]
+        if over:
+            devices.release_holder(*over)
+
+
+def _tell(job: dict, person: dict, text: str) -> None:
+    devices.alert_session(job["holder"] or "", f"person:{person['id']}:{job['id']}",
+                          f"[Herald device alert] A person has {job['machine']} now ({person['what']}). Your job "
+                          f"{job['name']} ({job['id']}) {text} You need not do anything.")
+
+
+def follow(ident: str) -> None:
+    """One look at one job that is on its machine."""
+    job = get(ident)
     now = time.time()
-    # Another job's process may still be there while this one is being stopped,
-    # so everything that is not merely waiting comes first.
-    job = next((r for r in rows if r["state"] in ACTIVE), None) or (rows[0] if rows else None)
-    if job is None or (job["next_at"] or 0) > now:
+    if job["state"] not in ACTIVE or (job["next_at"] or 0) > now or job["machine"] not in devices.machines():
         return
-    if machine not in devices.machines():
-        if job["state"] == "queued":
-            _end(job, "failed", {}, note=f"{machine} is no longer in devices.machines")
-        return
-    if job["state"] == "queued":
-        if job["check_cmd"] and not _check_free(job):
-            return
-        if job["mem_gb"] is not None:
-            sample = devices.probe(machine, devices.machines()[machine])
-            if not sample["reachable"]:
-                return _away(job, sample.get("error", "memory probe failed"))
-            try:
-                total = int(sample["mem_total_mb"]) / 1024
-                free = total - int(sample["mem_used_mb"]) / 1024
-            except (KeyError, TypeError, ValueError):
-                _end(job, "failed", {}, note="cannot verify available memory")
+    machine, note, pause = job["machine"], None, ""
+    person = None if job["with_person"] else devices.person_at(machine)
+    if person and job["state"] != "cancelling":
+        if jobqueue.card(job, devices.capacity(machine)):
+            if not _set(job, _from=job["state"], state="cancelling", yielded=1):
                 return
-            if total < job["mem_gb"]:
-                _end(job, "failed", {}, note=f"requested memory exceeds {total:.1f} GB installed")
-                return
-            if free < job["mem_gb"]:
-                _set(job, next_at=now + 15, note=f"waiting for {job['mem_gb']:g} GB, {free:.1f} GB available")
-                return
-        lease, conflicts = devices.claim(machine, job["name"], hours=job["limit_s"] / 3600 + 0.5,
-                                         exclusive=bool(job["exclusive"]), mem_gb=job["mem_gb"], by=_holder(job))
-        if not lease:
-            _set(job, next_at=now + 5, note="waiting behind a claim: " + "; ".join(c["what"] for c in conflicts)[:200])
-            return
-        # Saved before anything is sent: after a crash here the same start is sent again.
-        if not _set(job, _from="queued", state="starting", attempt=job["attempt"] + 1, launched=now, note=None):
-            devices.release(lease["id"])
-            return
+            _tell(job, person, "was stopped, as it uses the graphics card. " + (
+                "It was submitted with --once and will not run again." if job["once"]
+                else "It runs again from its start afterwards."))
+        else:
+            pause, note = "1", f"paused, a person has the machine: {person['what']}"
+            _tell(job, person, "is paused and goes on afterwards.")
     if job["state"] == "cancelling":
         body, extra = CANCEL, {}
     elif job["state"] == "starting":
@@ -454,7 +519,7 @@ def step(machine: str) -> None:
                                   CHECK=job["check_cmd"] or "", KEEP=KEEP_DAYS,
                                   LOCAL="1" if devices.machines()[machine].get("local") else "")
     else:
-        body, extra = "report", {}
+        body, extra = LOOK, {"PAUSE": pause}
     answer = devices.run(machine, _script(job, body, **extra), timeout=45)
     if not answer["reached"]:
         return _away(job, answer["error"])
@@ -463,13 +528,151 @@ def step(machine: str) -> None:
         return _away(job, "the answer was cut off")
     if job["state"] == "starting":
         job["launched"] = now
-    _absorb(job, found)
+    _absorb(job, found, note)
 
 
-def waiting_machines() -> list[str]:
+#: Machines of pooled jobs that did not answer or had no room, until when. Such
+#: a job must not wait for one of them while another is free.
+_quiet: dict[str, float] = {}
+
+
+def _hold_off(job: dict, machine: str, note: str, seconds: float) -> None:
+    if job["machines"]:
+        _quiet[machine] = time.time() + seconds
+        _set(job, _from="queued", note=f"{machine}: {note}")
+    else:
+        _set(job, _from="queued", next_at=time.time() + seconds, note=note)
+
+
+def _never(job: dict, machine: str, note: str) -> None:
+    """This machine can never run it."""
+    left = [m for m in jobqueue.candidates(job) if m != machine]
+    if left and job["machines"]:
+        _set(job, _from="queued", machines=json.dumps(left), machine=left[0])
+    else:
+        _end(job, "failed", {}, note=note)
+
+
+def _room(job: dict, machine: str, sample: dict, others: bool) -> bool:
+    """Whether what was just measured leaves room for it."""
+    cap, free, said = devices.capacity(machine), sample.get("mem_free"), job["mem_gb"]
+    need = jobqueue.memory(job)
+    if said is not None:
+        if free is None:
+            _never(job, machine, "cannot verify available memory")
+            return False
+        if cap["mem_gb"] < said:
+            _never(job, machine, f"requested memory exceeds {cap['mem_gb']:.1f} GB installed")
+            return False
+    # A job that named no need, and is alone, is not refused for a guess.
+    if free is not None and free < need and (said is not None or others):
+        _hold_off(job, machine, f"waiting for {need:g} GB, {free:.1f} GB available", 15)
+        return False
+    card = jobqueue.card(job, cap)
+    if not math.isinf(card) and card and cap.get("gpu_gb"):
+        if card > cap["gpu_gb"]:
+            _never(job, machine, f"requested card memory exceeds {cap['gpu_gb']:.1f} GB")
+            return False
+        if sample.get("gpu_free", card) < card:
+            _hold_off(job, machine, f"waiting for {card:g} GB of the graphics card, {sample['gpu_free']:.1f} GB available", 15)
+            return False
+    return True
+
+
+def admit(machine: str) -> None:
+    """Start every waiting job this machine has room for. One caller per machine
+    at a time; two machines may want the same pooled job, and one of them gets it."""
+    if machine not in devices.machines():
+        for job in listing(machine):
+            if job["state"] == "queued":
+                _never(job, machine, f"{machine} is no longer in devices.machines")
+        return
+    if _quiet.get(machine, 0) > time.time():
+        return
+    rows = listing(machine)
+    # A crash between a claim and its start leaves the claim of a queued job.
+    devices.release_holder(*(_holder(r) for r in rows if r["state"] == "queued"), machine=machine)
+    sample, tried = None, set()
+    while True:
+        rows = listing(machine)
+        order = jobqueue.plan(machine, rows, devices.leases(), devices.capacity(machine))
+        job = next((j for j, wait in order if wait is None and j["id"] not in tried
+                    and (j["next_at"] or 0) <= time.time()), None)
+        if job is None:
+            return
+        if sample is None:
+            sample = devices.room(machine)
+            if not sample["reachable"]:
+                why = sample.get("error", "it could not be measured")
+                return _hold_off(job, machine, f"not answering: {why}", 30) if job["machines"] else _away(job, why)
+            continue  # what it has may just have been learnt
+        tried.add(job["id"])
+        if job["check_cmd"] and not _check_free(job, machine):
+            continue
+        if not _room(job, machine, sample, any(r["state"] in ACTIVE and r["machine"] == machine for r in rows)):
+            continue
+        lease, conflicts = devices.claim(machine, job["name"], hours=job["limit_s"] / 3600 + 0.5,
+                                         exclusive=bool(job["exclusive"]), mem_gb=job["mem_gb"], by=_holder(job),
+                                         with_person=bool(job["with_person"]))
+        if not lease:
+            _hold_off(job, machine, "waiting behind a claim: " + "; ".join(c["what"] for c in conflicts)[:200], 2)
+            continue
+        # Saved before anything is sent: after a crash here the same start is sent again.
+        if not _set(job, _from="queued", state="starting", machine=machine, attempt=job["attempt"] + 1,
+                    launched=time.time(), next_at=0, note=None, mem_free=sample.get("mem_free")):
+            devices.release(lease["id"])
+
+
+def step(machine: str) -> None:
+    """One look at a machine and all it runs, in this thread."""
+    def look():
+        for ident in due():
+            if get(ident)["machine"] == machine:
+                follow(ident)
+    look()
+    admit(machine)
+    look()
+
+
+def give_to_person(machine: str, what: str, hours: float, keep=(), wait: float = 45) -> list[str]:
+    """Clear a machine for a person. Returns what became of its jobs."""
+    private.refuse("a machine claim")
+    if scope().get("readonly"):
+        raise ValueError("A read-only worker cannot clear a machine")
+    if machine not in devices.machines():
+        raise ValueError(f"no machine called {machine}; see `herald devices`")
+    if not math.isfinite(hours) or hours <= 0:
+        raise ValueError("--for must be positive")
+    keep = [get(k)["id"] for k in keep]
     with db.session() as con:
-        return [r[0] for r in con.execute("SELECT DISTINCT machine FROM device_jobs WHERE finished IS NULL "
-                                          "AND coalesce(next_at,0)<=?", (time.time(),))]
+        con.executemany("UPDATE device_jobs SET with_person=1 WHERE id=?", [(k,) for k in keep])
+    lease = devices.person(machine, what, hours)
+    for c in devices.leases():
+        if c["machine"] == machine and not c.get("person") and not c["by"].startswith("job-") and c["by"] != lease["by"]:
+            devices.alert_session(c["by"], f"person:{lease['id']}", f"[Herald device alert] A person has {machine} now "
+                                  f"({what}). You claimed it for: {c['what']}. Stop or pause what you run there until "
+                                  "`herald devices` no longer shows them.")
+    with db.session() as con:
+        con.execute("UPDATE device_jobs SET next_at=0 WHERE machine=? AND state IN (?,?,?)", (machine, *ACTIVE))
+    end = time.time() + wait
+    while True:
+        mine = [r for r in listing(machine) if r["state"] in ACTIVE and r["machine"] == machine]
+        late = [r for r in mine if not r["with_person"] and not (r["note"] or "").startswith("paused")]
+        if not late or time.time() >= end:
+            return [("STILL THERE  " if r in late else "") + line(r) for r in mine]
+        time.sleep(0.5)
+
+
+def person_left(machine: str) -> bool:
+    private.refuse("a machine claim")
+    if scope().get("readonly"):
+        raise ValueError("A read-only worker cannot release a machine")
+    lease = devices.person_at(machine)
+    if lease:
+        devices.release(lease["id"])
+        with db.session() as con:
+            con.execute("UPDATE device_jobs SET next_at=0 WHERE machine=? AND finished IS NULL AND note LIKE '%person%'", (machine,))
+    return bool(lease)
 
 
 # ---------------------------------------------------------------- display
@@ -481,16 +684,67 @@ def span(seconds) -> str:
     return f"{s // 60}m{s % 60:02d}s" if s < 3600 else f"{s // 3600}h{s % 3600 // 60:02d}m"
 
 
-def line(job: dict) -> str:
+def reasons(rows: list[dict]) -> dict[str, str]:
+    """Why each waiting job waits, and for about how long."""
+    said: dict[str, list[str]] = {}
+    held, now = devices.leases(), time.time()
+    for machine in sorted({m for r in rows if r["state"] == "queued" for m in jobqueue.candidates(r)}):
+        for job, wait in jobqueue.plan(machine, listing(machine), held, devices.capacity(machine), now):
+            text = wait.reason if wait else "starting"
+            if wait and wait.until is not None:
+                left = wait.until - now
+                text += f"; about {span(left)}" if left >= 1 else "; should end any moment"
+            said.setdefault(job["id"], []).append((f"{machine}: " if job["machines"] else "") + text)
+    return {ident: " | ".join(texts) for ident, texts in said.items()}
+
+
+def described(rows: list[dict]) -> list[str]:
+    why = reasons(rows)
+    return [line(r, why.get(r["id"])) for r in rows]
+
+
+def totals(days: int, now: float | None = None) -> list[str]:
+    """Hours waited and run, by the day a job was submitted, newest last."""
+    now = now or time.time()
+    with db.session() as con:
+        rows = con.execute("SELECT machine,created,started,finished FROM device_jobs WHERE created>=?",
+                           (now - (days + 1) * 86400,)).fetchall()
+    zone, found = config.tz(), {}
+    today = dt.datetime.fromtimestamp(now, zone).date()
+    for r in rows:
+        day = dt.datetime.fromtimestamp(r["created"], zone).date()
+        if (today - day).days < days:
+            end = r["finished"] or now
+            sums = found.setdefault((day, r["machine"]), [0, 0.0, 0.0])
+            sums[0] += 1
+            sums[1] += max(0, (r["started"] or end) - r["created"])
+            sums[2] += max(0, end - r["started"]) if r["started"] else 0
+    return [f"{'today' if day == today else f'{day:%a %d %b}'}  {machine}: {n} job{'s' if n != 1 else ''}, "
+            f"waited {span(waited)}, ran {span(ran)}" for (day, machine), (n, waited, ran) in sorted(found.items())]
+
+
+def needs(job: dict) -> str:
+    gpu = job["gpu_gb"]
+    return ", ".join(filter(None, (
+        f"{job['mem_gb']:g} GB" if job["mem_gb"] else None, f"{job['cores']:g} cores" if job["cores"] else None,
+        None if gpu is None else "no graphics card" if gpu == 0 else "the whole graphics card" if gpu < 0
+        else f"{gpu:g} GB of the graphics card", "alone" if job["exclusive"] else None,
+        f"about {span(job['about_s'])}" if job["about_s"] else None))) or "nothing said"
+
+
+def line(job: dict, why: str | None = None) -> str:
     end = job["finished"] or time.time()
     took = f", {span(end - job['started'])}" if job["started"] else ""
     code = f", exit {job['exit_code']}" if job["exit_code"] is not None else ""
-    note = f". {job['note']}" if job["note"] else ""
-    return f"{job['id']}  {job['machine']}  {job['name']}: {job['state']}{code}{took}{note}"
+    why = why or job["note"]
+    note = f". {why}" if why else ""
+    if job["state"] == "queued":
+        took = f" for {span(time.time() - job['created'])}"
+    return f"{job['id']}  {' or '.join(jobqueue.candidates(job))}  {job['name']}: {job['state']}{code}{took}{note}"
 
 
 def show(job: dict, lines: int = 30) -> str:
-    out = [line(job), "command: " + job["command"], f"limit {span(job['limit_s'])}"
+    out = [*described([job]), "needs: " + needs(job), "command: " + job["command"], f"limit {span(job['limit_s'])}"
            + (f", stops when `{job['check_cmd']}`" if job["check_cmd"] else "")
            + (", then runs again" if job["again"] else "")]
     if job["log"]:
@@ -513,17 +767,28 @@ def scope() -> dict:
 def register(dv_sub) -> None:
     """The job operations of `herald devices`."""
     s = dv_sub.add_parser("submit", help="queue a command that ends on a machine; it runs there on its own",
-        description="Queue a command that ends. It waits behind the machine's exclusive claims and earlier jobs, "
-        "runs there detached from this session, and holds a claim only while it runs. Needs the surfaces daemon. "
+        description="Queue a command that ends. It starts beside other jobs as soon as memory, cores and the "
+        "graphics card have room, short jobs first, so say what it needs. Jobs of one session keep their order unless "
+        "--any-order. It runs detached from this session and holds a claim only while it runs. Needs the surfaces daemon. "
         "The command passes the same guard as any other.")
-    s.add_argument("machine")
+    s.add_argument("machine", help="where; several as a,b take the first with room")
     s.add_argument("name", help="what it is, in a few words")
     s.add_argument("command", nargs="?", help="one shell command line, quoted; or use --file")
     s.add_argument("--file", help="a local bash script to run there instead")
     s.add_argument("--cwd", help="directory on that machine (default: here for this machine, home elsewhere)")
     s.add_argument("--limit", help="stop it after this long, e.g. 45m or 6h (default devices.job_limit_hours)")
-    s.add_argument("--exclusive", action="store_true", help="also wait for shared claims, and keep every other claim off")
-    s.add_argument("--mem", type=float, help="wait until this many GB are available before starting")
+    s.add_argument("--exclusive", action="store_true", help="run alone: wait for every job and shared claim, and keep others off. "
+                   "Only for measuring time or a person's use")
+    s.add_argument("--mem", type=float, help="GB of memory it needs at most (default devices.job_mem_gb)")
+    s.add_argument("--cores", type=float, help="processor cores it keeps busy (default devices.job_cores)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--gpu", type=float, nargs="?", const=-1.0, metavar="GB", help="it uses the graphics card: this much of its "
+                   "memory, or all of it. Assumed on a machine with a card unless --no-gpu")
+    g.add_argument("--no-gpu", action="store_true", help="it does not touch the graphics card, so it runs beside work that does")
+    s.add_argument("--about", metavar="TIME", help="how long it should take, e.g. 1m (default: learnt from earlier jobs of this name)")
+    s.add_argument("--any-order", action="store_true", help="it does not depend on this session's earlier jobs and may run beside them")
+    s.add_argument("--with-person", action="store_true", help="part of what the person at the machine is doing: it runs during `herald devices person`")
+    s.add_argument("--once", action="store_true", help="never start it a second time after it was stopped for a person")
     s.add_argument("--stop-when", dest="check", metavar="COMMAND", help="checked on that machine every second or two: exit 0 means the "
                    "machine is needed now, so the job stops or does not begin; 1 means free; anything else is a broken check")
     s.add_argument("--again", action="store_true", help="after --stop-when stopped it, run it again from its start later")
@@ -533,7 +798,16 @@ def register(dv_sub) -> None:
     j = dv_sub.add_parser("jobs", help="jobs waiting and running, and the last few that ended")
     j.add_argument("machine", nargs="?")
     j.add_argument("--all", action="store_true", help="the last 50 that ended instead of 5")
+    j.add_argument("--days", type=int, default=1, help="sums of waiting and running for this many days (default 1)")
     j.add_argument("--json", action="store_true")
+    h = dv_sub.add_parser("person", help="someone is using the machine now, such as in a headset: clear it for them",
+        description="Holds the machine for a person at once. Running jobs that use the graphics card stop and run again "
+        "afterwards; the others pause. Their sessions are told. Ends with --done or after --for.")
+    h.add_argument("machine")
+    h.add_argument("what", nargs="?", default="in use by a person", help="what they are doing")
+    h.add_argument("--for", dest="hours", default="3h", metavar="TIME", help="at most this long (default 3h)")
+    h.add_argument("--keep", action="append", default=[], metavar="JOB", help="a job they are using, which runs on (repeatable)")
+    h.add_argument("--done", action="store_true", help="they have finished: everything goes on")
     o = dv_sub.add_parser("job", help="one job, with the end of its log")
     o.add_argument("ident", help="its id, or its name for the newest with that name")
     o.add_argument("--lines", type=int, default=30)
@@ -542,22 +816,38 @@ def register(dv_sub) -> None:
 
 
 def command(args) -> int:
+    if args.op == "person":
+        if args.done:
+            print(f"{args.machine} is free again; its jobs go on" if person_left(args.machine) else f"nobody had {args.machine}")
+            return 0
+        rows = give_to_person(args.machine, args.what, duration(args.hours) / 3600, args.keep)
+        print("\n".join([f"{args.machine} is held: {args.what}. End it with `herald devices person {args.machine} --done`.", *rows]))
+        return 1 if any(r.startswith("STILL THERE") for r in rows) else 0
     if args.op == "submit":
         if bool(args.command) == bool(args.file):
             raise ValueError("give one quoted command line, or --file")
         text = args.command or pathlib.Path(args.file).read_text()
         job = submit(args.machine, args.name, text, ctx=scope(), cwd=args.cwd,
                      limit=duration(args.limit) if args.limit else None, check=args.check, again=args.again,
-                     free_for=duration(args.free_for), exclusive=args.exclusive, mem_gb=args.mem, wake=args.wake)
-        ahead = [r for r in listing(args.machine) if r["created"] < job["created"]]
-        print(f"queued {job['id']} on {job['machine']}"
-              + (f" behind {len(ahead)} earlier job(s)" if ahead else "")
+                     free_for=duration(args.free_for), exclusive=args.exclusive, mem_gb=args.mem, wake=args.wake,
+                     gpu_gb=0.0 if args.no_gpu else args.gpu, cores=args.cores, any_order=args.any_order,
+                     about=duration(args.about) if args.about else None, with_person=args.with_person, once=args.once)
+        why = reasons([job]).get(job["id"], "starting")
+        guess = job["gpu_gb"] is None and any(devices.capacity(m).get("gpu_gb") for m in jobqueue.candidates(job))
+        print(f"queued {job['id']} on {' or '.join(jobqueue.candidates(job))}"
+              + (f", {why}" if why != "starting" else "")
               + f". See `herald devices job {job['id']}`."
-              + (" It wakes you when it ends; do not poll it." if args.wake is not None else ""))
+              + (" It wakes you when it ends; do not poll it." if args.wake is not None else "")
+              + (" It counts as using the whole graphics card; say --no-gpu or --gpu GB if it does not." if guess else ""))
         return 0
     if args.op == "jobs":
         rows = listing(args.machine, ended=50 if args.all else 5)
-        print(json.dumps(rows, indent=1) if args.json else "\n".join(map(line, rows)) or "no jobs")
+        if args.json:
+            why = reasons(rows)
+            print(json.dumps([{**r, "waits_for": why.get(r["id"])} for r in rows], indent=1))
+        else:
+            sums = [t for t in totals(max(1, args.days)) if not args.machine or f"  {args.machine}:" in t]
+            print("\n".join(described(rows) + sums) or "no jobs")
         return 0
     if args.op == "job":
         print(show(get(args.ident), args.lines))

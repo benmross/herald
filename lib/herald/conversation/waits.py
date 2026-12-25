@@ -63,8 +63,10 @@ def deliver(state, rows) -> None:
             inbound = record(address, rows, generation) if root and target else None
             if inbound is None:
                 return
+            slept = think.asleep(key)
             if tgturns.attach(root, inbound.meta["turn_ids"]) and think.steer(key, inbound.text, target=target):
-                wakes.emit(core._live_turns.get(key), inbound.meta)
+                if slept:
+                    wakes.emit(core._live_turns.get(key), inbound.meta)
                 return
             # That turn was just closing. Nothing was told, so it is still to tell.
             with db.session() as con:
@@ -142,8 +144,11 @@ class Watcher:
         self.looking[key].start()
 
     def tick(self) -> None:
+        jobs.tidy()
+        for ident in jobs.due():
+            self._look("job:" + ident, jobs.follow, ident)
         for machine in jobs.waiting_machines():
-            self._look("machine:" + machine, jobs.step, machine)
+            self._look("machine:" + machine, jobs.admit, machine)
         with db.session() as con:
             waiting.settle(con)
             due = waiting.due(con)

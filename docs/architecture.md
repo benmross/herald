@@ -526,7 +526,7 @@ The job row remains pending until the reviewing parent's successful answer
 commits. Each provider keeps its own transport and account checks.
 
 The same daemon watches what needs no model (`conversation/waits.py`): commands
-queued for a machine (`jobs.py`), what a conversation or worker ended its turn to
+queued for a machine (`jobs.py`, and `jobqueue.py` for which may start), what a conversation or worker ended its turn to
 wait for (`waiting.py`), and unattended runs that stand idle (`longrun.py`). The
 CLI only writes rows and the daemon alone acts on them. A job runs under a small
 runner on its own machine, so neither the daemon nor a connection is part of it.

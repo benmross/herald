@@ -286,7 +286,10 @@ CREATE TABLE IF NOT EXISTS device_jobs (
     free_for INTEGER NOT NULL DEFAULT 0, exclusive INTEGER NOT NULL DEFAULT 0, mem_gb REAL,
     topic TEXT, holder TEXT, task_id TEXT, state TEXT NOT NULL DEFAULT 'queued', attempt INTEGER NOT NULL DEFAULT 0,
     created REAL NOT NULL, launched REAL, started REAL, finished REAL, exit_code INTEGER, tail TEXT, log TEXT,
-    note TEXT, next_at REAL, away_since REAL, free_since REAL, broken INTEGER NOT NULL DEFAULT 0
+    note TEXT, next_at REAL, away_since REAL, free_since REAL, broken INTEGER NOT NULL DEFAULT 0,
+    -- jobqueue.py. machines: JSON, where it may run if more than one. gpu_gb: null not said, 0 none, -1 the whole card.
+    machines TEXT, gpu_gb REAL, cores REAL, about_s INTEGER, any_order INTEGER, with_person INTEGER, once INTEGER,
+    yielded INTEGER, mem_free REAL
 );
 CREATE INDEX IF NOT EXISTS device_job_queue ON device_jobs(finished, machine, created);
 -- What a conversation or worker ended its turn to wait for (waiting.py).
@@ -636,6 +639,10 @@ def migrate_assignments(con):
     _add_column_if_missing(con, "agent_jobs", "outcome", "TEXT")
     _add_column_if_missing(con, "agent_jobs", "job_machines", "TEXT")
     _add_column_if_missing(con, "device_jobs", "task_id", "TEXT")
+    for col, typ in (("machines", "TEXT"), ("gpu_gb", "REAL"), ("cores", "REAL"), ("about_s", "INTEGER"),
+                     ("any_order", "INTEGER"), ("with_person", "INTEGER"), ("once", "INTEGER"),
+                     ("yielded", "INTEGER"), ("mem_free", "REAL")):
+        _add_column_if_missing(con, "device_jobs", col, typ)
     # Older daemons can still enqueue during a rolling upgrade.
     for job, topic, generation, key in con.execute(
             "SELECT id,topic,generation,assignment FROM agent_jobs WHERE task_id IS NULL ORDER BY created,rowid").fetchall():

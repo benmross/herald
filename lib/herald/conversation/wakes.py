@@ -1,4 +1,7 @@
-"""Timeline boundaries from the event that actually resumed work. Never include logs."""
+"""Timeline boundaries from the event that actually resumed work. Never include logs.
+
+Only for a session that had stopped. What reaches one that is working
+(`think.asleep` is False) is read in passing and gets no boundary."""
 from pathlib import Path
 
 

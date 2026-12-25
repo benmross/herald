@@ -66,6 +66,21 @@ there, runs it detached from your turn and claims the machine only meanwhile.
 `herald devices jobs`, `job <id>` and `cancel <id>` follow it. Never build
 locks, queues or `nohup` launchers of your own.
 
+Jobs run beside each other when they fit, so say what one needs, or it waits for
+nothing:
+
+```bash
+herald devices submit legion "compile" 'cd ~/p && make' --no-gpu --mem 3 --cores 8 --about 2m
+herald devices submit legion "scene test" './scene.sh' --gpu 3 --mem 6    # GB of card memory; --gpu alone takes it all
+herald devices submit legion,mini "unit tests" './test.sh' --no-gpu       # the first with room
+```
+
+On a machine with a graphics card a job that says neither counts as using all of
+it. Your own jobs run in the order you submitted them; add `--any-order` to one
+that does not depend on the earlier ones. Use `--exclusive` only to measure time.
+When the user is about to use a machine themselves, such as in a headset, run
+`herald devices person legion "in the headset"` first and `--done` afterwards.
+
 A refused claim names the holder: wait, share it without `--exclusive`, or ask.
 
 Claims also cover a project's releases and shared branches. On 3 December 2026

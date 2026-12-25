@@ -2207,9 +2207,12 @@ def cmd_devices(args) -> int:
                 print("\n" + extra)
             queue = jobs.listing()
             if queue:
-                print("\njobs\n" + "\n".join("  " + jobs.line(j) for j in queue))
+                print("\njobs\n" + "\n".join("  " + ln for ln in jobs.described(queue)))
+            sums = jobs.totals(1)
+            if sums:
+                print("\njob time\n" + "\n".join("  " + s for s in sums))
         return 0
-    if op in ("submit", "jobs", "job", "cancel"):
+    if op in ("submit", "jobs", "job", "cancel", "person"):
         try:
             return jobs.command(args)
         except (ValueError, OSError) as exc:

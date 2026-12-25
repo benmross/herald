@@ -31,6 +31,8 @@ releases it when done. Another session sees the claim in `herald devices` and
 either shares (non-exclusive claims stack) or waits. Every lease expires, so a
 session that dies does not hold a machine forever. A task that ends is a job
 instead (jobs.py): it waits its turn and holds a claim only while it runs.
+`person` is the one claim that asks nobody: someone is at the machine, and jobs
+stop or pause for them until it ends.
 
 GPU wedges. On 3 December 2026 the Legion ran out of memory with two EGL
 renders open and the NVIDIA driver wedged: one process sat in `drm_release`
@@ -138,6 +140,16 @@ ps -Aceo pcpu=,rss=,comm= -r | head -3 | awk '{c=$1;r=$2;$1="";$2="";sub(/^ +/,"
 """
 
 
+# Only what decides whether another job fits.
+ROOM_LINUX = r"""
+echo "cpus=$(nproc)"
+awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{printf "mem_used_mb=%d\nmem_total_mb=%d\n",(t-a)/1024,t/1024}' /proc/meminfo
+command -v nvidia-smi >/dev/null 2>&1 && echo "gpu=$(timeout 5 nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -1)"
+true
+"""
+ROOM_MACOS = "\n".join(MACOS_PROBE.strip().splitlines()[1:6])
+
+
 def machines() -> dict[str, dict]:
     """Configured machines, plus this one as "here" unless one is marked local."""
     found = dict((config.get("devices.machines", {}) or {}))
@@ -179,6 +191,55 @@ def probe(name: str, spec: dict, timeout: int = 8, script: str | None = None) ->
     info = _parse(r.stdout)
     info.update({"name": name, "reachable": True, **_meta(spec),
                  "probe_seconds": round((dt.datetime.now() - started).total_seconds(), 1)})
+    return info
+
+
+def _room_file() -> pathlib.Path:
+    return LEASES.with_name("device-capacity.json")
+
+
+def capacity(name: str) -> dict:
+    """What a machine has, as last measured: cpus, mem_gb and gpu_gb (0 without a
+    card Herald can read, unless `gpu_gb` is configured). Empty if never measured."""
+    try:
+        found = json.loads(_room_file().read_text()).get(name) or {}
+    except (OSError, ValueError):
+        found = {}
+    said = (machines().get(name) or {}).get("gpu_gb")
+    return {**found, "gpu_gb": said} if found and said is not None else found
+
+
+def room(name: str) -> dict:
+    """Measure a machine now. Adds mem_free and gpu_free, in GB, to a probe, and
+    remembers its size for `capacity`. The keys are absent if it did not say."""
+    spec = machines()[name]
+    info = probe(name, spec, script=ROOM_MACOS if spec.get("os") == "macos" else ROOM_LINUX)
+    if not info["reachable"]:
+        return info
+    cap: dict = {"gpu_gb": 0}
+    try:
+        cap["mem_gb"] = int(info["mem_total_mb"]) / 1024
+        info["mem_free"] = cap["mem_gb"] - int(info["mem_used_mb"]) / 1024
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        cap["cpus"] = int(info["cpus"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        used, total = (float(v) / 1024 for v in info["gpu"].split(",")[2:4])
+        cap["gpu_gb"], info["gpu_free"] = total, total - used
+    except (KeyError, IndexError, TypeError, ValueError):
+        cap["gpu_gb"] = capacity(name).get("gpu_gb", 0) if "gpu" in info else 0
+    with _locked():
+        try:
+            known = json.loads(_room_file().read_text())
+        except (OSError, ValueError):
+            known = {}
+        if known.get(name) != cap:
+            tmp = _room_file().with_suffix(".tmp")
+            tmp.write_text(json.dumps({**known, name: cap}, indent=1))
+            os.replace(tmp, _room_file())
     return info
 
 
@@ -270,13 +331,15 @@ def leases() -> list[dict]:
 
 
 def claim(machine: str, what: str, hours: float = 2.0, exclusive: bool = False,
-          mem_gb: float | None = None, by: str | None = None) -> tuple[dict | None, list[dict]]:
-    """Record a claim. Returns (lease, []) or (None, conflicting leases)."""
+          mem_gb: float | None = None, by: str | None = None,
+          with_person: bool = False) -> tuple[dict | None, list[dict]]:
+    """Record a claim. Returns (lease, []) or (None, conflicting leases).
+    `with_person`: it is part of what the person at the machine is doing."""
     if machine not in machines() and not machine.startswith("repo:"):
         raise KeyError(machine)
     with _locked():
         rows = _load()
-        mine = [r for r in rows if r["machine"] == machine]
+        mine = [r for r in rows if r["machine"] == machine and not (with_person and r.get("person"))]
         conflicts = [r for r in mine if r["exclusive"] or exclusive]
         if conflicts:
             return None, conflicts
@@ -287,6 +350,26 @@ def claim(machine: str, what: str, hours: float = 2.0, exclusive: bool = False,
         rows.append(lease)
         _save(rows)
         return lease, []
+
+
+def person(machine: str, what: str, hours: float) -> dict:
+    """Give a machine to a person now, whoever else has claimed it. jobs.follow
+    makes the running jobs yield for as long as this claim exists."""
+    if machine not in machines():
+        raise KeyError(machine)
+    with _locked():
+        rows = _load()
+        old = next((r for r in rows if r["machine"] == machine and r.get("person")), None)
+        lease = {"id": old["id"] if old else _secrets.token_hex(3), "machine": machine, "what": what,
+                 "exclusive": True, "person": True, "mem_gb": None, "by": _holder(),
+                 "started": old["started"] if old else _now().isoformat(timespec="seconds"),
+                 "expires": (_now() + dt.timedelta(hours=hours)).isoformat(timespec="seconds")}
+        _save([r for r in rows if r is not old] + [lease])
+        return lease
+
+
+def person_at(machine: str) -> dict | None:
+    return next((c for c in leases() if c["machine"] == machine and c.get("person")), None)
 
 
 def hold(machine: str, what: str, by: str, hours: float, *, exclusive: bool = False,
@@ -306,11 +389,13 @@ def hold(machine: str, what: str, by: str, hours: float, *, exclusive: bool = Fa
         _save(rows)
 
 
-def release_holder(by: str) -> None:
-    """Drop every claim one holder has."""
+def release_holder(*by: str, machine: str | None = None) -> None:
+    """Drop every claim these holders have, on one machine if given."""
     with _locked():
         rows = _load()
-        _save([r for r in rows if r["by"] != by])
+        keep = [r for r in rows if r["by"] not in by or machine not in (None, r["machine"])]
+        if len(keep) != len(rows):
+            _save(keep)
 
 
 def release(ident: str, *, requester=None) -> list[dict]:
@@ -652,7 +737,7 @@ def render(rows: list[dict]) -> str:
         if r.get("gpu_wedge"):
             lines += ["  " + ln for ln in describe(r["gpu_wedge"]).splitlines()]
         for lease in r["leases"]:
-            kind = "EXCLUSIVE" if lease["exclusive"] else "shared"
+            kind = "A PERSON IS HERE" if lease.get("person") else "EXCLUSIVE" if lease["exclusive"] else "shared"
             mem = f", ~{lease['mem_gb']:g} GB" if lease.get("mem_gb") else ""
             lines.append(f"  claimed ({kind}{mem}, {_age(lease['expires'])} left, id "
                          f"{lease['id']}): {lease['what']}  [{lease['by']}]")

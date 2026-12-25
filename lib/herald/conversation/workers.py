@@ -303,6 +303,7 @@ def deliver(state, rows):
             if not rows:
                 return
             text = reports(rows)
+            slept = not acquired and think.asleep(key)
             if not acquired:
                 target = think.steering_target(key)
                 if (not target or ts.get("agent_generation") != generation or core.is_private(key)
@@ -311,7 +312,7 @@ def deliver(state, rows):
             con.executemany("UPDATE agent_jobs SET offered=?,deliveries=deliveries+1 WHERE id=?",
                             [(time.time(), r["id"]) for r in rows])
         causes = list(wakes.reports(rows))
-        if not acquired:
+        if slept:
             wakes.emit(core._live_turns.get(key), {"causes": causes})
         if acquired and ts.get("agent_generation") == generation:
             core.handle(core.local_inbound(address, text, agent_generation=generation,

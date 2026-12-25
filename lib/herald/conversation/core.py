@@ -1807,6 +1807,7 @@ def _try_steer(inbound: Inbound, key: str, state: dict | None = None) -> bool:
             if meta.get("routed"):
                 tgturns.acknowledge(inbound)
             return False
+        slept = think.asleep(key)
         if not think.steer(key, message, **({"target": target} if media else {})):
             if root and identifiers:
                 tgturns.detach(identifiers)
@@ -1819,7 +1820,8 @@ def _try_steer(inbound: Inbound, key: str, state: dict | None = None) -> bool:
     snippet = think.current_progress(key)
     live = _live_turns.get(key)
     if live is not None:
-        wakes.emit(live, meta)
+        if slept:
+            wakes.emit(live, meta)
         live.release()  # the user is here now, so the turn is theirs too
     surface = surface_of(address)
     if live is not None:

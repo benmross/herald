@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 
-from herald import config, db, devices, jobs  # noqa: E402
+from herald import config, db, devices, jobqueue, jobs  # noqa: E402
 
 
 def alive(pid) -> bool:
@@ -41,6 +41,7 @@ class Fixture(unittest.TestCase):
 
         for p in (mock.patch.object(devices, "LEASES", self.tmp / "leases.json"),
                   mock.patch.object(devices, "LOCK", self.tmp / "leases.lock"),
+                  mock.patch.object(devices, "ALERTS", self.tmp / "alerts"),
                   mock.patch.object(devices, "machines", lambda: {"box": {"local": True}, "far": {"local": True}}),
                   mock.patch.object(devices, "run", run),
                   mock.patch.object(config, "DB_PATH", self.tmp / "facts.db"),
@@ -49,6 +50,7 @@ class Fixture(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self.kill_leftovers)
+        jobs._quiet.clear()
 
     def kill_leftovers(self):
         for runner in self.tmp.glob("herald-jobs/*/runner"):
@@ -109,7 +111,7 @@ class Running(Fixture):
         a = self.submit("a", "true")
         jobs.step("box")
         self.assertEqual(self.state(a), "queued")
-        self.assertIn("a person's VM", jobs.get(a["id"])["note"])
+        self.assertIn("a person's VM", jobs.described([jobs.get(a["id"])])[0])
         devices.release(lease["id"])
         devices.claim("box", "something light", by="session")
         self.until(self.ended(a))
@@ -177,6 +179,14 @@ class Stopping(Fixture):
         self.assertEqual(self.state(a), "cancelled")
         self.assertEqual([p for p in pids if alive(p)], [])
         self.assertEqual(devices.leases(), [])
+
+    def test_cancel_finds_what_left_the_tree(self):
+        a = self.submit("a", "(setsid sleep 60 & echo $! > child); sleep 60")
+        child = self.tmp / "child"
+        self.until(lambda: child.exists() and child.read_text().strip())
+        jobs.cancel(a["id"])
+        self.until(self.ended(a))
+        self.assertFalse(alive(child.read_text()))
 
     def test_a_cancelled_waiting_job_never_runs(self):
         a, b = self.submit("a", "sleep 1"), self.submit("b", "touch b-ran")
@@ -306,6 +316,179 @@ class Submitting(Fixture):
         for bad in ("", "soon", "5 apples"):
             with self.assertRaises(ValueError):
                 jobs.duration(bad)
+
+
+ROOMY = dict(reachable=True, cpus="8", mem_total_mb="16384", mem_used_mb="0", gpu="card, 0, 0, 6144, 40")
+
+
+class Room(Fixture):
+    """A machine of 8 cores, 16 GB and a 6 GB card."""
+
+    def setUp(self):
+        super().setUp()
+        self.sample = dict(ROOMY)
+        p = mock.patch.object(devices, "probe", lambda *a, **k: dict(self.sample))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def put(self, name, command="sleep 60", session=None, **kw):
+        """A job of a session of its own, unless one is named."""
+        kw.setdefault("gpu_gb", 0)
+        return self.submit(name, command, ctx={"topic": session or name}, **kw)
+
+    def running(self, *rows):
+        return [self.state(r) == "running" for r in rows]
+
+    def why(self, job):
+        return jobs.reasons([jobs.get(job["id"])])[job["id"]]
+
+    def older(self, job, seconds):
+        with db.session() as con:
+            con.execute("UPDATE device_jobs SET created=created-? WHERE id=?", (seconds, job["id"]))
+
+
+class SideBySide(Room):
+    def test_the_card_is_shared_only_as_far_as_it_goes(self):
+        world, build = self.put("world", gpu_gb=-1), self.put("build")
+        a, b, c = self.put("a", gpu_gb=3), self.put("b", gpu_gb=3), self.put("c", gpu_gb=1)
+        silent = self.put("silent", gpu_gb=None)
+        jobs.step("box")
+        self.assertEqual(self.running(world, build, a, silent), [True, True, False, False])
+        self.assertIn("behind world: both use the graphics card", self.why(a))
+        self.assertIn("both use the graphics card", jobs.show(jobs.get(a["id"])))
+        jobs.cancel(world["id"])
+        self.until(lambda: self.state(a) == "running")
+        self.assertEqual(self.running(b, c, silent), [True, False, False])
+        self.assertIn("needs 1 GB of the graphics card, 0.0 left", self.why(c))
+
+    def test_memory_promised_to_a_job_that_has_not_taken_it_yet_is_gone(self):
+        a, b = self.put("a", mem_gb=10), self.put("b", mem_gb=7)
+        jobs.step("box")
+        self.assertEqual(self.running(a, b), [True, False])
+        self.assertIn("needs 7 GB of memory, 6.0 left", self.why(b))
+
+    def test_cores(self):
+        a, b, c = self.put("a", cores=6), self.put("b", cores=4), self.put("c", cores=2)
+        jobs.step("box")
+        self.assertEqual(self.running(a, b, c), [True, False, True])
+
+    def test_one_session_keeps_its_order_unless_it_says_otherwise(self):
+        build, test = self.put("build", session="s"), self.put("test", session="s")
+        look = self.put("look", session="s", any_order=True)
+        jobs.step("box")
+        self.assertEqual(self.running(build, test, look), [True, False, True])
+        self.assertIn("same session", self.why(test))
+
+    def test_alone_means_alone(self):
+        a = self.put("a")
+        jobs.step("box")
+        clock = self.put("clock", exclusive=True)
+        jobs.step("box")
+        self.assertIn("behind a: it needs the machine to itself", self.why(clock))
+        jobs.cancel(a["id"])
+        self.until(lambda: self.state(clock) == "running")
+        b = self.put("b")
+        jobs.step("box")
+        self.assertEqual(self.state(b), "queued")
+
+    def test_a_short_one_passes_a_long_one_and_age_counts(self):
+        blocker = self.put("blocker", exclusive=True)
+        jobs.step("box")
+        long, short = self.put("long", about=3600), self.put("short", about=30)
+        self.older(long, 60)
+        order = lambda: [j["name"] for j, _ in jobqueue.plan("box", jobs.listing(), [], {})]  # noqa: E731
+        self.assertEqual(order(), ["short", "long"])
+        self.older(long, 3600 * 9)
+        self.assertEqual(order(), ["long", "short"])
+        jobs.cancel(blocker["id"])
+
+    def test_a_job_that_has_waited_long_is_not_passed_for_ever(self):
+        a = self.put("a", about=100)
+        jobs.step("box")
+        clock = self.put("clock", exclusive=True)
+        self.older(clock, 3000)
+        quick, slow = self.put("quick", about=20), self.put("slow", about=500)
+        jobs.step("box")
+        self.assertEqual(self.running(a, clock, quick, slow), [True, False, True, False])
+        self.assertIn("clock has waited longer", self.why(slow))
+
+    def test_length_is_learnt(self):
+        a = self.put("build", "sleep 1")
+        self.until(self.ended(a))
+        self.assertIsNone(a["about_s"])
+        self.assertLessEqual(self.put("build", "true")["about_s"], 3)
+
+    def test_the_first_machine_with_room_takes_it_and_only_one(self):
+        self.put("a", exclusive=True)
+        jobs.step("box")
+        b = self.put("b", "echo x >> ran", machine="box,far")
+        jobs.step("box")
+        self.assertEqual(self.state(b), "queued")
+        self.until(self.ended(b), machine="far")
+        jobs.step("box")
+        self.assertEqual((jobs.get(b["id"])["machine"], (self.tmp / "ran").read_text()), ("far", "x\n"))
+
+    def test_a_pool_goes_on_without_a_machine_that_is_away_or_too_small(self):
+        b = self.put("b", "true", machine="box,far")
+        self.sample = {"reachable": False, "error": "asleep"}
+        jobs.step("box")
+        self.sample = dict(ROOMY)
+        jobs.step("far")
+        self.assertNotEqual(self.state(b), "queued")
+        jobs._quiet.clear()
+        big = self.put("big", "true", machine="box,far", mem_gb=20)
+        jobs.step("box")
+        self.assertEqual((self.state(big), jobqueue.candidates(jobs.get(big["id"]))), ("queued", ["far"]))
+        self.until(self.ended(b, big), machine="far")
+        self.assertEqual(self.state(big), "failed")
+
+    def test_a_claim_outlives_no_job(self):
+        a = self.put("a", "true")
+        self.until(self.ended(a))
+        devices.hold("box", "a", "job-" + a["id"], 5)
+        jobs.tidy()
+        self.assertEqual(devices.leases(), [])
+
+    def test_time_sums(self):
+        a = self.put("a", "sleep 1")
+        self.until(self.ended(a))
+        self.older(a, 0)
+        self.assertRegex(jobs.totals(1)[0], r"^today  box: 1 job, waited \d+s, ran [12]s")
+
+
+class APerson(Room):
+    def test_the_card_is_cleared_the_rest_pauses_and_all_comes_back(self):
+        world = self.put("world", "echo w >> world; sleep 4", gpu_gb=-1)
+        count = self.put("count", "for i in $(seq 40); do echo $i > n; sleep 0.1; done", limit=8)
+        mine = self.put("mine", with_person=True)
+        self.until(lambda: self.running(world, count, mine) == [True] * 3 and (self.tmp / "n").exists())
+        with mock.patch.object(devices, "alert_session") as told:
+            jobs.give_to_person("box", "in the headset", 1, wait=0)
+            self.until(lambda: self.state(world) == "queued" and "paused" in (jobs.get(count["id"])["note"] or ""))
+        self.assertEqual(len({c.args[1] for c in told.call_args_list}), 2)
+        time.sleep(1.5)
+        before = (self.tmp / "n").read_text()
+        time.sleep(1)
+        self.assertEqual((self.tmp / "n").read_text(), before)
+        self.assertIn("in the headset", self.why(world))
+        jobs.step("box")
+        self.assertEqual(self.running(world, count, mine), [False, True, True])
+        self.assertTrue(jobs.person_left("box"))
+        self.until(self.ended(world, count), seconds=30)
+        self.assertEqual((self.state(world), self.state(count)), ("done", "done"))
+        self.assertEqual((self.tmp / "world").read_text(), "w\nw\n")
+
+    def test_cancel_and_once_are_final(self):
+        a, b = self.put("a", gpu_gb=2), self.put("b", gpu_gb=2, once=True)
+        c = self.put("c")
+        self.until(lambda: self.running(a, b, c) == [True] * 3)
+        jobs.give_to_person("box", "here", 1, wait=0)
+        jobs.follow(c["id"])
+        jobs.cancel(a["id"])
+        jobs.cancel(c["id"])  # paused, and still it ends at once
+        self.until(self.ended(a, b, c))
+        self.assertEqual([self.state(j) for j in (a, b, c)], ["cancelled", "stopped", "cancelled"])
+        self.assertEqual([c["what"] for c in devices.leases()], ["here"])
 
 
 @unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(

@@ -890,9 +890,37 @@ herald devices job <id>        # its end, exit code, duration and the end of its
 herald devices cancel <id>     # a waiting one, or a running one with all it started
 ```
 
-Jobs of one machine run one at a time, in the order they were submitted, behind
-its exclusive claims. A job holds a claim only while it runs: a shared one, or
-with `--exclusive` one that also waits for shared claims. The surfaces daemon
+Jobs run side by side as far as the machine has room (`lib/herald/jobqueue.py`),
+so a job says what it needs:
+
+| Option | Meaning | Not given |
+|---|---|---|
+| `--mem GB` | memory it takes at most | `devices.job_mem_gb` (2) |
+| `--cores N` | cores it keeps busy | `devices.job_cores` (2) |
+| `--gpu [GB]`, `--no-gpu` | card memory, or the whole card; or none | the whole card, on a machine with one |
+| `--about TIME` | expected length | learnt from the last five of that name, else 10 minutes |
+| `--exclusive` | runs alone, for measuring time | shared |
+| `--any-order` | independent of this session's earlier jobs | one session's jobs keep their order and do not overlap |
+
+Memory that a running job asked for counts as taken from its start. Short jobs
+go first. A job that has waited for its own length, and at least
+`devices.job_patience_minutes`, comes before them, and nothing starts that would
+make it wait longer. `submit legion,mini ...` takes the first machine with room;
+the command must work on each. `herald devices jobs` says why each job waits, for
+about how long, and the time jobs waited and ran today (`--days 7` for more).
+
+`herald devices person <machine> "in the headset"` clears a machine for someone
+who is using it. Jobs that use the graphics card stop, because a paused process
+keeps the card's memory, and run again from their start afterwards; a job that
+must not be repeated is submitted with `--once` and ends as `stopped`. Other jobs
+pause where they stand and their time limit with them. Nothing else starts. The
+sessions concerned are told. What the person is using runs on if it was submitted
+with `--with-person` or is named with `--keep <job>`. It ends with `--done`, or
+after `--for` (3 hours unless given), and everything goes on by itself. Processes
+that were not started as jobs are not touched.
+
+A job holds a claim only while it runs: a shared one, or with `--exclusive` one
+that also waits for shared claims. The surfaces daemon
 starts and follows jobs, but a job depends on neither the daemon nor the
 session that submitted it: it runs under its own small runner on its machine (a
 `herald-job-<id>-<attempt>` user unit where systemd lingers, a session of its
@@ -914,8 +942,9 @@ The states are `queued`, `starting`, `running`, `cancelling`, and the ends `done
 machine restarted or the runner was killed, so nobody knows. A machine that does
 not answer changes no state; the job says since when and is looked at again. Its
 directory on the machine, `~/.local/state/herald-jobs/<id>-<attempt>`, holds the
-full log for 30 days. Without systemd (macOS) a process that a job deliberately
-detaches into a session of its own after its parent ended is not found by cancel.
+full log for 30 days. Cancel also finds what a job detached, by its unit or, where
+there is none, by the `HERALD_JOB_RUN` it inherited. macOS hides that variable for
+Apple's own binaries, so a detached one of those can survive.
 
 `herald preview start <dir|port> --name <name>` serves a directory (a transient
 `herald-preview-<name>` user unit) or exposes a local port with

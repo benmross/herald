@@ -760,6 +760,24 @@ def steer(key: str, text: str, *, target=None) -> bool:
         return True
 
 
+def _asleep(state: dict, key: str | None, now: bool) -> None:
+    """The model has ended its turn while its process waits for work it started
+    (True), or it has said or done something again (False)."""
+    if state.get("asleep", False) == now:
+        return
+    state["asleep"] = now
+    with _active_lock:
+        if key and _active.get(key) is not None:
+            _active[key]["asleep"] = now
+
+
+def asleep(key: str) -> bool:
+    """Whether the live run under `key` has stopped and only waits. Something
+    delivered to it then wakes it; delivered while it works it is just read."""
+    with _active_lock:
+        return bool((_active.get(key) or {}).get("asleep"))
+
+
 def current_progress(key: str) -> str:
     """Whatever `_tool_summary` last reported for the live run under `key`,
     or "" if there is none -- so a caller telling the user their steer landed can
@@ -1221,7 +1239,9 @@ def _handle_stream_line(line: str, state: dict, on_progress,
             report = f"{status}: {report}" if report else status
         task = candidate.get("task_id") or tid
         command = state.get("background_commands", {}).pop(task, None)
-        if command and on_progress:
+        # Every shell command is a task here, so its end alone is no news. It
+        # woke the session only if the model had stopped and was waiting.
+        if command and on_progress and state.get("asleep"):
             on_progress(Progress("wake", f"{status.capitalize() or 'Finished'}: {command[:140]}"))
         _agent_finished(state, on_progress, tid, report)
         return
@@ -1333,6 +1353,7 @@ def _handle_stream_line(line: str, state: dict, on_progress,
             return
         state["answered"] = True
         state["payload"] = candidate
+        _asleep(state, active_key, True)
         # Only if something actually elapsed. `result` normally lands in the
         # same millisecond as the final `assistant` event, which already closed
         # that think; the guard exists for a run that ends without one.
@@ -1341,6 +1362,7 @@ def _handle_stream_line(line: str, state: dict, on_progress,
         return
 
     if kind_top == "assistant":
+        _asleep(state, active_key, False)
         message = candidate.get("message") or {}
         # Claude appends a synthetic zero-usage assistant error at quota.
         # Only an actual prompt can replace the last measured context size.
