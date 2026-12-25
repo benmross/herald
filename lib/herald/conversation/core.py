@@ -53,7 +53,8 @@ from .commands import (COMMANDS, DEBUG_COMMANDS, EFFORT_COMMANDS, ENGINE_COMMAND
                        ENGINE_COMMANDS_PASSED, HELP_COMMANDS, MODEL_COMMANDS, OBLIGATION_COMMANDS,
                        PROMPT_COMMANDS, command_menu, command_word, interactive_tools,
                        unknown_command)
-from .prompts import (DOCUMENT_PREAMBLE, PREAMBLE, PRIVATE_PREAMBLE, VOICE_REPLY, attachment_request,
+from . import topics, wakes
+from .prompts import (DOCUMENT_PREAMBLE, PREAMBLE, PRIVATE_PREAMBLE, attachment_request,
                       preamble, private_on, replied_to, sent_at_line)
 from . import silence
 from .working import AgentCard, Working
@@ -81,7 +82,7 @@ GENERAL_IDLE_ROTATE_HOURS = 5
 IDLE_ROTATE_DAYS = 90      # only to avoid resuming something an engine may have pruned
 MAX_TURNS = 250            # safety valve; compaction does the real work
 
-__all__ = ["AgentCard", "Working", "PREAMBLE", "PRIVATE_PREAMBLE", "DOCUMENT_PREAMBLE", "VOICE_REPLY",
+__all__ = ["AgentCard", "Working", "PREAMBLE", "PRIVATE_PREAMBLE", "DOCUMENT_PREAMBLE",
            "command_word", "command_menu", "unknown_command", "interactive_tools", "replied_to"]
 
 # --------------------------------------------------------------------------
@@ -482,8 +483,6 @@ def prepare_attachments(inbound: Inbound, folder: pathlib.Path | None = None) ->
     surface = surface_of(inbound.address)
     paths = []
     for attachment in inbound.attachments:
-        if attachment.kind not in ("photo", "document"):
-            continue
         got = surface.fetch(attachment, folder or config.LEDGER / INBOX)
         if got is None:
             return None
@@ -781,10 +780,6 @@ def handle(inbound: Inbound, state: dict) -> None:
     text = (inbound.text or "").strip()
     surface = surface_of(address)
 
-    if inbound.audio:
-        send(address, VOICE_REPLY)
-        return
-
     attachments = prepare_attachments(inbound, inbox)
     if attachments is None:
         send(address, "That file wouldn't download - too big, or the app "
@@ -1010,7 +1005,7 @@ def handle(inbound: Inbound, state: dict) -> None:
         lead = (preamble(surface, True) + "\nThe user sent a file with this message. It is "
                 "held in memory for this session and is not archived.\n"
                 if pv else preamble(surface, document=True))
-        body = f"{moved}\n---\n\n" + attachment_request(attachments, text, inbound)
+        body = f"{moved}\n---\n\n" + attachment_request(attachments, text, inbound, private=pv is not None)
         label = "telegram:document"
         print(f"→ {len(attachments)} file(s) [{key}] (private)" if pv else
               f"→ {len(attachments)} file(s) {attachment.name} [{key}]")
@@ -1030,6 +1025,13 @@ def handle(inbound: Inbound, state: dict) -> None:
     if cmd in PROMPT_COMMANDS:
         body += "\n\n" + PROMPT_COMMANDS[cmd]
 
+    sources = [Address.from_dict(meta["routed"])] if meta.get("routed") else []
+    if pv is None and not is_private(key):
+        notes = meta.get("topic_notes") or topics.mail(key)
+        if notes:
+            meta["topic_notes"] = notes
+            body += agents.peers.render(notes)
+
     if meta.get('recover'):
         body = ('The bridge was interrupted during this request. Continue the saved native '
                 'conversation and finish the authorized work. Inspect what already happened; '
@@ -1039,6 +1041,8 @@ def handle(inbound: Inbound, state: dict) -> None:
             follow = followup if isinstance(followup, Inbound) else inbound_from_payload(followup)
             if follow is None:
                 continue
+            if follow.meta.get("routed"):
+                sources.append(Address.from_dict(follow.meta["routed"]))
             paths = prepare_attachments(follow, None)
             if paths is None:
                 raise RuntimeError('Could not restore an attached steering message')
@@ -1072,6 +1076,10 @@ def handle(inbound: Inbound, state: dict) -> None:
     frozen = meta.get('model_snapshot') or {}
     model = frozen.get('model', ts.get("model") or config.get(f"engines.{engine}.model"))
     effort = frozen.get('effort', ts.get("effort"))
+    audio = ()
+    if inbound.audio and engine == "codex" and model == "gpt-6.3-astra":
+        audio = tuple(str(p) for p, a in zip(attachments, inbound.attachments) if a.sound)
+        body += "\nListen to the native audio inputs accompanying this message."
     journal_root = None
 
     if (pv is None and engine == 'claude' and resume and not reason
@@ -1131,6 +1139,9 @@ def handle(inbound: Inbound, state: dict) -> None:
             tgturns.supersede_paused(key)
             journal_root = tgturns.begin(inbound, key, dict(ts, engine=engine, model=model,
                 effort=effort if effort is not None else config.get(f'engines.{engine}.effort')))
+            if meta.get("topic_notes"):
+                with db.session() as con:
+                    agents.peers.offered(con, meta["topic_notes"])
             working.journal_root = journal_root
             with _journal_lock:
                 _running_turns[key] = journal_root
@@ -1164,7 +1175,7 @@ def handle(inbound: Inbound, state: dict) -> None:
                     if journal_root and tgturns.get(journal_root)['status'] == 'done':
                         return think.Result(ok=False, engine=engine, cancelled=True, session_id=resume_id)
                 return think.think(
-                    prompt, label=label, model=model, cwd=config.ROOT, resume=resume_id,
+                    prompt, label=label, **({"audio_paths": audio} if audio else {}), model=model, cwd=config.ROOT, resume=resume_id,
                     engine=engine, effort=effort, codex_transport="app-server",
                     permission_mode=None, allowed_tools=interactive_tools(engine),
                     append_system_prompt=system_card,
@@ -1185,11 +1196,13 @@ def handle(inbound: Inbound, state: dict) -> None:
         posted: list = [*inbound.message_ids, *notices]
         with Working(address, surface=surface, private=pv is not None, turn=turn_id,
                      hold=bool(meta.get("agent_generation"))) as working:
+            working.routes = sources
             _live_turns[key] = working
             working.emit("turn.started", by=[] if meta.get("herald_input") else list(inbound.message_ids), engine=engine, model=model,
                          effort=effort if effort is not None else config.get(f'engines.{engine}.effort'),
                          account=None if pv is not None or not surface.capabilities.events
                          else _account_label(ts, engine))
+            wakes.emit(working, meta)
             result = attempt(working, bool(reason), resume)
             took = working.elapsed
             silent, overruled = silence.verdict(journal_root, inbound, result)
@@ -1215,6 +1228,7 @@ def handle(inbound: Inbound, state: dict) -> None:
             ts["handoff_from"] = resume
             ts.pop("handoff_after_new", None)
             with Working(address, surface=surface, private=pv is not None, turn=turn_id) as working:
+                working.routes = sources
                 _live_turns[key] = working
                 result = attempt(working, True, None)
             if result.ok:
@@ -1312,6 +1326,9 @@ def handle(inbound: Inbound, state: dict) -> None:
                            turns=ts.get("turns", 0))
         if _live_turns.get(key) is working:
             _live_turns.pop(key, None)
+        if sources and pv is None:
+            topics.report(address, state, sources, result)
+            meta["result_sent"] = True
         _turn_done(address, working.turn, result, working=working, answer=answer_ids,
                    took=took, model=getattr(result, "model", None) or model, silent=silent if result.ok else None)
 
@@ -1412,7 +1429,7 @@ def _question_answer(row: dict, inbound: Inbound, state: dict) -> None:
         text += (f"\nConsent receipt: {row['approval_id']}. "
                  "This grants only the described action; mandatory tool approvals still apply.")
     # herald_input: Herald wrote this, so no surface shows it as the owner's.
-    followup = local_inbound(address, text, herald_input=True)
+    followup = local_inbound(address, text, herald_input=True, question_answer=True)
     followup.ref = MessageRef(address, row["message_id"])
     followup.uid = inbound.uid
     key = followup.key
@@ -1537,7 +1554,7 @@ def _is_stop_command(inbound: Inbound) -> bool:
     return inbound.kind == "message" and command_word(inbound.text) == "/stop"
 
 
-def _handle_stop(inbound: Inbound, key: str, state: dict | None = None) -> None:
+def _handle_stop(inbound: Inbound, key: str, state: dict | None = None) -> str | None:
     """Interrupt whatever this topic's turn is doing, right now.
 
     Deliberately does not go through `handle()` or `_lock_for(key)` -- a turn
@@ -1567,11 +1584,14 @@ def _handle_stop(inbound: Inbound, key: str, state: dict | None = None) -> None:
     if think.cancel(key) or stopped_workers:
         send(address, ("*Stopped. Workers and waits won’t resume automatically.*" if stopped_workers else "*Stopped.*") + left)
         print(f"[{key}] stopped on request")
+        return "Stopped." + left
     elif resuming:
         send(address, "*Cancelled. I won't continue that when the limit resets.*" + left)
         print(f"[{key}] pending continuation cancelled")
+        return "Cancelled the pending continuation." + left
     else:
         send(address, "*Nothing running here.*" + left)
+        return "Nothing running." + left
 
 
 def _handle_usage(inbound: Inbound, key: str, state: dict) -> None:
@@ -1744,7 +1764,7 @@ def _try_steer(inbound: Inbound, key: str, state: dict | None = None) -> bool:
             or not state or state.get('threads', {}).get(key, {}).get('session_id') != meta['approval_session']):
         return False
     if inbound.audio:
-        return False
+        return False  # Audio requires turn/start, never a text-only steer.
     media = inbound.media
     text = (inbound.text or "").strip()
     if (not text and not media) or command_word(text):
@@ -1773,22 +1793,33 @@ def _try_steer(inbound: Inbound, key: str, state: dict | None = None) -> bool:
                 "this private session and are not archived.\n" if pv else preamble(surface_of(address), document=True))
         message = (lead + "\nThis is a steering update to the active request. "
                    "Read the attached files and incorporate the update before finishing.\n\n---\n\n" +
-                   attachment_request(paths, text, inbound))
+                   attachment_request(paths, text, inbound, private=pv is not None))
     else:
         message = f"{sent_at_line(inbound)}{text}"
     with _journal_lock:
         root = _running_turns.get(key)
+        if meta.get("routed"):
+            if not root or is_private(key) or key not in _live_turns:
+                return False
+            meta["turn_ids"] = [tgturns.receive(inbound, key)]
         identifiers = meta.get('turn_ids', [])
         if root and identifiers and not tgturns.attach(root, identifiers):
+            if meta.get("routed"):
+                tgturns.acknowledge(inbound)
             return False
         if not think.steer(key, message, **({"target": target} if media else {})):
             if root and identifiers:
                 tgturns.detach(identifiers)
+                if meta.get("routed"):
+                    tgturns.acknowledge(inbound)
             return False
+        if meta.get("routed"):
+            _live_turns[key].routes.append(Address.from_dict(meta["routed"]))
 
     snippet = think.current_progress(key)
     live = _live_turns.get(key)
     if live is not None:
+        wakes.emit(live, meta)
         live.release()  # the user is here now, so the turn is theirs too
     surface = surface_of(address)
     if live is not None:
@@ -2125,6 +2156,10 @@ def _dispatch(inbound: Inbound, state: dict) -> None:
     try:
         if inbound.owner and inbound.kind == "message":
             _observe(inbound, state)
+            if command_word(inbound.text) == "/topic":
+                topics.handle(inbound, state)
+                _checkpoint(state)
+                return
             if (key not in _private and key not in _ingress_private and not inbound.meta.get('limit_resume')
                     and not _is_stop_command(inbound)):
                 # Cancel at ingress, before waiting on a topic lock or quota
@@ -2143,7 +2178,9 @@ def _dispatch(inbound: Inbound, state: dict) -> None:
                 emit(inbound.address, "request.resolved", None,
                      message=cb.ref.id if cb.ref else None, data=cb.data,
                      answer=(cb.extra or {}).get("label"))
-            if data.startswith("limit:"):
+            if data.startswith(("topic:", "skiptopic:")):
+                topics.handle(inbound, state)
+            elif data.startswith("limit:"):
                 limits._handle_limit_callback(inbound, state)
             elif data.startswith(questions.CALLBACK + ":"):
                 _handle_question_callback(inbound, state)

@@ -42,6 +42,16 @@ class Attachments(unittest.TestCase):
         return harness.inbound({'update_id':17,'message':{'message_id':17,'chat':{'id':base.CHAT,'type':'supergroup'},
                 'message_thread_id':base.TOPIC,'from':{'id':sender},'date':1700000000,**extra}})
 
+    def test_voice_audio_and_video_are_downloadable(self):
+        for kind in ("voice", "audio", "video", "video_note"):
+            event = self.update(**{kind: {"file_id": kind}})
+            self.assertTrue(event.media)
+            self.assertEqual(event.audio, kind in ("voice", "audio"))
+            paths = self.tg.prepare_attachments(event)
+            self.assertEqual(len(paths), 1)
+            self.assertTrue(paths[0].suffix)
+            self.assertEqual(self.downloads[-1][0], kind)
+
     def test_photo_caption_and_largest_image_reach_active_turn(self):
         update=self.update(caption='Fix what this screenshot shows',photo=[{'file_id':'small','file_size':1},{'file_id':'large','file_size':20}])
         self.assertTrue(self.tg._try_steer(update,base.KEY,self.state))

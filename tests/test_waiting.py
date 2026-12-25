@@ -137,6 +137,8 @@ class Waking(Fixture):
         with self.con:
             self.con.execute("UPDATE device_jobs SET state='failed',finished=1,exit_code=9,tail='no light' WHERE id=?", (job["id"],))
         self.tick()
+        causes = [e.data["text"] for e in self.fake.events if e.type == "wake"]
+        self.assertEqual(causes, ["Failed (exit 9): bake on here"])
         for part in ('"exit_code": 9', "no light", "look at the picture"):
             self.assertIn(part, self.thinks[0]["prompt"])
 
@@ -258,6 +260,8 @@ class WholeWay(Fixture):
             watcher.tick()
             time.sleep(.1)
         self.assertEqual(len(self.thinks), 1)
+        causes = [e.data["text"] for e in self.fake.events if e.type == "wake"]
+        self.assertEqual(causes, ["Failed (exit 3): bake on here"])
         for part in ('"exit_code": 3', "half lit", "look at it"):
             self.assertIn(part, self.thinks[0]["prompt"])
         for _ in range(5):
@@ -298,6 +302,8 @@ class AWorker(Fixture):
         job = workers.claim(self.con, 1)
         self.assertEqual(job["id"], ident)
         workers.run(job)
+        causes = [e.data for e in self.fake.events if e.type == "wake"]
+        self.assertEqual(causes, [dict(parent="managed-" + ident, text="Found: Log match in log")])
         self.assertEqual(self.thinks[0]["resume"], "child")
         self.assertIn("found: DONE 5", self.thinks[0]["prompt"])
         self.assertEqual(self.rows()[0]["state"], "done")

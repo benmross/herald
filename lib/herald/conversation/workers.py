@@ -11,7 +11,7 @@ import time
 from .. import activity, admission, agents, capacity, config, db, devices, peers, think, waiting
 from .. import claude_accounts, codex_accounts
 from ..surfaces import Address
-from . import core
+from . import core, wakes
 from .working import AgentCard, Working
 
 log = logging.getLogger(__name__)
@@ -226,7 +226,16 @@ def run(job):
                 rules += (" Resume your existing session. Check what already happened before repeating work. "
                           "This follow-up supersedes prior instructions only within your original scope. "
                           "Previous approvals do not carry over.")
+            if view and job.get("attempt") and not core.is_private(job["topic"]):
+                with db.session() as con:
+                    received = con.execute("SELECT * FROM waits WHERE worker=? AND turn=? ORDER BY fired",
+                                           (key, f"worker:{job['attempt']}")).fetchall()
+                    causes = list(wakes.waits(con, received))
+                for cause in causes or [{"text": "Worker resumed after a usage limit"}]:
+                    view.emit("wake", parent="managed-" + key, **cause)
             result = think.think(rules + notes + "\nAssignment\n" + job["brief"] + (row["steering"] or ""),
+                **({"audio_paths": tuple(agents.attachment_paths(policy["audio"]))}
+                   if policy.get("audio") and not job["session"] else {}),
                 label="agent:" + key, engine=job["engine"], model=job["model"], effort=job["effort"],
                 cwd=job["cwd"], resume=job["session"], codex_transport="app-server", cancel_key="agent-" + key, tool_detail=view is not None and view.shows_tool_calls,
                 permission_mode=None if job["writable"] else "plan", on_progress=progress, **account)
@@ -301,9 +310,12 @@ def deliver(state, rows):
                     return
             con.executemany("UPDATE agent_jobs SET offered=?,deliveries=deliveries+1 WHERE id=?",
                             [(time.time(), r["id"]) for r in rows])
+        causes = list(wakes.reports(rows))
+        if not acquired:
+            wakes.emit(core._live_turns.get(key), {"causes": causes})
         if acquired and ts.get("agent_generation") == generation:
             core.handle(core.local_inbound(address, text, agent_generation=generation,
-                                           reports=[r["id"] for r in rows]), state)
+                                           causes=causes, reports=[r["id"] for r in rows]), state)
             core._checkpoint(state)
     finally:
         if acquired:

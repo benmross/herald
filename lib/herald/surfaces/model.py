@@ -101,6 +101,16 @@ class Attachment:
     mime: str | None = None
     size: int | None = None
 
+    @property
+    def sound(self):
+        return (self.kind in ("audio", "voice") or (self.mime or "").startswith("audio/")
+                or self.name.lower().endswith((".wav", ".ogg", ".oga", ".opus", ".mp3", ".aac", ".m4a", ".flac", ".aiff")))
+
+    @property
+    def movie(self):
+        return (self.kind in ("video", "video_note") or (self.mime or "").startswith("video/")
+                or self.name.lower().endswith((".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v")))
+
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
 
@@ -209,11 +219,11 @@ class Inbound:
 
     @property
     def media(self) -> bool:
-        return any(a.kind in ("photo", "document") for a in self.attachments)
+        return bool(self.attachments)
 
     @property
     def audio(self) -> bool:
-        return any(a.kind in ("voice", "audio", "video_note") for a in self.attachments)
+        return any(a.sound for a in self.attachments)
 
     def to_dict(self) -> dict:
         def plain(value):
@@ -398,6 +408,7 @@ class Capabilities:
 #:                     (what it was doing)
 #:   request           message (id), kind (question|approval|choice), prompt, options [{text, data}]
 #:   request.resolved  message (id), data, answer (the tapped label, when known)
+#:   wake              text, optional agent (report source), parent (worker resumed)
 #:   notice            kind (model|session|limit|account|provider|resume), text
 #:   turn.ended        state (ok|cancelled|failed), answer (message ids of the reply),
 #:                     segment (the answer's text segment, or None), ms, cost_usd, model,
@@ -415,7 +426,7 @@ class Capabilities:
 #: narration messages and a reply, as it always has.
 EVENTS = ("turn.started", "text", "tool.started", "tool.finished", "thinking", "agent.started",
           "agent.thinking", "agent.finished", "input.received", "input.steered", "request", "request.resolved",
-          "notice", "turn.ended", "files", "todos")
+          "notice", "wake", "turn.ended", "files", "todos")
 
 
 @dataclass

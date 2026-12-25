@@ -159,9 +159,11 @@ class AppServerTests(unittest.TestCase):
     def test_late_rejected_steer_runs_on_same_thread_without_dropping_first_reply(self):
         def progress(event):
             if event.kind=='tool':self.assertTrue(think.steer('app-test','Late follow-up.'))
-        result=self.run_server('late',on_progress=progress)
+        result=self.run_server('late',on_progress=progress,audio_paths=('/tmp/a.ogg',))
         turns=[r for r in self.requests() if r.get('method')=='turn/start']
         self.assertEqual(len(turns),2)
+        self.assertEqual(turns[0]['params']['input'][1], dict(type='localAudio', path='/tmp/a.ogg'))
+        self.assertEqual(len(turns[1]['params']['input']), 1)
         self.assertEqual(turns[1]['params']['input'][0]['text'],'Late follow-up.')
         self.assertEqual(result[1]['result'],'First reply.\n\nLate follow-up.')
         self.assertEqual(result[1]['usage']['input_tokens'],20)

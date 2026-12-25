@@ -52,7 +52,7 @@ NAME = "app"
 DEFAULT_DATA = pathlib.Path.home() / ".local/share/herald/apple-chat"
 MAX_TEXT = 60000
 SOCKET = "control.sock"
-RPC_OPS = ("send", "edit", "delete", "clear_buttons", "set_buttons", "send_file", "progress")
+RPC_OPS = ("topic", "send", "edit", "delete", "clear_buttons", "set_buttons", "send_file", "progress")
 
 
 def setting(name: str, default=None):
@@ -368,6 +368,12 @@ class AppSurface(Surface):
         if op not in RPC_OPS:
             raise SurfaceError(f"unknown op {op}")
         refs = lambda rs: [r.to_dict() for r in rs or [] if r]  # noqa: E731
+        if op == "topic":
+            from ...conversation import topics
+            try:
+                return topics.rpc(**args)
+            except ValueError as exc:
+                raise SurfaceError(str(exc)) from exc
         if op == "send":
             return refs(self.send(Address.from_dict(args["address"]), Outbound.from_dict(args["out"])))
         if op == "send_file":
@@ -757,7 +763,7 @@ class AppSurface(Surface):
             for fid in m.get("files") or []:
                 meta = store.file_meta(fid) or {}
                 attachments.append(Attachment(meta.get("name") or "file", fid,
-                                              "photo" if meta.get("kind") == "photo" else "document",
+                                              meta.get("kind") if meta.get("kind") in ("photo", "audio", "video") else "document",
                                               meta.get("mime"), meta.get("size")))
         reply = None
         if first.get("reply_to"):

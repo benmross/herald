@@ -849,7 +849,25 @@ it cannot jump into a replacement run. Private attachments stay in the private
 scratch directory. If that private session has ended, Herald asks for a resend
 rather than archiving them into an ordinary conversation. Replies that target
 another session retain their normal routing, and commands retain their normal
-handling. Voice and audio support is unchanged.
+handling.
+
+Voice and audio attachments wait for the next turn so Codex gpt-6.3-astra
+can receive the original files as local audio. Videos travel as file paths.
+Set `engines.delegation.astra_media` to true to authorize a topic without
+native media support to use a read-only Astra worker for attachments.
+Private conversations never delegate. Dictation stays on the device.
+
+## Other topics
+
+Use `/topic list` to see nonprivate topics in this chat and `/topic show 7`
+to inspect one. A single-word name also works. `/topic note 7 message`
+leaves a visible note for the next turn, even after a restart. Notes have
+no authority and cannot wake a conversation. Use `/topic run 7 request`
+to start an idle conversation and receive its reply here. Only
+`/topic steer 7 update` and `/topic stop 7` interrupt a running turn.
+Other controls include `/topic new 7`, `/topic model 7 engine/model` and
+`/topic effort 7 high`. A control proposed by a session needs a matching
+owner tap within ten minutes. A restart expires those buttons.
 
 ## Machines and previews
 

@@ -14,7 +14,7 @@ import uuid
 
 from .. import activity, db, jobs, longrun, tgturns, think, waiting
 from ..surfaces import Address
-from . import core
+from . import core, wakes
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +33,7 @@ def record(address, rows, generation):
                                (inbound.uid, r["id"])).rowcount:
                 con.rollback()
                 return None
+        inbound.meta["causes"] = list(wakes.waits(con, rows))
         inbound.meta["turn_ids"] = [tgturns.receive_in(con, inbound, address.key)]
     return inbound
 
@@ -63,6 +64,7 @@ def deliver(state, rows) -> None:
             if inbound is None:
                 return
             if tgturns.attach(root, inbound.meta["turn_ids"]) and think.steer(key, inbound.text, target=target):
+                wakes.emit(core._live_turns.get(key), inbound.meta)
                 return
             # That turn was just closing. Nothing was told, so it is still to tell.
             with db.session() as con:
@@ -77,7 +79,9 @@ def resume_worker(con, rows) -> None:
     """A parked worker goes back into the queue with what it waited for."""
     if con.execute("UPDATE agent_jobs SET state='queued',steering=coalesce(steering,'')||? WHERE id=? AND state='waiting' AND retry_at IS NULL",
                    ("\n" + waiting.message(rows), rows[0]["worker"])).rowcount:
-        con.executemany("UPDATE waits SET state='delivered' WHERE id=?", [(r["id"],) for r in rows])
+        con.executemany("""UPDATE waits SET state='delivered',
+            turn=(SELECT 'worker:' || attempt FROM agent_jobs WHERE id=waits.worker)
+            WHERE id=?""", [(r["id"],) for r in rows])
 
 
 def look_after(state, topic: str) -> None:

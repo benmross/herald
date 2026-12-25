@@ -1202,6 +1202,10 @@ def _handle_stream_line(line: str, state: dict, on_progress,
         return
 
     if kind_top == "system" and candidate.get("subtype") == "task_started":
+        if candidate.get("task_type") == "local_bash":
+            task = candidate.get("task_id") or candidate.get("tool_use_id")
+            if task:
+                state.setdefault("background_commands", {})[task] = candidate.get("description") or "Background command"
         if candidate.get("task_type") == "local_agent":
             _agent_started(state, on_progress, candidate.get("tool_use_id") or "",
                            candidate.get("description") or "")
@@ -1215,6 +1219,10 @@ def _handle_stream_line(line: str, state: dict, on_progress,
         report = candidate.get("summary") or ""
         if status and status != "completed":
             report = f"{status}: {report}" if report else status
+        task = candidate.get("task_id") or tid
+        command = state.get("background_commands", {}).pop(task, None)
+        if command and on_progress:
+            on_progress(Progress("wake", f"{status.capitalize() or 'Finished'}: {command[:140]}"))
         _agent_finished(state, on_progress, tid, report)
         return
 
@@ -2114,7 +2122,7 @@ def _run_codex(prompt: str, *, model: str | None, effort: str | None, cwd: Path,
             schema_file.unlink(missing_ok=True)
 
 
-def _run_codex_app_server(prompt: str, *, model: str | None, effort: str | None, cwd: Path,
+def _run_codex_app_server(prompt: str, *, audio_paths=(), model: str | None, effort: str | None, cwd: Path,
                           timeout: int, idle_timeout: int,
                           append_system_prompt: str | None, json_schema: dict | None,
                           resume: str | None, permission_mode: str,
@@ -2180,11 +2188,12 @@ def _run_codex_app_server(prompt: str, *, model: str | None, effort: str | None,
         requests[next_id] = (method, texts)
         send({"id": next_id, "method": method, "params": params})
 
-    def start_turn(texts: list[str]) -> None:
+    def start_turn(texts: list[str], audio=()) -> None:
         nonlocal completed, turn_id
         completed, turn_id = False, None
         state["payload"], state["last_text"] = None, ""
         params = {"threadId": thread_id, "input": [{"type": "text", "text": t} for t in texts]}
+        params["input"].extend({"type": "localAudio", "path": str(path)} for path in audio)
         if model:
             params["model"] = model
         if effort:
@@ -2318,7 +2327,7 @@ def _run_codex_app_server(prompt: str, *, model: str | None, effort: str | None,
                         fail("Codex app-server did not return a thread ID")
                         continue
                     feed("thread.started", thread_id=thread_id)
-                    start_turn([prompt])
+                    start_turn([prompt], audio_paths)
                 elif operation == "turn/start":
                     turn_id = (result.get("turn") or {}).get("id") or turn_id
                     if submitted is not None:
@@ -3208,7 +3217,7 @@ def think(prompt: str, *, label: str,
           cancel_key: str | None = None,
           on_progress=None,
           engine: str | None = None, effort: str | None = None,
-          codex_transport: str = "exec",
+          codex_transport: str = "exec", audio_paths: tuple[str, ...] = (),
           private: Path | str | None = None, lean: bool = False,
           claude_account: str | None = None,
           claude_account_preference: dict | None = None,
@@ -3296,7 +3305,7 @@ def think(prompt: str, *, label: str,
                          permission_mode=permission_mode, add_dirs=add_dirs,
                          cancel_key=cancel_key, on_progress=on_progress,
                          engine=engine, effort=effort,
-                         codex_transport=codex_transport)
+                         codex_transport=codex_transport, audio_paths=audio_paths)
         finally:
             _private.scratch = None
     _private.topic = cancel_key
@@ -3320,6 +3329,8 @@ def think(prompt: str, *, label: str,
               normalize_effort(effort) or normalize_effort(config.get(f"{block}.effort")))
     if model is None:
         model = config.get(f"{block}.model")
+    if audio_paths and (engine != "codex" or model != "gpt-6.3-astra" or codex_transport != "app-server"):
+        raise ValueError("Audio input requires Codex app-server with gpt-6.3-astra")
     # Who decides what a Claude session may do without asking. Since 4 Oct 2026
     # this is Herald's `safety.engine_mode`, per surface: "auto" keeps Claude's
     # own classifier on top of Herald's guard; "herald" makes the guard
@@ -3386,6 +3397,7 @@ def think(prompt: str, *, label: str,
                         resume=resume_id, permission_mode=permission_mode, add_dirs=add_dirs,
                         on_progress=account_progress if account else on_progress,
                         cancel_key=cancel_key, timing=timing,
+                        **({"audio_paths": audio_paths} if audio_paths else {}),
                         **({"lean": True} if lean else {}))
                 if account and isinstance(result[1], dict) and result[1].get('session_id'):
                     codex_accounts.bind(result[1]['session_id'], account)

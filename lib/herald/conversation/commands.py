@@ -33,6 +33,7 @@ MENU = (("new", "Fresh conversation that sees the last few messages"), ("stop", 
         ("private", "Private conversation, nothing saved"),
         ("help", "How to use these commands"))
 FULL_MENU = (*MENU,
+             ("topic", "Inspect, message or control another topic"),
              ("resume", "Restart a Claude session by name, or continue a saved one"),
              ("app", "Continue this conversation in the Claude app"),
              ("update", "Update Herald to the latest release"),
@@ -97,7 +98,7 @@ Verify the installed version after success, record the outcome in the ledger,
 and tell the user whether the deferred restart is still pending.
 """,
 }
-COMMANDS = (*SESSION_COMMANDS, *MODEL_COMMANDS, *ENGINE_COMMANDS,
+COMMANDS = ("/topic", *SESSION_COMMANDS, *MODEL_COMMANDS, *ENGINE_COMMANDS,
             *EFFORT_COMMANDS, *DEBUG_COMMANDS, *OBLIGATION_COMMANDS, *HELP_COMMANDS,
             *PROMPT_COMMANDS, "/models", "/usage", "/account", "/accounts")
 

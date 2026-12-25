@@ -177,9 +177,12 @@ class TelegramSurface(Surface):
             largest = max(photos, key=lambda p: p.get("file_size") or 0)
             attachments.append(Attachment(f"{largest['file_id']}.jpg", largest["file_id"], "photo",
                                           "image/jpeg", largest.get("file_size")))
-        for kind in ("voice", "audio", "video_note"):
+        for kind in ("voice", "audio", "video_note", "video"):
             if media := msg.get(kind):
-                attachments.append(Attachment(kind, media.get("file_id", ""), kind))
+                suffix = {"voice": "ogg", "audio": "mp3"}.get(kind, "mp4")
+                name = media.get("file_name") or f"{kind}.{suffix}"
+                attachments.append(Attachment(name, media.get("file_id", ""), kind,
+                                              media.get("mime_type"), media.get("file_size")))
         reply = None
         ref_msg = msg.get("reply_to_message") or {}
         # A forum delivers every plain message as a reply to the service
@@ -431,10 +434,10 @@ class TelegramSurface(Surface):
         token = config.secret("telegram.bot_token")
         url = tgapi.file_url(token, meta["file_path"])
         safe = re.sub(r"[^A-Za-z0-9._-]+", "-", attachment.name).strip("-") or "attachment"
-        dest = folder / f"{time.strftime('%Y-%m-%d')}-{safe}"
+        dest = folder / f"{time.strftime('%Y-%m-%d')}-{uuid.uuid4().hex[:10]}-{safe}"
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with urllib.request.urlopen(url, timeout=180) as r, dest.open("wb") as fh:
+            with urllib.request.urlopen(url, timeout=180) as r, dest.open("xb") as fh:
                 fh.write(r.read())
         except (urllib.error.URLError, OSError) as e:
             print(f"download failed: {type(e).__name__}", file=sys.stderr)

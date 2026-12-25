@@ -160,6 +160,30 @@ class WithCore(Harness):
                 if e["event"] == "notice"]
 
 
+class TopicDirectory(WithCore):
+    def test_topic_rpc_sees_unused_threads_and_never_private_ones(self):
+        from herald import peers
+        from herald.surfaces import SurfaceError
+        source, idle, hidden = self.topic("Source"), self.topic("Unused"), self.topic("Hidden")
+        address = self.address(source)
+        self.store.set_private(hidden, True)
+        ts = self.core.thread_state(self.state, address.key)
+        ts.update(agent_generation="g")
+        self.core._live_turns[address.key] = types.SimpleNamespace(address=address)
+        ctx = dict(topic=address.key, generation="g", address=address.to_dict())
+        with peers.online(ctx):
+            args = dict(token=ctx["peer_token"], action="list", target="", body="")
+            rows = self.surface._serve_rpc("topic", args)
+            self.assertIn("Unused", [row["name"] for row in rows])
+            self.assertNotIn("Hidden", [row["name"] for row in rows])
+            with self.assertRaises(SurfaceError):
+                self.surface._serve_rpc("topic", dict(args, action="run", target=str(idle), body="go"))
+            detail = self.surface._serve_rpc("topic", dict(args, action="show", target=str(idle)))
+            self.assertEqual(detail["recent"], [])
+        with self.assertRaises(SurfaceError):
+            self.surface._serve_rpc("topic", args)
+
+
 class Context(WithCore):
     def test_context_describes_the_session_and_what_the_turns_left(self):
         thread = self.topic()

@@ -623,6 +623,13 @@ class Subagents(unittest.TestCase):
         self.assertEqual([e.kind for e in seen], ["tool", "agent_start", "agent_done", "tool_done"])
         self.assertEqual(seen[-2].text, "Report.")
 
+    def test_named_background_command_wakes_once_without_log_output(self):
+        seen, _ = self.feed(dict(type="system", subtype="task_started", task_id="x",
+                                 task_type="local_bash", description="Check build"),
+                            dict(type="system", subtype="task_notification", task_id="x",
+                                 status="completed", summary="private log line"))
+        self.assertEqual([(e.kind, e.text) for e in seen], [("wake", "Completed: Check build")])
+
     def test_a_monitor_notification_is_not_an_agent(self):
         seen, _ = self.feed({"type": "system", "subtype": "task_notification",
                              "tool_use_id": "toolu_M", "status": "completed", "summary": "x"})

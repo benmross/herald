@@ -280,6 +280,8 @@ class Working:
         text = getattr(event, "text", str(event))
         if not text:
             return
+        if kind == "wake":
+            return self.emit("wake", text=text)
         if kind == 'session':
             return  # handled by the turn's durable session callback
         if kind == "tool_detail":
@@ -409,6 +411,8 @@ class Working:
         kind, text = event.kind, event.text
         if not text:
             return
+        if kind == "wake":
+            return self.emit("wake", text=text, parent=agent)
         if kind == "tool_detail":
             return self._worker_detail(text, agent)
         if kind in ("thinking", "reasoning", "thinking_tokens"):

@@ -298,6 +298,18 @@ class Api(Harness):
         self.assertEqual(e["message"]["markdown"], "**Approve?**\n\n-- approved")
         self.assertNotIn("buttons", e["message"])
 
+    def test_ten_photos_arrive_in_one_ordered_request(self):
+        thread = self.topic()
+        ids = [self.app("POST", "/v1/upload", raw=b"image" + bytes([i]),
+                        headers={"X-Filename": f"{i}.jpg", "Content-Type": "image/jpeg"})[1]["file_id"]
+               for i in range(10)]
+        before = len(self.inbound)
+        status, sent = self.app("POST", "/v1/send", {"thread": thread, "text": "all", "files": ids})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.inbound), before + 1)
+        self.assertEqual([a.file_id for a in self.inbound[-1].attachments], ids)
+        self.assertEqual(len(sent["messages"]), 10)
+
     def test_upload_file_and_fetch(self):
         thread = self.topic()
         status, up = self.app("POST", "/v1/upload", raw=b"syllabus bytes",

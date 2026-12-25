@@ -230,6 +230,7 @@ def guide() -> str:
         "messages of this one, so you can refer back; the model and thinking "
         "level stay. Reply to an older message to continue it in full.",
         "/clear  Start over and forget this conversation entirely.",
+        "/topic  List, inspect, message or control other topics in this chat.",
         "/context  The model and thinking level in use, and how full this "
         "conversation is.",
         "/models  Choose a model and thinking level. On the same provider the "
