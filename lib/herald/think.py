@@ -3508,7 +3508,7 @@ def think(prompt: str, *, label: str,
                 cache_read=usage.get("cache_read_input_tokens"),
                 cache_write=usage.get("cache_creation_input_tokens"),
                 num_turns=payload.get("num_turns"), context_tokens=context_tokens,
-                exit_code=0)
+                context_window=result.context_window, exit_code=0)
         return result
 
     if payload and not payload.get("is_error") and code == 0 and anomalous:
@@ -3563,7 +3563,7 @@ def think(prompt: str, *, label: str,
                     cache_read=usage.get("cache_read_input_tokens"),
                     cache_write=usage.get("cache_creation_input_tokens"),
                     num_turns=r_payload.get("num_turns"), context_tokens=r_ctx,
-                    exit_code=0,
+                    context_window=result.context_window, exit_code=0,
                     error="recovered after empty-result retry")
             return result
 
@@ -3599,7 +3599,7 @@ def think(prompt: str, *, label: str,
     failed_session = (payload or {}).get('session_id') or _session_from_stream(out) or resume
     _record(timing=timing, label=label, engine=engine, model=model,
             duration_ms=elapsed, exit_code=code, session_id=failed_session,
-            context_tokens=context_tokens,
+            context_tokens=context_tokens, context_window=_context_window(payload or {}),
             input_tokens=((payload or {}).get('usage') or {}).get('input_tokens'),
             output_tokens=((payload or {}).get('usage') or {}).get('output_tokens'),
             cache_read=((payload or {}).get('usage') or {}).get('cache_read_input_tokens'),

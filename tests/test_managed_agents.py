@@ -35,6 +35,21 @@ class Managed(Fixture):
     def rows(self):
         return [dict(r) for r in self.con.execute("SELECT * FROM agent_jobs")]
 
+    def test_followup_after_overflow_keeps_assignment_and_latest_request(self):
+        first = self.launch()["id"]
+        with mock.patch.object(think, "think", return_value=think.Result(
+                ok=False, error="Prompt is too long", session_id="full")):
+            workers.run(workers.claim(self.con, 1))
+        core.db.record_run(self.con, label="agent:" + first, engine="claude",
+                           session_id="full", error="Prompt is too long")
+        args = Args(operation="followup", id=first, message="check the rollback", key=None)
+        agents.operate(self.ctx, args)
+        workers.run(workers.claim(self.con, 1))
+        self.assertIsNone(self.thinks[0]["resume"])
+        self.assertIn("review changes", self.thinks[0]["prompt"])
+        self.assertIn("check the rollback", self.thinks[0]["prompt"])
+        self.assertEqual(self.rows()[0]["session"], "full")
+
     def test_worker_conversation(self):
         for engine in config.enabled_engines():
             first = self.launch(engine, engine)["id"]

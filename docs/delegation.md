@@ -132,8 +132,13 @@ herald agent resume "$job"
 ```
 
 A live follow-up uses steering. Once the worker stops, either command
-continues its saved session with the same engine, model, effort, directory
-and permissions. Use the returned ID for the next report. Earlier reports
+continues the assignment with the same engine, model, effort, directory
+and permissions. Before a follow-up or a wake from a wait, Herald checks
+the last prompt against the engine's reported window. At
+`engines.renewal_context_share` (default 75%), or after a “Prompt is too long”
+error, it starts a fresh session with the assignment, recent instructions
+and evidence of prior work. This check runs between turns. It cannot stop
+one long turn from filling the window. Use the returned ID for the next report. Earlier reports
 remain available. Acknowledge each report separately.
 A worker cancelled before launch gets its original brief.
 If a worker ran without saving a session, Herald declines to restart it.
@@ -176,7 +181,7 @@ the waits of that conversation. A daemon restart neither loses nor repeats it.
 
 A worker with a `--write` assignment waits the same way. It gives up its slot and
 its device claim, shows as `waiting`, keeps its directory to itself, and
-continues in its own session. The worker reports when the assignment ends. A
+continues with the same handoff check as a follow-up. The worker reports when the assignment ends. A
 read-only worker cannot save a wait. /stop does not end a job that is running
 on a machine; the reply names it, and `herald devices cancel` ends it.
 

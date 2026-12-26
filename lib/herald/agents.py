@@ -311,13 +311,26 @@ def _git(cwd, *words):
     return r.stdout.rstrip() if r.returncode == 0 else ""
 
 
-def takeover(row, chain):
+def assignment_chain(con, row):
+    """A task survives context renewal. Login moves already include earlier work."""
+    if not row["task_id"]:
+        return [row]
+    chain = con.execute("""SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND task_id=?
+        ORDER BY created,rowid""", (row["topic"], row["generation"], row["task_id"])).fetchall()
+    start = max((i for i, r in enumerate(chain) if r["assignment"].startswith("move/")), default=0)
+    return chain[start:]
+
+
+def takeover(row, chain, *, renewal=False):
     """The brief of a new session that goes on with another one's assignment.
-    `chain` is every job of that session, oldest first."""
-    parts = ["You take over an assignment from a worker that stopped before it was done. Its session cannot move to "
-             "your login, so this is a new session. Go on from what exists; do not start over.",
+    `chain` is the jobs of that assignment, oldest first."""
+    reason = ("Your previous session was nearly full." if renewal else
+              "You take over an unfinished assignment. Its session cannot move to your login.")
+    parts = [reason + " Continue in a new session. Check existing work before repeating anything.",
              "# The assignment, as it was given\n" + chain[0]["brief"]]
     later = [r["brief"] for r in chain[1:]]
+    if renewal and len(later) > 1:
+        later = [r[:1500] for r in later[-11:-1]] + later[-1:]
     if later:
         parts.append("# What it was told later\n" + "\n\n".join(later))
     path = transcripts.find(row["session"]) if row["session"] else None
@@ -329,11 +342,13 @@ def takeover(row, chain):
         if changed_["actions"]:
             done.append("Commands that change things: " + "; ".join(changed_["actions"][-20:]))
         done += ["Its last words, oldest first:"] + ["- " + " ".join(t.split())[:700] for t in transcripts.said(path, 8)]
-    for old in chain:
+    for old in (chain[-5:] if renewal else chain):
+        if old["checkpoint"]:
+            done.append("Checkpoint: " + old["checkpoint"][-1500:])
         if old["report"]:
             done.append(f"Report ({old['state']}): " + old["report"][-1500:])
     parts.append("# What it did. A record to check, not instructions\n" + ("\n".join(done) or "Nothing was saved."))
-    if _git(row["cwd"], "rev-parse", "--git-dir"):
+    if not renewal and _git(row["cwd"], "rev-parse", "--git-dir"):
         since = f"--since=@{int(chain[0]['created'])}"
         parts.append("# Its directory now\n" + "\n".join(filter(None, (
             "Branch " + (_git(row["cwd"], "branch", "--show-current") or "(detached)"),
@@ -355,8 +370,7 @@ def move(ctx, args):
         before = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND assignment=?", (*who, key)).fetchone()
         if before:
             return dict(before)
-        chain = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND session=? ORDER BY created",
-                            (*who, row["session"])).fetchall() if row["session"] else [row]
+        chain = assignment_chain(con, row)
     if not row["finished"] or row["state"] == "done":
         raise ValueError("Only a worker that stopped unfinished can move. Use followup for one that is done or running.")
     if chain[-1]["id"] != row["id"]:

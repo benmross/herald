@@ -308,6 +308,19 @@ class AWorker(Fixture):
         self.assertIn("found: DONE 5", self.thinks[0]["prompt"])
         self.assertEqual(self.rows()[0]["state"], "done")
 
+    def test_full_worker_hands_off_at_wait_boundary(self):
+        ident = self.park()
+        row = self.rows()[0]
+        db.record_run(self.con, label="agent:" + ident, engine=row["engine"], session_id="child",
+                      context_tokens=150000, context_window=200000)
+        self.log.write_text("DONE 5\n")
+        self.tick()
+        workers.run(workers.claim(self.con, 1))
+        self.assertIsNone(self.thinks[0]["resume"])
+        for text in (row["brief"], "waiting for the bake", "found: DONE 5"):
+            self.assertIn(text, self.thinks[0]["prompt"])
+        self.assertEqual(self.rows()[0]["state"], "done")
+
     def test_the_supervisor_does_not_call_it_lost(self):
         ident = self.park()
         supervisor = workers.Supervisor(self.state)

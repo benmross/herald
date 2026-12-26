@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS runs (
     output_tokens INTEGER,
     cache_read    INTEGER,
     cache_write   INTEGER,
+    context_window INTEGER,             -- capacity reported by the engine
     context_tokens INTEGER,             -- size of the *last* prompt in the run
                                          -- (input + cache_read + cache_write of
                                          -- its final message, not summed across
@@ -657,6 +658,7 @@ def migrate_assignments(con):
 
 def _migrate(con: sqlite3.Connection) -> None:
     _add_column_if_missing(con, "runs", "context_tokens", "INTEGER")
+    _add_column_if_missing(con, "runs", "context_window", "INTEGER")
     for col in ("startup_ms", "model_ms", "tool_ms", "round_trips"):
         _add_column_if_missing(con, "runs", col, "INTEGER")
     _add_column_if_missing(con, "actions", "approval_id", "INTEGER")
@@ -839,7 +841,7 @@ def record_run(con: sqlite3.Connection, **fields) -> int:
     # finished answer. The column stays for the rows that already have it.
     cols = ("label", "engine", "model", "session_id", "duration_ms", "cost_usd",
             "input_tokens", "output_tokens", "cache_read", "cache_write",
-            "context_tokens", "num_turns", "exit_code", "error",
+            "context_tokens", "context_window", "num_turns", "exit_code", "error",
             "startup_ms", "model_ms", "tool_ms", "round_trips")
     vals = [fields.get(c) for c in cols]
     cur = con.execute(

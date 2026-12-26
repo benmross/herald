@@ -614,8 +614,7 @@ def _capacity_reason(ts: dict) -> str | None:
     if not ts.get("session_id"):
         return "no session yet"
     window, used = ts.get("context_window"), ts.get("context_tokens")
-    share = float(config.get("engines.renewal_context_share", 0.75))
-    if window and used and used >= window * share:
+    if handoff.at_capacity(used, window):
         return f"context at {used / window:.0%}"
     if ts.get("turns", 0) >= MAX_TURNS:
         return f"{ts['turns']} turns"

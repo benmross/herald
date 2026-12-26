@@ -23,6 +23,10 @@ MAX_FILES = 30
 MAX_ACTIONS = 20
 
 
+def at_capacity(used, window) -> bool:
+    return bool(window and used and used >= window * float(config.get("engines.renewal_context_share", 0.75)))
+
+
 def _clip(text: str, n: int) -> str:
     text = " ".join((text or "").split())
     return text if len(text) <= n else text[:n - 1].rstrip() + "…"

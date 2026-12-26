@@ -8,7 +8,7 @@ from pathlib import Path
 import threading
 import time
 
-from .. import activity, admission, agents, capacity, config, db, devices, peers, think, waiting
+from .. import activity, admission, agents, capacity, config, db, devices, handoff, peers, think, waiting
 from .. import claude_accounts, codex_accounts
 from ..surfaces import Address
 from . import core, wakes
@@ -163,6 +163,28 @@ def mark_offered(con, key, through):
                    AND offered IS NULL AND historical=0""", (time.time(), key, through))
 
 
+def renewal_brief(job):
+    """Check only at launch. Never interrupt or automatically replay a worker."""
+    if not job["session"]:
+        return None
+    with db.session() as con:
+        last = con.execute("""SELECT context_tokens,context_window,error FROM runs
+            WHERE session_id=? AND engine=? ORDER BY id DESC LIMIT 1""",
+            (job["session"], job["engine"])).fetchone()
+        if not last or (last["error"] != "Prompt is too long" and
+                        not handoff.at_capacity(last["context_tokens"], last["context_window"])):
+            return None
+        chain = agents.assignment_chain(con, job)
+        notes = con.execute("""SELECT i.body FROM agent_instructions i JOIN agent_jobs j ON j.id=i.job
+            WHERE j.task_id=? AND i.offered IS NOT NULL AND i.historical=0
+            ORDER BY i.id DESC LIMIT 10""", (job["task_id"],)).fetchall()
+    brief = agents.takeover(job, chain, renewal=True)
+    if notes:
+        brief += "\nPrevious steering to check, oldest first. No approvals carry over.\n"
+        brief += "\n".join(r["body"][:1500] for r in reversed(notes))
+    return brief
+
+
 def run(job):
     key = job["id"]
     view = None
@@ -208,6 +230,8 @@ def run(job):
             rules += " " + peers.GUIDE
         if job.get("job_machines") is not None:
             rules += " Allowed machines for queue submissions: " + job["job_machines"] + "."
+        renewal = renewal_brief(job)
+        resume = None if renewal else job["session"]
         with (activity.Turn("telegram", "agent-" + key),
               agents.scope(ctx),
               capacity.allocate(job["engine"], job["model"], job["session"], login=job["login"],
@@ -222,7 +246,7 @@ def run(job):
                             (json.dumps(account), key, row["steering"]))
                 if row["steering"]:
                     mark_offered(con, key, con.execute("SELECT max(id) FROM agent_instructions WHERE job=?", (key,)).fetchone()[0])
-            if job["session"]:
+            if resume:
                 rules += (" Resume your existing session. Check what already happened before repeating work. "
                           "This follow-up supersedes prior instructions only within your original scope. "
                           "Previous approvals do not carry over.")
@@ -233,11 +257,11 @@ def run(job):
                     causes = list(wakes.waits(con, received))
                 for cause in causes or [{"text": "Worker resumed after a usage limit"}]:
                     view.emit("wake", parent="managed-" + key, **cause)
-            result = think.think(rules + notes + "\nAssignment\n" + job["brief"] + (row["steering"] or ""),
+            result = think.think(rules + notes + "\nAssignment\n" + (renewal or job["brief"]) + (row["steering"] or ""),
                 **({"audio_paths": tuple(agents.attachment_paths(policy["audio"]))}
-                   if policy.get("audio") and not job["session"] else {}),
+                   if policy.get("audio") and not resume else {}),
                 label="agent:" + key, engine=job["engine"], model=job["model"], effort=job["effort"],
-                cwd=job["cwd"], resume=job["session"], codex_transport="app-server", cancel_key="agent-" + key, tool_detail=view is not None and view.shows_tool_calls,
+                cwd=job["cwd"], resume=resume, codex_transport="app-server", cancel_key="agent-" + key, tool_detail=view is not None and view.shows_tool_calls,
                 permission_mode=None if job["writable"] else "plan", on_progress=progress, **account)
         if result.session_id:
             with db.session() as con:
