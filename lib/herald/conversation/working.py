@@ -322,7 +322,11 @@ class Working:
                 self._pending = None
             return
         if kind == "commentary":
-            return self._post(text, attach=False)
+            # A wake holds chat messages until the silence decision. The
+            # timeline is already live, so give commentary its place now,
+            # before the next tool or answer can take it.
+            seg = self.text_event(text, interim=True)
+            return self._post(text, attach=False, segment=seg)
         if kind == "interim":
             self._drop_pending(text)
             return self._interim(text)

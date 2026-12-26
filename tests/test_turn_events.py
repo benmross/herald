@@ -45,6 +45,29 @@ class _Turn(unittest.TestCase):
 
 
 class TextSegments(_Turn):
+    def test_wake_commentary_precedes_tools_and_answer_even_when_messages_are_held(self):
+        w = working_mod.Working(ADDRESS, surface=self.fake, narration="messages", turn="wake", hold=True)
+        w.on_progress(P("commentary", "Checking."))
+        w.on_progress(P("tool", "Read: status", tool="check"))
+        w.on_progress(P("text", "Ready."))
+        self.assertFalse(self.fake.sent)
+        w.release()
+        w.settle("Ready.")
+        w.answer_event("Ready.")
+        self.assertEqual([(e.type, e.data.get("segment"), e.data.get("markdown"))
+                          for e in self.fake.events if e.type in ("text", "tool.started")],
+                         [("text", 0, "Checking."), ("tool.started", None, None),
+                          ("text", 1, "Ready."), ("text", 1, "Ready.")])
+        self.assertEqual(w.answer_segment, 1)
+        self.assertEqual([out.markdown for _, out in self.fake.sent], ["Checking."])
+
+    def test_silent_wake_does_not_send_commentary_as_a_message(self):
+        w = working_mod.Working(ADDRESS, surface=self.fake, turn="wake", hold=True)
+        w.on_progress(P("commentary", "Checking."))
+        w.hush()
+        w.settle()
+        self.assertFalse(self.fake.sent)
+
     def test_a_block_is_shown_at_once_and_keeps_its_id_when_it_becomes_the_answer(self):
         self.w.on_progress(P("text", "Looking."))
         self.assertEqual(self.events("text"), [{"segment": 0, "markdown": "Looking.", "interim": True}])
