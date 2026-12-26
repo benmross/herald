@@ -136,8 +136,9 @@ continues the assignment with the same engine, model, effort, directory
 and permissions. Before a follow-up or a wake from a wait, Herald checks
 the last prompt against the engine's reported window. At
 `engines.renewal_context_share` (default 75%), or after a “Prompt is too long”
-error, it starts a fresh session with the assignment, recent instructions
-and evidence of prior work. This check runs between turns. It cannot stop
+error, it starts a fresh session with the assignment, recent instructions,
+evidence of prior work and the state of its Git directory. The worker's
+transcript in the app marks the change. This check runs between turns. It cannot stop
 one long turn from filling the window. Use the returned ID for the next report. Earlier reports
 remain available. Acknowledge each report separately.
 A worker cancelled before launch gets its original brief.

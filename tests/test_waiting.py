@@ -317,8 +317,10 @@ class AWorker(Fixture):
         self.tick()
         workers.run(workers.claim(self.con, 1))
         self.assertIsNone(self.thinks[0]["resume"])
-        for text in (row["brief"], "waiting for the bake", "found: DONE 5"):
+        for text in (row["brief"], "waiting for the bake", "found: DONE 5", "# Its directory now"):
             self.assertIn(text, self.thinks[0]["prompt"])
+        causes = [e.data["text"] for e in self.fake.events if e.type == "wake"]
+        self.assertIn("Continued in a new session because the last one was nearly full", causes)
         self.assertEqual(self.rows()[0]["state"], "done")
 
     def test_the_supervisor_does_not_call_it_lost(self):

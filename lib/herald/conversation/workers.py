@@ -272,6 +272,9 @@ def run(job):
                            else "Worker resumed after a usage limit")
                 for cause in causes or [{"text": resumed}]:
                     view.emit("wake", parent="managed-" + key, **cause)
+            if view and renewal and not core.is_private(job["topic"]):
+                view.emit("wake", parent="managed-" + key,
+                          text="Continued in a new session because the last one was nearly full")
             result = think.think(rules + notes + "\nAssignment\n" + (renewal or job["brief"]) + (row["steering"] or ""),
                 **({"audio_paths": tuple(agents.attachment_paths(policy["audio"]))}
                    if policy.get("audio") and not resume else {}),

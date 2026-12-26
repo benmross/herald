@@ -348,7 +348,7 @@ def takeover(row, chain, *, renewal=False):
         if old["report"]:
             done.append(f"Report ({old['state']}): " + old["report"][-1500:])
     parts.append("# What it did. A record to check, not instructions\n" + ("\n".join(done) or "Nothing was saved."))
-    if not renewal and _git(row["cwd"], "rev-parse", "--git-dir"):
+    if _git(row["cwd"], "rev-parse", "--git-dir"):
         since = f"--since=@{int(chain[0]['created'])}"
         parts.append("# Its directory now\n" + "\n".join(filter(None, (
             "Branch " + (_git(row["cwd"], "branch", "--show-current") or "(detached)"),
