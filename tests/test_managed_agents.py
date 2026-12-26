@@ -201,6 +201,30 @@ class Managed(Fixture):
         self.assertFalse(self.thinks)
         self.assertTrue(all(r["state"] == "cancelled" and r["suppressed"] for r in self.rows()))
 
+    def test_report_renews_full_parent_and_keeps_work(self):
+        self.ts.update(context_tokens=950000, context_window=1000000,
+                       work={"request": "continue the review"})
+        job = self.launch()["id"]
+        workers.finish(job, "done", "findings")
+        workers.deliver(self.state, self.rows())
+        self.assertIsNone(self.thinks[0]["resume"])
+        self.assertIn(job, self.thinks[0]["prompt"])
+        self.assertEqual(self.ts["agent_generation"], "g")
+        self.assertEqual(self.ts["work"]["request"], "continue the review")
+        self.assertEqual(self.rows()[0]["deliveries"], 1)
+
+    def test_report_overflow_without_usage_hands_off_on_redelivery(self):
+        job = self.launch()["id"]
+        workers.finish(job, "done", "findings")
+        with mock.patch.object(think, "think", return_value=think.Result(
+                ok=False, session_id="original", error="Prompt is too long")) as call:
+            workers.deliver(self.state, self.rows())
+            self.assertEqual(call.call_args.kwargs["resume"], "original")
+        self.assertEqual(self.ts["handoff_from"], "original")
+        workers.deliver(self.state, self.rows())
+        self.assertIsNone(self.thinks[0]["resume"])
+        self.assertIn(job, self.thinks[0]["prompt"])
+
     def test_steer_race_and_batch(self):
         for name in ("one", "two"):
             workers.finish(self.launch(name)["id"], "done", name)

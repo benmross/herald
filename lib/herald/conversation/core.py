@@ -607,6 +607,12 @@ def should_rotate(ts: dict, is_general: bool = False) -> str | None:
             return f"{idle_hours:.1f} hours since the last message"
         if idle_hours / 24 >= IDLE_ROTATE_DAYS:
             return f"{idle_hours / 24:.0f} days since the last message"
+    return _capacity_reason(ts)
+
+
+def _capacity_reason(ts: dict) -> str | None:
+    if not ts.get("session_id"):
+        return "no session yet"
     window, used = ts.get("context_window"), ts.get("context_tokens")
     share = float(config.get("engines.renewal_context_share", 0.75))
     if window and used and used >= window * share:
@@ -988,8 +994,14 @@ def handle(inbound: Inbound, state: dict) -> None:
     # read the old one back from.
     if pv is not None:
         reason = None if ts.get("session_id") else "no session yet"
+    elif target or meta.get("account_request") or meta.get("approval_session"):
+        reason = None
+    elif meta.get("agent_generation") and not meta.get("run"):
+        # A report can arrive after hours of silence. Keep the objective even
+        # in General, but do not keep resuming a full transcript.
+        reason = _capacity_reason(ts)
     else:
-        reason = None if target or meta.get('account_request') or (meta.get('agent_generation') and not meta.get('run')) or meta.get('approval_session') or ts.pop('_crash_resume', False) else should_rotate(ts, is_general)
+        reason = None if ts.pop("_crash_resume", False) else should_rotate(ts, is_general)
     if pv is None and reason and ts.get("session_id"):
         if reason.endswith("(General)"):
             ts.pop("work", None)
@@ -1324,6 +1336,11 @@ def handle(inbound: Inbound, state: dict) -> None:
         if pv is None:
             _remember_turn(address, key, result.session_id or resume, ts, posted,
                            turns=ts.get("turns", 0))
+            # The last reported usage can be stale or absent. Let the normal
+            # delivery retry carry the report forward without replaying tools.
+            if (meta.get("reports") and resume and not result.ok and not result.cancelled
+                    and not result.rate_limited and result.error == "Prompt is too long"):
+                _hand_off(ts, result.session_id or resume)
         if _live_turns.get(key) is working:
             _live_turns.pop(key, None)
         if sources and pv is None:
