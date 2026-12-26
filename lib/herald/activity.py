@@ -31,6 +31,14 @@ from . import config
 ACTIVE_DIR = config.LOGS / "active"
 RESTART_REQUEST = config.LOGS / "restart_request.json"
 restarting = False
+RESTART_GRACE = 300
+RESUME_WORKER = "resuming after bridge restart"
+PAUSED = "HERALD_PAUSED_FOR_RESTART"
+
+
+def expired(request):
+    return bool(request and "requested_at" in request and
+                time.time() - request["requested_at"] >= RESTART_GRACE)
 
 
 class Turn:
@@ -45,10 +53,12 @@ class Turn:
 
     def __enter__(self) -> "Turn":
         ACTIVE_DIR.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps({
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
             "service": self.service, "key": self.key,
             "pid": os.getpid(), "started": time.time(),
         }))
+        os.replace(tmp, self.path)
         return self
 
     def __exit__(self, *exc) -> bool:
@@ -93,13 +103,12 @@ def request_restart(units: list[str], reason: str) -> None:
     """Ask for a restart without performing one.
 
     Safe to call from inside a live turn -- it only ever writes a file.
-    Whichever surface next finds itself idle (see `bin/herald-telegram`'s
-    main loop) is responsible for noticing this and acting on it.
+    Repeated requests preserve the first deadline.
     """
     RESTART_REQUEST.parent.mkdir(parents=True, exist_ok=True)
     tmp = RESTART_REQUEST.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps({
-        "units": units, "reason": reason, "requested_at": time.time(),
+        "units": units, "reason": reason, "requested_at": (pending_restart() or {}).get("requested_at", time.time()),
     }))
     os.replace(tmp, RESTART_REQUEST)
 
@@ -117,21 +126,22 @@ def clear_restart_request() -> None:
     RESTART_REQUEST.unlink(missing_ok=True)
 
 
-def checkpoint_workers():
-    """Ask steerable writers to end at a safe boundary, without stopping a command.
+def checkpoint_workers(seen=None):
+    """Ask steerable workers to end at a safe boundary, without stopping a command.
 
     Use an ordinary process wait so a bridge predating this option can drain too.
     A queued message cannot grant authority. The writer chooses its safe point.
     """
-    from . import db
+    from . import db, think
     live = {t["key"]: t["pid"] for t in active() if t["service"] == "telegram"}
     asked = 0
     with db.session() as con:
         con.execute("BEGIN IMMEDIATE")
-        for row in con.execute("""SELECT id FROM agent_jobs WHERE state='running'
-                AND writable=1 AND suppressed=0 AND session IS NOT NULL AND engine IN ('claude','codex')""").fetchall():
+        for row in con.execute("""SELECT id,writable,attempt FROM agent_jobs WHERE state='running'
+                AND suppressed=0 AND session IS NOT NULL AND engine IN ('claude','codex')""").fetchall():
             pid = live.get("agent-" + row["id"])
-            if not pid:
+            attempt = (row["id"], row["attempt"])
+            if not pid or (seen is not None and attempt in seen):
                 continue
             command = f"herald wait process {int(pid)}"
             text = ("\nHerald maintenance: a bridge reload is pending. At your next safe boundary, "
@@ -140,6 +150,20 @@ def checkpoint_workers():
                     "save a short checkpoint and run " + command +
                     " --then 'Bridge reloaded. Check partial changes and existing jobs before continuing the assignment.' "
                     "Then end your turn if the wait was saved. Do not stop machine jobs. No new permissions.")
+            if not row["writable"]:
+                if seen is None:  # an older bridge cannot park readers
+                    continue
+                command = PAUSED
+                text = ("\nHerald maintenance: a reload is pending. If finished, report normally. "
+                        "Otherwise pause at a safe boundary by replying exactly " + PAUSED)
+            if seen is not None:
+                # Maintenance belongs only to this process. Never persist it as
+                # a follow-up that would tell a restarted worker to pause again.
+                key = "agent-" + row["id"]
+                if not think.asleep(key) and think.steer(key, text):
+                    seen.add(attempt)
+                    asked += 1
+                continue
             asked += con.execute("""UPDATE agent_jobs SET steering=coalesce(steering,'')||?
                 WHERE id=? AND instr(coalesce(steering,''),?)=0""", (text, row["id"], command)).rowcount
     return asked

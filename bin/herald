@@ -317,7 +317,7 @@ def cmd_restart(args) -> int:
     deliver that reply, and there is no way to tell from inside that
     subprocess whether some *other* Telegram topic is also mid-turn right
     now. `bin/herald-telegram`'s own main loop is what actually acts on a
-    deferred request, once its activity registry is empty -- see
+    deferred request, at a safe boundary or after five minutes -- see
     lib/herald/activity.py.
 
     herald-brain has no equivalent idle signal -- it's one continuous `claude
@@ -342,9 +342,10 @@ def cmd_restart(args) -> int:
         if deferrable:
             activity.request_restart(deferrable, args.reason or "requested")
             if getattr(args, "checkpoint_workers", False):
+                # Also reach a bridge still running the pre-automatic supervisor.
                 print(f"  asked {activity.checkpoint_workers()} active writer(s) to checkpoint")
             print(f"  requested: {', '.join(deferrable)} "
-                  f"(will restart after chat and worker turns finish)")
+                  f"(workers will be asked to pause, new work may start for five minutes)")
         for u in skipped:
             print(f"  skipped {u}: no idle signal for this surface -- "
                   f"restart it by hand (`herald restart {u}`) when nothing "
@@ -3576,7 +3577,7 @@ def main() -> int:
                     help="request a restart instead of doing one now -- safe "
                          "mid-turn; see cmd_restart's docstring")
     rs.add_argument("--checkpoint-workers", action="store_true",
-                    help="with --defer, ask active writers to pause safely and resume after reload")
+                    help="compatibility flag, now automatic with --defer")
     rs.add_argument("--reason", help="why, for whoever reads the request later")
     rs.add_argument("--force", action="store_true",
                     help="restart even while a Telegram topic is mid-turn, "

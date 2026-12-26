@@ -497,7 +497,7 @@ def command(args):
         for row in rows:
             info = {k: row[k] for k in ("id", "task_id", "name", "state", "outcome", "engine", "model", "effort",
                                         "created", "finished", "acknowledged")}
-            info.update(policy=json.loads(row["policy"] or "{}"), blocked=row["blocked"], retry_at=row["retry_at"])
+            info.update(policy=json.loads(row["policy"] or "{}"), blocked=row["blocked"] or ("waiting for scheduler" if row["state"] == "queued" else None), retry_at=row["retry_at"])
             info["job_machines"] = json.loads(row["job_machines"] or "null") if row["writable"] else []
             print(json.dumps(info))
             if args.operation == "result":

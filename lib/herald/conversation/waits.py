@@ -161,7 +161,7 @@ class Watcher:
             runs = [r[0] for r in con.execute("SELECT topic FROM topic_runs WHERE state='watching'")]
         for ident in due:
             self._look("wait:" + ident, waiting.check, ident)
-        if activity.restarting or activity.pending_restart():
+        if activity.restarting:
             return
         for (_, _, worker), rows in told.items():
             if not worker:

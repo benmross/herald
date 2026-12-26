@@ -196,6 +196,16 @@ in Telegram.
 Private sessions are never journaled or recovered. An entering `/private`
 fences later messages in the same poll before dispatch.
 
+Use `herald restart herald-telegram.service --defer` from a live turn.
+The bridge requests worker checkpoints automatically. New jobs and wakes
+continue until cutover. Repeating the request keeps the original five-minute
+deadline. At that deadline the bridge can interrupt workers and chats with
+saved sessions. Startup uses the turn journal to resume unfinished chats
+and the outbox to deliver completed answers. Private turns, approval turns,
+turns with active approval requests and turns without safe automatic
+recovery finish first, even if this delays the reload. No approval is
+reissued. Check the action log before following up on an interrupted action.
+
 The systemd bridge has a five-minute main-loop watchdog, a five-second restart
 delay, a singleton lock, and a bounded control cgroup. Model/tool workers use
 separate transient scopes in `herald-work.slice`, with per-worker limits and

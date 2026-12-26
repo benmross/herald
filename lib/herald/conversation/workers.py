@@ -32,7 +32,9 @@ def claim(con, limit):
     with con:
         con.execute("BEGIN IMMEDIATE")
         active = con.execute("SELECT * FROM agent_jobs WHERE state IN ('running','cancelling')").fetchall()
-        if activity.restarting or activity.pending_restart() or (limit and len(active) >= limit):
+        if activity.restarting or (limit and len(active) >= limit):
+            con.execute("UPDATE agent_jobs SET blocked=? WHERE state='queued'",
+                        ("bridge restarting" if activity.restarting else "worker limit reached",))
             return
         # One that waits holds no slot, but its half-finished directory is still its own.
         parked = con.execute("""SELECT * FROM agent_jobs WHERE state='waiting'
@@ -128,6 +130,17 @@ def recover(con):
                 devices.release(lease["id"])
     with con:
         con.execute("UPDATE agent_peers SET token=NULL WHERE token IS NOT NULL")
+        # Only the outgoing bridge can mark an intentional interruption.
+        # A normal finish, stop, or cancellation wins even after that mark.
+        con.execute("""UPDATE agent_jobs SET state=CASE WHEN EXISTS (
+                SELECT 1 FROM waits WHERE worker=agent_jobs.id AND state IN ('waiting','fired'))
+                THEN 'waiting' ELSE 'queued' END, blocked=NULL,
+                steering=coalesce(steering,'')||?
+            WHERE state IN ('running','waiting') AND blocked=? AND finished IS NULL
+              AND session IS NOT NULL AND suppressed=0""",
+            ("\nBridge restarted. Resume the saved assignment. Check the transcript, working tree "
+             "and existing machine jobs first. Preserve edits. Rerun interrupted local tests. "
+             "Never repeat completed actions or reuse approvals.", activity.RESUME_WORKER))
         con.execute("""UPDATE agent_jobs SET finished=?,state=CASE WHEN state='cancelling'
             THEN 'cancelled' ELSE 'lost' END, report='Supervisor interrupted. Check partial work before retrying.'
             ||char(10)||coalesce(report,'') WHERE state IN ('running','cancelling')""", (time.time(),))
@@ -255,7 +268,9 @@ def run(job):
                     received = con.execute("SELECT * FROM waits WHERE worker=? AND turn=? ORDER BY fired",
                                            (key, f"worker:{job['attempt']}")).fetchall()
                     causes = list(wakes.waits(con, received))
-                for cause in causes or [{"text": "Worker resumed after a usage limit"}]:
+                resumed = ("Worker resumed after a bridge restart" if "Bridge restarted." in (row["steering"] or "")
+                           else "Worker resumed after a usage limit")
+                for cause in causes or [{"text": resumed}]:
                     view.emit("wake", parent="managed-" + key, **cause)
             result = think.think(rules + notes + "\nAssignment\n" + (renewal or job["brief"]) + (row["steering"] or ""),
                 **({"audio_paths": tuple(agents.attachment_paths(policy["audio"]))}
@@ -266,6 +281,16 @@ def run(job):
         if result.session_id:
             with db.session() as con:
                 con.execute("UPDATE agent_jobs SET session=? WHERE id=?", (result.session_id, key))
+        if (result.ok and not job["writable"] and (result.text or "").strip() == activity.PAUSED
+                and activity.pending_restart()):
+            with db.session() as con:
+                paused = con.execute("""UPDATE agent_jobs SET state='waiting',blocked=?
+                    WHERE id=? AND state='running' AND session IS NOT NULL""",
+                    (activity.RESUME_WORKER, key)).rowcount
+            if paused:
+                if job.get("lease"):
+                    devices.release(job["lease"]["id"])
+                return
         if park(job, result):
             if job.get("lease"):
                 devices.release(job["lease"]["id"])
@@ -353,6 +378,7 @@ class Supervisor:
         self.running = {}
         self.delivering = {}
         self.tick_at = 0
+        self.asked = set()
         self.next_launch = 0
         self.refresh_at = 0
 
@@ -372,6 +398,10 @@ class Supervisor:
             devices.refresh_projects({r[0] for r in con.execute(
                 "SELECT task_id FROM agent_jobs WHERE finished IS NULL AND task_id IS NOT NULL")})
             self.refresh_at = now + 30
+        if activity.pending_restart():
+            activity.checkpoint_workers(self.asked)
+        else:
+            self.asked.clear()
         peers.dispatch(con, core.is_private)
         for r in con.execute("SELECT id,state,steering, (SELECT max(id) FROM agent_instructions WHERE job=agent_jobs.id) AS through FROM agent_jobs WHERE state IN ('running','cancelling')"):
             key = "agent-" + r["id"]
@@ -390,11 +420,17 @@ class Supervisor:
             self.tick_at = now
         # Admit one launch at a time so new processes register in memory accounting.
         limit = admission.limit()
-        if activity.restarting or activity.pending_restart():
+        if activity.restarting:
             return
-        if (now >= self.next_launch and (not limit or len(self.running) < limit)
-                and con.execute("SELECT 1 FROM agent_jobs WHERE state='queued' LIMIT 1").fetchone()
-                and not admission.pressure() and (job := claim(con, limit))):
+        queued = con.execute("SELECT 1 FROM agent_jobs WHERE state='queued' LIMIT 1").fetchone()
+        reason = ("worker limit reached" if limit and len(self.running) >= limit else
+                  "low available memory" if queued and admission.pressure() else
+                  "spacing worker launches" if now < self.next_launch else None)
+        if queued and reason:
+            with con:
+                con.execute("UPDATE agent_jobs SET blocked=? WHERE state='queued' AND blocked IS NOT ?",
+                            (reason, reason))
+        elif queued and (job := claim(con, limit)):
             self.next_launch = now + 2
             thread = self.running[job["id"]] = threading.Thread(target=run, args=(job,), daemon=True)
             thread.start()
@@ -443,6 +479,7 @@ class Supervisor:
             recover(con)
             while True:
                 try:
+                    core._maybe_restart()
                     self.tick(con)
                 except Exception:
                     log.exception("Worker supervisor tick failed")

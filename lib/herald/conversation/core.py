@@ -2127,34 +2127,66 @@ def _study_text(inbound: Inbound, state: dict) -> bool:
 # Dispatch
 # --------------------------------------------------------------------------
 
+def _recoverable_chat(con, key):
+    """Only interrupt a journalled chat that startup can actually resume."""
+    root = _running_turns.get(key)
+    if not root or is_private(key):
+        return False
+    row = con.execute("""SELECT payload,session_id FROM telegram_turns
+        WHERE id=? AND topic=? AND status='running' AND session_id IS NOT NULL
+        AND answer IS NULL AND attempts<?""", (root, key, tgturns.MAX_RECOVERIES)).fetchone()
+    if not row:
+        return False
+    payload = json.loads(row["payload"])
+    if payload.get("_approval_session") or (payload.get("meta") or {}).get("approval_session"):
+        return False
+    # Include synchronous approval waits and actions already claimed this turn.
+    return not con.execute("""SELECT 1 FROM approval_waits w JOIN approvals a ON a.id=w.approval_id
+        JOIN telegram_turns t ON t.id=? WHERE w.session_id=? AND
+        (a.state IN ('pending','approved') OR (a.state='done' AND
+         CAST(strftime('%s',a.decided_at) AS INTEGER) >= CAST(t.created_at AS INTEGER))) LIMIT 1""",
+        (root, row["session_id"])).fetchone()
+
+
 def _maybe_restart() -> None:
-    """Run after every dispatched event, from the dispatching thread -- never
-    from inside a Turn, so this is never checking whether it is its own
-    blocker. See lib/herald/activity.py."""
+    """Serialize the cutover with claims. Only startup resumes interrupted workers."""
     req = activity.pending_restart()
-    if not req:
+    if not req or activity.restarting:
         return
-    if activity.active():
-        return  # still someone mid-turn somewhere; try again later
-    # The worker activity file covers the model call, not the interval between
-    # claiming the row and saving the final report or a durable wait.
+    overdue = activity.expired(req)
     with db.session() as con:
         con.execute("BEGIN IMMEDIATE")
-        if activity.restarting or con.execute(
-                "SELECT 1 FROM agent_jobs WHERE state IN ('running','cancelling') LIMIT 1").fetchone():
+        if activity.restarting or not activity.pending_restart():
             return
-        if activity.active():
-            return
+        jobs = con.execute("""SELECT id,session FROM agent_jobs
+                              WHERE state IN ('running','cancelling')""").fetchall()
+        workers = {"agent-" + j["id"] for j in jobs}
+        for turn in activity.active():
+            key = turn["key"]
+            if key not in workers and not (overdue and _recoverable_chat(con, key)):
+                return
+        for job in jobs:
+            if overdue:
+                continue
+            # A saved wait alone is insufficient: the worker may still be editing.
+            # A held result means it ended its turn but a local shell is still alive.
+            if not (job["session"] and think.asleep("agent-" + job["id"]) and
+                    con.execute("""SELECT 1 FROM waits WHERE worker=? AND state IN ('waiting','fired')""",
+                                (job["id"],)).fetchone()):
+                return
+        con.execute("""UPDATE agent_jobs SET blocked=? WHERE state='running'
+            AND session IS NOT NULL AND suppressed=0 AND finished IS NULL""", (activity.RESUME_WORKER,))
         activity.restarting = True
-        activity.clear_restart_request()
     print(f"restarting {', '.join(req['units'])}: {req.get('reason', '')}")
+    activity.clear_restart_request()
     try:
         for unit in req["units"]:
-            subprocess.run(["systemctl", "--user", "restart", unit])
+            subprocess.run(["systemctl", "--user", "restart", unit], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        activity.request_restart(req["units"], req.get("reason", "restart failed"))
+        print("bridge restart failed, request restored", file=sys.stderr)
     finally:
         activity.restarting = False
-        # This process is very likely one of those units. If so, everything
-        # from here on never runs -- systemd has already sent the signal.
 
 
 def _release(inbound: Inbound) -> None:

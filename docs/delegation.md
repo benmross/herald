@@ -284,11 +284,19 @@ These coordinate with exclusive device claims on the same names. They cannot
 prevent direct shell writes. Use `--peers topic` to limit worker messages to
 the parent topic or `--peers off` to disable peer messaging.
 
-For maintenance, run `herald restart herald-telegram.service --defer --checkpoint-workers`.
-The supervisor pauses launches and asks active Claude and Codex writers with
-saved sessions to finish or save a wait at a safe point. Other turns finish
-normally. Queued work and saved waits survive the reload. A forced restart can
-interrupt commands and leave partial edits.
+For maintenance, use `herald restart herald-telegram.service --defer`.
+The supervisor asks steerable workers to pause, including those launched
+during the five-minute grace period. Writers save a wait and end their turn.
+Once a result is held only by background work, a saved wait is enough for
+the bridge to restart. Readers can pause without writing a wait.
+The older `--checkpoint-workers` flag still reaches older bridges.
+
+At the deadline, interrupted workers with saved sessions resume under the
+same assignment after restart. Open waits still govern when they resume.
+Finished and cancelled work stays closed. A worker without a saved session
+that was interrupted is reported lost for inspection. Preserve local edits,
+check existing machine jobs and rerun any interrupted local test.
+`herald agent status` explains why a queued worker is waiting.
 
 Without a scheduled retry, a worker reports its limit to the parent.
 A usage limit ends a turn at once, also while background commands of it still

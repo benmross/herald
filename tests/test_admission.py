@@ -1,4 +1,5 @@
 """Exercise concurrent workers and planned reloads without launching any engine."""
+import time
 from types import SimpleNamespace as Args
 from unittest import mock
 
@@ -25,6 +26,7 @@ class Admission(test_worker_logins.Fixture):
         with mock.patch.object(admission, "pressure", return_value=True):
             supervisor.tick(self.con)
         self.assertEqual(self.rows()[0]["state"], "queued")
+        self.assertEqual(self.rows()[0]["blocked"], "low available memory")
 
     def test_claims_are_all_or_nothing(self):
         a, b = "repo:project/main", "repo:project/deploy/staging"
@@ -44,7 +46,7 @@ class Admission(test_worker_logins.Fixture):
             workers.run(claimed)
             self.assertFalse(devices.leases())
 
-    def test_checkpoint_and_no_new_launches(self):
+    def test_checkpoint_allows_new_launches(self):
         job = self.start_one("edit")
         workers.claim(self.con, 0)
         with self.con:
@@ -58,7 +60,9 @@ class Admission(test_worker_logins.Fixture):
         with mock.patch.object(activity, "pending_restart", return_value={"units": ["test"]}), \
                 mock.patch.object(activity, "active", return_value=[]), mock.patch.object(
                     activity, "clear_restart_request"), mock.patch.object(core.subprocess, "run") as restart:
-            self.assertIsNone(workers.claim(self.con, 0))
+            another = workers.claim(self.con, 0)
+            self.assertEqual(another["name"], "another")
+            workers.finish(another["id"], "done", "finished")
             core._maybe_restart()
             restart.assert_not_called()
             with self.con:
@@ -67,7 +71,112 @@ class Admission(test_worker_logins.Fixture):
             restart.assert_called_once()
         workers.recover(self.con)
         self.assertEqual(self.rows()[0]["state"], "waiting")
-        self.assertEqual(workers.claim(self.con, 0)["name"], "another")
+        self.assertIsNone(workers.claim(self.con, 0))
+
+    def restart(self, age, active):
+        request = {"units": ["test"], "requested_at": time.time() - age}
+        with mock.patch.object(activity, "pending_restart", return_value=request), \
+                mock.patch.object(activity, "active", return_value=[dict(key=k) for k in active]), \
+                mock.patch.object(activity, "clear_restart_request"), \
+                mock.patch.object(core.subprocess, "run") as restart:
+            core._maybe_restart()
+            return restart.called
+
+    def test_supervisor_still_launches_while_pending(self):
+        self.start_one("new")
+        supervisor = workers.Supervisor(self.state)
+        with mock.patch.object(activity, "pending_restart", return_value={"units": ["test"]}), \
+                mock.patch.object(workers.threading, "Thread") as thread:
+            supervisor.tick(self.con)
+            thread.return_value.start.assert_called_once()
+        self.assertEqual(self.rows()[0]["state"], "running")
+
+    def test_repeated_requests_keep_the_deadline(self):
+        with mock.patch.object(activity, "RESTART_REQUEST", self.tmp / "restart.json"), \
+                mock.patch.object(activity, "pending_restart", new=self.read_request):
+            activity.request_restart(["test"], "initial")
+            first = self.read_request()["requested_at"]
+            activity.request_restart(["test"], "again")
+            self.assertEqual(self.read_request()["requested_at"], first)
+
+    def read_request(self):
+        import json
+        path = activity.RESTART_REQUEST
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def test_supervisor_asks_new_workers_once_per_attempt(self):
+        job = self.start_one("edit")
+        workers.claim(self.con, 0)
+        with self.con:
+            self.con.execute("UPDATE agent_jobs SET session='saved'")
+        supervisor = workers.Supervisor(self.state)
+        live = [dict(key="agent-" + job["id"], pid=42, service="telegram")]
+        with mock.patch.object(activity, "active", return_value=live), \
+                mock.patch.object(activity, "pending_restart", return_value={"units": ["test"]}), \
+                mock.patch.object(think, "steer", return_value=True) as steer:
+            supervisor.tick(self.con)
+            supervisor.tick(self.con)
+            steer.assert_called_once()
+            self.assertIn("wait process 42", steer.call_args.args[1])
+            self.assertIsNone(self.rows()[0]["steering"])
+
+    def test_reader_can_pause_without_a_wait(self):
+        self.start_one("read", write=False)
+        with mock.patch.object(activity, "pending_restart", return_value={"units": ["test"]}), \
+                mock.patch.object(think, "think", return_value=think.Result(
+                    ok=True, session_id="reader", text=activity.PAUSED)):
+            workers.run(workers.claim(self.con, 0))
+        self.assertEqual(self.rows()[0]["state"], "waiting")
+        workers.recover(self.con)
+        self.assertEqual(workers.claim(self.con, 0)["session"], "reader")
+
+    def test_saved_wait_with_held_result_does_not_block(self):
+        job = self.start_one("edit")
+        workers.claim(self.con, 0)
+        with self.con:
+            self.con.execute("UPDATE agent_jobs SET session='saved'")
+            self.con.execute("""INSERT INTO waits(id,topic,generation,worker,kind,target,created)
+                VALUES('w','topic','g',?,'process','42',1)""", (job["id"],))
+        active = ["agent-" + job["id"]]
+        self.assertFalse(self.restart(10, active))
+        with mock.patch.object(think, "asleep", return_value=True):
+            self.assertTrue(self.restart(10, active))
+        workers.recover(self.con)
+        self.assertEqual(self.rows()[0]["state"], "waiting")
+        self.assertIsNone(workers.claim(self.con, 0))
+
+    def test_deadline_resumes_only_unfinished_saved_worker(self):
+        job = self.start_one("edit")
+        workers.claim(self.con, 0)
+        for name in ("finished", "cancelled"):
+            self.start_one(name, write=False)
+            workers.claim(self.con, 0)
+        with self.con:
+            self.con.execute("UPDATE agent_jobs SET session=name")
+            self.con.execute("UPDATE agent_jobs SET state='cancelling' WHERE name='cancelled'")
+        active = ["agent-" + job["id"]]
+        self.assertFalse(self.restart(298, active))
+        self.assertTrue(self.restart(301, active))
+        workers.finish(self.rows()[1]["id"], "done", "already finished")
+        workers.recover(self.con)
+        workers.recover(self.con)
+        self.assertEqual([r["state"] for r in self.rows()], ["queued", "done", "cancelled"])
+        resumed = workers.claim(self.con, 0)
+        self.assertEqual(resumed["session"], "edit")
+        self.assertIn("Rerun interrupted", resumed["steering"])
+        self.assertIsNone(workers.claim(self.con, 0))
+
+    def test_only_journalled_chats_can_be_interrupted(self):
+        self.assertFalse(self.restart(301, ["chat"]))
+        with self.con:
+            self.con.execute("""INSERT INTO telegram_turns(id,topic,status,payload,session_id,created_at,updated_at)
+                VALUES('turn','chat','running','{}','saved',1,1)""")
+        with mock.patch.dict(core._running_turns, chat="turn"):
+            self.assertFalse(self.restart(299, ["chat"]))
+            self.assertTrue(self.restart(301, ["chat"]))
+            with self.con:
+                self.con.execute("""UPDATE telegram_turns SET payload='{"meta":{"approval_session":"saved"}}'""")
+            self.assertFalse(self.restart(301, ["chat"]))
 
     def test_quota_reset_parks_until_owner_recovers(self):
         self.start_one("edit", login="1", wait_reset=True)
