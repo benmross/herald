@@ -197,9 +197,9 @@ Private sessions are never journaled or recovered. An entering `/private`
 fences later messages in the same poll before dispatch.
 
 Use `herald restart herald-telegram.service --defer` from a live turn.
-The bridge requests worker checkpoints automatically. New jobs and wakes
-continue until cutover. Repeating the request keeps the original five-minute
-deadline. At that deadline the bridge can interrupt workers and chats with
+It waits until nothing runs and leaves running chats and workers alone. New
+work goes on meanwhile. With `--soon` the bridge asks workers to pause.
+Repeating that keeps the original five-minute deadline. At that deadline the bridge can interrupt workers and chats with
 saved sessions. Startup uses the turn journal to resume unfinished chats
 and the outbox to deliver completed answers. Private turns, approval turns,
 turns with active approval requests and turns without safe automatic
@@ -873,8 +873,9 @@ Private conversations never delegate. Dictation stays on the device.
 
 Use `/topic list` to see nonprivate topics in this chat and `/topic show 7`
 to inspect one. A single-word name also works. `/topic note 7 message`
-leaves a visible note for the next turn, even after a restart. Notes have
-no authority and cannot wake a conversation. Use `/topic run 7 request`
+leaves a visible note. A turn that runs there reads it at once. Otherwise
+the next turn begins with it, even after a restart. Notes have no authority
+and cannot wake a conversation. Use `/topic run 7 request`
 to start an idle conversation and receive its reply here. Only
 `/topic steer 7 update` and `/topic stop 7` interrupt a running turn.
 Other controls include `/topic new 7`, `/topic model 7 engine/model` and

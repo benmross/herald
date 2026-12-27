@@ -152,3 +152,13 @@ def dispatch(con, is_private):
             if think.steer(key, render(rows), target=target):
                 with con:
                     offered(con, rows)
+    # Notes to a topic go into the turn it is running. An idle topic is not
+    # woken: its next turn begins with them (conversation/topics.py, mail).
+    for (recipient,) in con.execute("""SELECT DISTINCT recipient FROM agent_messages
+            WHERE recipient LIKE 'topic/%' AND offered IS NULL AND expires>?""", (time.time(),)).fetchall():
+        key = recipient.removeprefix("topic/")
+        target = None if is_private(key) else think.steering_target(key)
+        rows = pending(con, recipient) if target else []
+        if rows and think.steer(key, render(rows), target=target):
+            with con:
+                offered(con, rows)

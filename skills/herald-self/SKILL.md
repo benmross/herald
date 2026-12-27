@@ -157,8 +157,10 @@ herald-telegram` from inside that turn kills the turn with it: the live
 message stops updating, the typing indicator goes, and nothing after the
 restart reaches the user. It happened on 23 Sep 2026 at the last step of a long
 build. From a Telegram turn, request `herald restart herald-telegram.service --defer`
-after everything is committed. It checks first and waits until active turns
-finish. Say in the reply that the reload follows it.
+after everything is committed. It checks first and waits until no turn and no
+worker runs, without touching any of them. On a busy day that can take hours, so
+say in the reply that the change is live only after it. `--soon` asks running
+workers to pause for it. Use that only when the user wants the change sooner.
 
 ## A new collector is live the moment the file exists
 

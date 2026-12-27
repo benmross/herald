@@ -68,6 +68,22 @@ class Coordination(test_managed_agents.Managed):
             with self.assertRaisesRegex(ValueError, "followup"):
                 tell("somebody")
 
+    def test_a_note_reaches_the_turn_that_runs(self):
+        with self.con:
+            self.con.executemany("INSERT INTO agent_messages(sender,recipient,body,created,expires) VALUES(?,?,?,1,9e12)",
+                                 [("Dev (#7)", "topic/busy", "the port changed"), ("Dev (#7)", "topic/idle", "later")])
+        with mock.patch.object(think, "steering_target", side_effect=lambda key: "turn" if key == "busy" else None), \
+                mock.patch.object(think, "steer", return_value=True) as steer:
+            peers.dispatch(self.con, lambda key: True)
+            steer.assert_not_called()
+            peers.dispatch(self.con, lambda key: False)
+            peers.dispatch(self.con, lambda key: False)
+            steer.assert_called_once()
+        self.assertEqual(steer.call_args.args[0], "busy")
+        self.assertIn("the port changed", steer.call_args.args[1])
+        self.assertIn("No user request", steer.call_args.args[1])
+        self.assertEqual([r[0] for r in self.con.execute("SELECT recipient FROM agent_messages WHERE offered IS NULL")], ["topic/idle"])
+
     def test_reply_after_sender_yields(self):
         other = dict(self.ctx, topic="another")
         with peers.online(other):

@@ -317,7 +317,8 @@ def cmd_restart(args) -> int:
     deliver that reply, and there is no way to tell from inside that
     subprocess whether some *other* Telegram topic is also mid-turn right
     now. `bin/herald-telegram`'s own main loop is what actually acts on a
-    deferred request, at a safe boundary or after five minutes -- see
+    deferred request: once no turn and no worker runs, or with `--soon` as
+    soon as the workers have paused or five minutes are over -- see
     lib/herald/activity.py.
 
     herald-brain has no equivalent idle signal -- it's one continuous `claude
@@ -330,8 +331,9 @@ def cmd_restart(args) -> int:
     if getattr(args, "checkpoint_workers", False) and not args.defer:
         print("--checkpoint-workers requires --defer", file=sys.stderr)
         return 2
-    if getattr(args, "patient", False) and not args.defer:
-        print("--patient requires --defer", file=sys.stderr)
+    soon, patient = getattr(args, "soon", False), getattr(args, "patient", False)
+    if (soon and not args.defer) or (patient and not soon):
+        print("--soon requires --defer, and --patient requires --soon", file=sys.stderr)
         return 2
     if cmd_check(args) != 0:
         print(_c("\nnot restarting: fix the failures above first", BAD),
@@ -343,14 +345,17 @@ def cmd_restart(args) -> int:
         deferrable = [u for u in units if u == "herald-telegram.service"]
         skipped = [u for u in units if u != "herald-telegram.service"]
         if deferrable:
-            activity.request_restart(deferrable, args.reason or "requested", patient=getattr(args, "patient", False))
+            activity.request_restart(deferrable, args.reason or "requested", patient=patient,
+                                     soon=soon or getattr(args, "checkpoint_workers", False))
             if getattr(args, "checkpoint_workers", False):
                 # Also reach a bridge still running the pre-automatic supervisor.
                 print(f"  asked {activity.checkpoint_workers()} active writer(s) to checkpoint")
+            how = activity.pending_restart() or {}
             print(f"  requested: {', '.join(deferrable)} "
-                  + ("(no deadline: it waits until every worker has paused at a safe point)"
-                     if (activity.pending_restart() or {}).get("patient") else
-                     "(workers will be asked to pause, new work may start for five minutes)"))
+                  + ("(when nothing runs; running chats and workers are left alone. --soon asks workers to pause for it)"
+                     if how.get("when_idle") else
+                     "(workers are asked to pause at a safe point; it waits for all of them)" if how.get("patient") else
+                     "(workers are asked to pause; those that have not in five minutes are interrupted and resumed)"))
         for u in skipped:
             print(f"  skipped {u}: no idle signal for this surface -- "
                   f"restart it by hand (`herald restart {u}`) when nothing "
@@ -3589,11 +3594,13 @@ def main() -> int:
     rs.add_argument("--defer", action="store_true",
                     help="request a restart instead of doing one now -- safe "
                          "mid-turn; see cmd_restart's docstring")
+    rs.add_argument("--soon", action="store_true",
+                    help="with --defer: don't wait until nothing runs. Asks workers to pause at a safe point, "
+                         "and interrupts and resumes those that have not after five minutes")
     rs.add_argument("--patient", action="store_true",
-                    help="with --defer: no five-minute deadline, so no worker is interrupted; "
-                         "waits until each has paused at a safe point of its own")
+                    help="with --soon: no five-minute deadline, wait for every worker to pause")
     rs.add_argument("--checkpoint-workers", action="store_true",
-                    help="compatibility flag, now automatic with --defer")
+                    help="older name of --soon")
     rs.add_argument("--reason", help="why, for whoever reads the request later")
     rs.add_argument("--force", action="store_true",
                     help="restart even while a Telegram topic is mid-turn, "

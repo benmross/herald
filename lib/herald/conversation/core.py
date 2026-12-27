@@ -2175,6 +2175,8 @@ def _maybe_restart() -> None:
             return
         jobs = con.execute("""SELECT id,session FROM agent_jobs
                               WHERE state IN ('running','cancelling')""").fetchall()
+        if jobs and req.get("when_idle"):
+            return
         workers = {"agent-" + j["id"] for j in jobs}
         for turn in activity.active():
             key = turn["key"]
@@ -2198,7 +2200,8 @@ def _maybe_restart() -> None:
         for unit in req["units"]:
             subprocess.run(["systemctl", "--user", "restart", unit], check=True)
     except (OSError, subprocess.CalledProcessError):
-        activity.request_restart(req["units"], req.get("reason", "restart failed"), patient=bool(req.get("patient")))
+        activity.request_restart(req["units"], req.get("reason", "restart failed"),
+                                 soon=not req.get("when_idle"), patient=bool(req.get("patient")))
         print("bridge restart failed, request restored", file=sys.stderr)
     finally:
         activity.restarting = False

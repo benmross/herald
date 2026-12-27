@@ -106,7 +106,7 @@ class RestartGuardTests(unittest.TestCase):
 
     def _args(self, **kw):
         fields = {"units": ["herald-telegram.service"], "defer": False,
-                  "reason": None, "force": False, "checkpoint_workers": False, "patient": False}
+                  "reason": None, "force": False, "checkpoint_workers": False, "patient": False, "soon": False}
         fields.update(kw)
         return mock.Mock(**fields)
 

@@ -76,7 +76,8 @@ def inspect(address, state, info):
 
 
 def mail(key):
-    """Read only at a normal turn boundary. Never steer or wake on receipt."""
+    """What a new turn begins with. `peers.dispatch` brings notes into a turn that
+    runs already; one never wakes an idle topic."""
     with db.session() as con:
         return [dict(r) for r in peers.pending(con, "topic/" + key)]
 
@@ -142,8 +143,9 @@ def request(source, state, action, target="", body="", *, propose=False, origin=
                 raise ValueError("That topic already has eight unread notes.")
             con.execute("INSERT INTO agent_messages(sender,recipient,body,created,expires) VALUES(?,?,?,?,?)",
                         (who, "topic/" + key, body, now, 253402300799))
-        core.send(dest, f"Note from {who} for the next turn\n{body}", durable=True)
-        return f"Left a note for {where}."
+        core.send(dest, f"Note from {who}\n{body}", durable=True)
+        return (f"Sent to {where}, which reads it in the turn it is running." if key in core._live_turns else
+                f"Left a note for {where}. It doesn't wake the topic, which reads it when its next turn starts.")
     if propose:
         nonce = secrets.token_hex(12)
         with _guard:

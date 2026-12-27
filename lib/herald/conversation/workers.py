@@ -377,7 +377,7 @@ def run(job):
             with db.session() as con:
                 con.execute("UPDATE agent_jobs SET session=? WHERE id=?", (result.session_id, key))
         if (result.ok and not job["writable"] and (result.text or "").strip() == activity.PAUSED
-                and activity.pending_restart()):
+                and activity.pausing()):
             with db.session() as con:
                 paused = con.execute("""UPDATE agent_jobs SET state='waiting',blocked=?
                     WHERE id=? AND state='running' AND session IS NOT NULL""",
@@ -503,7 +503,7 @@ class Supervisor:
                 pace.sample(live)
                 # One that paused and went on may be asked again.
                 self.asked_to_pause &= {r["id"] for r in live}
-                if not activity.pending_restart():
+                if not activity.pausing():
                     look_ahead(con, self.asked_to_pause)
         except Exception:  # noqa: BLE001 -- planning must never hold up the work
             log.exception("usage forecast failed")
@@ -540,7 +540,7 @@ class Supervisor:
             devices.refresh_projects({r[0] for r in con.execute(
                 "SELECT task_id FROM agent_jobs WHERE finished IS NULL AND task_id IS NOT NULL")})
             self.refresh_at = now + 30
-        if activity.pending_restart():
+        if activity.pausing():
             activity.checkpoint_workers(self.asked)
         else:
             self.asked.clear()
@@ -556,7 +556,7 @@ class Supervisor:
                         WHERE id=? AND substr(steering,1,length(?))=?""",
                         (r["steering"], r["id"], r["steering"], r["steering"]))
                     mark_offered(con, r["id"], r["through"])
-        if self.running and not activity.pending_restart():
+        if self.running and not activity.pausing():
             self.nudge(con.execute("SELECT id,attempt,state,engine FROM agent_jobs WHERE state='running'").fetchall(), now)
         if self.running and now >= self.look_at and not (self.looking and self.looking.is_alive()):
             self.look_at = now + 60

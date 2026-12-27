@@ -99,23 +99,31 @@ def active() -> list[dict]:
     return out
 
 
-def request_restart(units: list[str], reason: str, *, patient: bool = False) -> None:
+def request_restart(units: list[str], reason: str, *, soon: bool = False, patient: bool = False) -> None:
     """Ask for a restart without performing one.
 
-    Safe to call from inside a live turn -- it only ever writes a file.
-    Repeated requests preserve the first deadline. A patient request has none:
-    it waits until every worker has paused at a point of its own choosing, and a
-    later ordinary request does not take that away.
+    Safe to call from inside a live turn -- it only ever writes a file. By
+    default it waits until no chat turn and no worker runs, and none of them
+    notices it. `soon` asks running workers to pause at a safe point and, after
+    `RESTART_GRACE`, interrupts those that have not; with `patient` too it waits
+    for all of them. A later request can hurry an earlier one, never slow it
+    down, and keeps its deadline.
     """
-    before = pending_restart() or {}
-    patient = patient or bool(before.get("patient"))
     RESTART_REQUEST.parent.mkdir(parents=True, exist_ok=True)
+    before = pending_restart() or {}
+    patient = (soon and patient) or bool(before.get("patient"))
+    soon = soon or patient or "requested_at" in before
+    how = ({"patient": True} if patient else {"requested_at": before.get("requested_at", time.time())} if soon
+           else {"when_idle": True})
     tmp = RESTART_REQUEST.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({
-        "units": units, "reason": reason,
-        **({"patient": True} if patient else {"requested_at": before.get("requested_at", time.time())}),
-    }))
+    tmp.write_text(json.dumps({"units": units, "reason": reason, **how}))
     os.replace(tmp, RESTART_REQUEST)
+
+
+def pausing() -> dict | None:
+    """The pending restart, if running workers are to pause for it."""
+    request = pending_restart()
+    return None if not request or request.get("when_idle") else request
 
 
 def pending_restart() -> dict | None:

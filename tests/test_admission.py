@@ -61,10 +61,46 @@ class Admission(test_worker_logins.Fixture):
     def test_a_patient_restart_has_no_deadline(self):
         with mock.patch.object(activity, "RESTART_REQUEST", self.tmp / "restart.json"), \
                 mock.patch.object(activity, "pending_restart", new=self.read_request):
-            activity.request_restart(["test"], "first", patient=True)
+            activity.request_restart(["test"], "first", soon=True, patient=True)
             activity.request_restart(["test"], "another session's")
             self.assertNotIn("requested_at", self.read_request())
             self.assertFalse(activity.expired(self.read_request()))
+
+    def test_a_restart_leaves_running_sessions_alone_by_default(self):
+        with mock.patch.object(activity, "RESTART_REQUEST", self.tmp / "restart.json"), \
+                mock.patch.object(activity, "pending_restart", new=self.read_request), \
+                mock.patch.object(activity, "active", return_value=[]), \
+                mock.patch.object(think, "steer", return_value=True) as steer, \
+                mock.patch.object(core.subprocess, "run") as restart:
+            activity.request_restart(["test"], "a change")
+            self.assertIsNone(activity.pausing())
+            job = self.start_one("edit")
+            workers.claim(self.con, 0)
+            with self.con:
+                self.con.execute("UPDATE agent_jobs SET session='saved'")
+                self.con.execute("""INSERT INTO waits(id,topic,generation,worker,kind,target,created)
+                    VALUES('w','topic','g',?,'process','42',1)""", (job["id"],))
+            supervisor = workers.Supervisor(self.state)
+            supervisor.running[job["id"]] = mock.Mock(is_alive=lambda: True)
+            supervisor.look_at = time.time() + 99
+            with mock.patch.object(think, "asleep", return_value=True), mock.patch.object(activity, "expired", return_value=False):
+                supervisor.tick(self.con)
+                core._maybe_restart()  # held open by a command of its own, which a restart would end
+            restart.assert_not_called()
+            steer.assert_not_called()
+            with self.con:
+                self.con.execute("UPDATE agent_jobs SET state='waiting'")
+            core._maybe_restart()
+            restart.assert_called_once()
+
+    def test_a_request_can_hurry_an_earlier_one(self):
+        with mock.patch.object(activity, "RESTART_REQUEST", self.tmp / "restart.json"), \
+                mock.patch.object(activity, "pending_restart", new=self.read_request):
+            activity.request_restart(["test"], "whenever")
+            activity.request_restart(["test"], "now please", soon=True)
+            self.assertIn("requested_at", self.read_request())
+            activity.request_restart(["test"], "whenever")
+            self.assertIn("requested_at", self.read_request())
 
     def test_claims_are_all_or_nothing(self):
         a, b = "repo:project/main", "repo:project/deploy/staging"
@@ -132,9 +168,10 @@ class Admission(test_worker_logins.Fixture):
     def test_repeated_requests_keep_the_deadline(self):
         with mock.patch.object(activity, "RESTART_REQUEST", self.tmp / "restart.json"), \
                 mock.patch.object(activity, "pending_restart", new=self.read_request):
-            activity.request_restart(["test"], "initial")
+            activity.request_restart(["test"], "initial", soon=True)
             first = self.read_request()["requested_at"]
             activity.request_restart(["test"], "again")
+            self.assertTrue(activity.pausing())
             self.assertEqual(self.read_request()["requested_at"], first)
 
     def read_request(self):

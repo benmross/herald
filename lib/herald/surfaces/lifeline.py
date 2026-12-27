@@ -38,7 +38,7 @@ def switch_back() -> None:
     config.reload()
     enabled = [n for n in (config.get("surfaces.enabled") or []) if n != "telegram"]
     config.set_users({"surfaces.enabled": ["telegram", *enabled], "surfaces.primary": "telegram"})
-    activity.request_restart(["herald-telegram.service"], "switched back to Telegram from its lifeline")
+    activity.request_restart(["herald-telegram.service"], "switched back to Telegram from its lifeline", soon=True)
 
 
 def handle(update: dict, where: str, told: dict) -> bool:

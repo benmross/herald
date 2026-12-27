@@ -357,16 +357,16 @@ These coordinate with exclusive device claims on the same names. They cannot
 prevent direct shell writes. Use `--peers topic` to limit worker messages to
 the parent topic or `--peers off` to disable peer messaging.
 
-For maintenance, use `herald restart herald-telegram.service --defer`.
-The supervisor asks steerable workers to pause, including those launched
-during the five-minute grace period. Writers save a wait and end their turn.
-Once a result is held only by background work, a saved wait is enough for
-the bridge to restart. Readers can pause without writing a wait.
-The older `--checkpoint-workers` flag still reaches older bridges.
+For maintenance, use `herald restart herald-telegram.service --defer`. It waits
+until no chat turn and no worker runs, however long that takes, and nothing that
+runs is told or interrupted. Workers that wait for a job or a time don't count.
 
-Add `--patient` when no worker may be interrupted. The restart then has no deadline
-and happens once every worker has paused by itself. A later ordinary request does
-not bring the deadline back.
+Add `--soon` when the new version is wanted earlier. The supervisor then asks
+steerable workers to pause, including those launched meanwhile. Writers save a wait
+and end their turn, and readers can pause without one. Once a result is held only by
+background work, a saved wait is enough. Workers that have not paused after five
+minutes are interrupted. `--soon --patient` has no such deadline and waits for all
+of them. A later request can hurry an earlier one, never slow it down.
 
 At the deadline, interrupted workers with saved sessions resume under the
 same assignment after restart. Open waits still govern when they resume.
