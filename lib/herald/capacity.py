@@ -44,6 +44,39 @@ def codex(row):
     return urgency([(w['used_percent'], w['resets_at']) for w in row["windows"]]) / share(row)
 
 
+#: What a worker takes from a 5-hour window, in percent of the smallest plan's.
+#: Measured 24 to 26 December 2026: a builder used 30 to 45 percent of a Pro
+#: window and 5 to 7 percent of a Max 5x one. A reader or judge took far less.
+WRITER, READER = 40, 10
+
+
+def need(writable, long=False):
+    return WRITER if writable or long else READER
+
+
+def left(row, model=None):
+    """What the short window still holds for one more worker, in percent of the
+    smallest plan's window, after what running workers are expected to take."""
+    if "organizationUuid" in row:
+        from . import claude_accounts as ca
+        used = float(((row.get("usage") or {}).get("fiveHour") or {}).get("pct") or 0)
+        free = (100 - used - ca.reserved(row)) * ca.capacity(row)
+    else:
+        free = 100 - min(row["windows"], key=lambda w: w.get("window_minutes") or 0)["used_percent"]
+    now = time.time()
+    with lock:
+        # What a running worker has used shows in the reading as it goes.
+        return free - sum(n * max(.25, 1 - (now - at) / 3600) for at, n in _taken.get(key_for(row), {}).values())
+
+
+def fits(row, model, wanted):
+    """Sort key: every login with room for the work is equal here, whatever its
+    percentage says, and one without comes after them, the fullest last. On 26
+    December 2026 two builders went to a small plan because its window was about
+    to reset, and both stopped in the middle at its limit."""
+    return -min(wanted, round(left(row, model), 1)) if wanted else 0
+
+
 def rank(score):
     # Outside an actual reset horizon keep the established plan / room rules.
     return round(score, 2) if config.get('engines.optimize_resets', True) else 0
@@ -54,6 +87,7 @@ def rank(score):
 
 lock = threading.RLock()
 _busy = {}
+_taken = {}  # login -> {token: (start, expected use)} of its running workers
 
 
 def key_for(row):
@@ -86,34 +120,37 @@ def chat_load(row, scope):
 
 
 @contextlib.contextmanager
-def allocate(engine, model, session=None, *, login=None, long=False):
+def allocate(engine, model, session=None, *, login=None, long=False, need=0):
     """Pick and count the login of a worker. A saved session keeps its own; a
-    fresh one takes the named login, or the one with most room if it is long."""
+    fresh one takes the named login, or one with room for what it `need`s,
+    and of those the one with most room if it is long."""
     from . import claude_accounts, codex_accounts
     with lock:
         row = None
         options = {}
         if engine == "claude" and claude_accounts.enabled():
             row = (claude_accounts.manual_target(claude_accounts.accounts(), login, model) if login and not session
-                   else claude_accounts.select(session, model, long=long))
+                   else claude_accounts.select(session, model, long=long, need=need))
             options["claude_account_preference"] = claude_accounts.identity(row)
         if engine == "codex" and codex_accounts.enabled():
             row = (codex_accounts.target(codex_accounts.accounts(), login) if login and not session
-                   else codex_accounts.select(session, long=long))
+                   else codex_accounts.select(session, long=long, need=need))
             options["codex_account_preference"] = codex_accounts.identity(row)
         if row and session:
             used = claude_accounts.pressure(row, model) if engine == "claude" else codex_accounts.pressure(row)
             if used == 100:
                 raise Exhausted(f"{engine} login is at its usage limit. Wait for reset or move the assignment.")
         if row:
-            key = key_for(row)
+            key, token = key_for(row), object()
             _busy[key] = _busy.get(key, 0) + 1
+            _taken.setdefault(key, {})[token] = (time.time(), need)
     try:
         yield options
     finally:
         if row:
             with lock:
                 _busy[key] -= 1
+                _taken[key].pop(token, None)
 
 
 def verified_reset(engine, model, session, *, fresh=False):

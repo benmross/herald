@@ -99,16 +99,21 @@ def active() -> list[dict]:
     return out
 
 
-def request_restart(units: list[str], reason: str) -> None:
+def request_restart(units: list[str], reason: str, *, patient: bool = False) -> None:
     """Ask for a restart without performing one.
 
     Safe to call from inside a live turn -- it only ever writes a file.
-    Repeated requests preserve the first deadline.
+    Repeated requests preserve the first deadline. A patient request has none:
+    it waits until every worker has paused at a point of its own choosing, and a
+    later ordinary request does not take that away.
     """
+    before = pending_restart() or {}
+    patient = patient or bool(before.get("patient"))
     RESTART_REQUEST.parent.mkdir(parents=True, exist_ok=True)
     tmp = RESTART_REQUEST.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps({
-        "units": units, "reason": reason, "requested_at": (pending_restart() or {}).get("requested_at", time.time()),
+        "units": units, "reason": reason,
+        **({"patient": True} if patient else {"requested_at": before.get("requested_at", time.time())}),
     }))
     os.replace(tmp, RESTART_REQUEST)
 

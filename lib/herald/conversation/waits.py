@@ -6,13 +6,14 @@ own, so one that does not answer holds up nothing else.
 """
 from __future__ import annotations
 
+from functools import partial
 import json
 import logging
 import threading
 import time
 import uuid
 
-from .. import activity, db, jobs, longrun, tgturns, think, waiting
+from .. import activity, agents, db, jobs, longrun, tgturns, think, waiting
 from ..surfaces import Address
 from . import core, wakes
 
@@ -77,13 +78,15 @@ def deliver(state, rows) -> None:
             lock.release()
 
 
-def resume_worker(con, rows) -> None:
+def resume_worker(con, rows) -> bool:
     """A parked worker goes back into the queue with what it waited for."""
     if con.execute("UPDATE agent_jobs SET state='queued',steering=coalesce(steering,'')||? WHERE id=? AND state='waiting' AND retry_at IS NULL",
                    ("\n" + waiting.message(rows), rows[0]["worker"])).rowcount:
         con.executemany("""UPDATE waits SET state='delivered',
             turn=(SELECT 'worker:' || attempt FROM agent_jobs WHERE id=waits.worker)
             WHERE id=?""", [(r["id"],) for r in rows])
+        return True
+    return False
 
 
 def look_after(state, topic: str) -> None:
@@ -145,8 +148,12 @@ class Watcher:
 
     def tick(self) -> None:
         jobs.tidy()
+        stopping = jobs.stopping()
         for ident in jobs.due():
-            self._look("job:" + ident, jobs.follow, ident)
+            if ident in stopping:
+                self._look("stop:" + ident, jobs.follow, ident)
+            else:
+                self._look("job:" + ident, partial(jobs.follow, hold=True), ident)
         for machine in jobs.waiting_machines():
             self._look("machine:" + machine, jobs.admit, machine)
         with db.session() as con:
@@ -155,10 +162,10 @@ class Watcher:
             told: dict[tuple, list] = {}
             for r in con.execute("SELECT * FROM waits WHERE state='fired' ORDER BY fired").fetchall():
                 told.setdefault((r["topic"], r["generation"], r["worker"]), []).append(dict(r))
-            for (_, _, worker), rows in told.items():
-                if worker:
-                    resume_worker(con, rows)
+            resumed = [resume_worker(con, rows) for (_, _, worker), rows in told.items() if worker]
             runs = [r[0] for r in con.execute("SELECT topic FROM topic_runs WHERE state='watching'")]
+        if any(resumed):
+            agents.changed.set()
         for ident in due:
             self._look("wait:" + ident, waiting.check, ident)
         if activity.restarting:
@@ -177,4 +184,5 @@ class Watcher:
                 self.tick()
             except Exception:  # noqa: BLE001
                 log.exception("watcher tick failed")
-            time.sleep(1)
+            jobs.ended.wait(1)
+            jobs.ended.clear()

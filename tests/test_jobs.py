@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -105,6 +106,31 @@ class Running(Fixture):
         self.assertGreaterEqual(a["finished"] - a["started"], 1)
         self.assertEqual((b["state"], b["exit_code"]), ("failed", 7))
         self.assertEqual(devices.leases(), [])
+
+    def test_its_end_is_noticed_at_once(self):
+        a = self.submit("short", "sleep 2")
+        self.until(lambda: self.state(a) == "running")
+        jobs.ended.clear()
+        while self.state(a) not in jobs.ENDED:
+            jobs.follow(a["id"], hold=True)
+        self.assertTrue(jobs.ended.is_set())
+        self.assertLess(time.time() - (self.tmp / "herald-jobs" / f"{a['id']}-1" / "result").stat().st_mtime, 1.5)
+
+    def test_a_held_look_does_not_undo_a_stop(self):
+        a = self.submit("long", "sleep 60")
+        self.until(lambda: self.state(a) == "running")
+        looking = threading.Thread(target=jobs.follow, args=(a["id"],), kwargs={"hold": True})
+        with db.session() as con:
+            con.execute("UPDATE device_jobs SET next_at=0")
+        looking.start()
+        time.sleep(0.6)
+        self.assertTrue(looking.is_alive())
+        jobs.cancel(a["id"])
+        self.assertEqual(jobs.stopping(), {a["id"]})
+        jobs.follow(a["id"])
+        looking.join(5)
+        self.assertFalse(looking.is_alive())
+        self.assertEqual(self.state(a), "cancelled")
 
     def test_it_waits_behind_an_exclusive_claim_and_not_behind_a_shared_one(self):
         lease, _ = devices.claim("box", "a person's VM", exclusive=True, by="session")

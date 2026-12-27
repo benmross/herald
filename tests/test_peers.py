@@ -55,6 +55,19 @@ class Coordination(test_managed_agents.Managed):
         with self.assertRaises(ValueError):
             peers.command(stale, Args(operation="peers"))
 
+    def test_parent_names_its_worker(self):
+        job = self.launch("build", write=True)
+        with peers.online(self.ctx):
+            tell = lambda who: peers.command(self.ctx, Args(operation="tell", peer=who, message="hello"))  # noqa: E731
+            with self.assertRaisesRegex(ValueError, "followup " + job["id"]):
+                tell("build")
+            workers.claim(self.con, 1)
+            with peers.online(dict(worker=job["id"]), job):
+                self.assertTrue(tell("build") and tell(job["id"]))
+                self.assertEqual({r["recipient"] for r in peers.command(self.ctx, Args(operation="inbox"))}, {"work-" + job["id"]})
+            with self.assertRaisesRegex(ValueError, "followup"):
+                tell("somebody")
+
     def test_reply_after_sender_yields(self):
         other = dict(self.ctx, topic="another")
         with peers.online(other):

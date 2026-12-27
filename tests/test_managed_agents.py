@@ -27,9 +27,9 @@ class Managed(Fixture):
         self.ts.update(agent_generation="g", engine="codex", session_id="original")
         self.ctx = dict(topic=KEY, generation="g", address=ADDRESS.to_dict(), turn="t")
 
-    def launch(self, name="review", engine="claude", write=False, ctx=None):
+    def launch(self, name="review", engine="claude", write=False, ctx=None, **kw):
         args = Args(engine=engine, model="exact", effort="high", name=name, key=None, cwd=".",
-                    write=write, brief="review changes", brief_file=None)
+                    write=write, brief="review changes", brief_file=None, **kw)
         return agents.start(ctx or self.ctx, args)
 
     def rows(self):

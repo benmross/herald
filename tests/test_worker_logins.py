@@ -32,6 +32,7 @@ class Fixture(test_managed_agents.Managed):
             p.start()
             self.addCleanup(p.stop)
         capacity._busy.clear()
+        capacity._taken.clear()
 
     @staticmethod
     def reset(row, seconds):
@@ -86,6 +87,28 @@ class Choosing(Fixture):
         with capacity.chat_load(row, self.ctx), capacity.chat_load(row, dict(worker="w")):
             self.assertEqual(capacity.share(row), 2)
         self.assertEqual(capacity.share(row), 1)
+
+    def test_a_writer_does_not_go_where_it_would_stop_in_the_middle(self):
+        # 26 December: the small plan's window was about to reset, so it looked like the bargain.
+        big, small = self.rows_
+        big["plan"] = {"label": "Max 5x", "tier": "default_claude_max_5x", "expired": False}
+        small["plan"] = {"label": "Pro", "tier": "pro", "expired": False}
+        big["usage"]["fiveHour"]["pct"], small["usage"]["fiveHour"]["pct"] = 60, 70
+        self.reset(small, 600)
+        self.reset(big, 9000)
+        self.assertEqual(self.took(name="reader", write=False), small["email"])
+        self.assertEqual(self.took(name="builder"), big["email"])
+        small["usage"]["fiveHour"]["pct"] = 0
+        with capacity.allocate("claude", "exact", login="2", need=capacity.WRITER), \
+                capacity.allocate("claude", "exact", login="2", need=capacity.WRITER):
+            self.assertLess(capacity.left(small), capacity.WRITER)
+            self.assertEqual(self.took(name="third"), big["email"])
+        self.assertEqual(capacity.left(small), 100)
+
+    def test_a_limit_puts_the_way_on_first(self):
+        self.start(name="long report")
+        self.run_next(think.Result(ok=False, rate_limited=True, error="limit", text="word " * 3000, session_id="old-session"))
+        self.assertIn("herald agent move", workers.reports(self.rows()))
 
     def test_a_named_login(self):
         self.assertEqual(self.took(name="a", login="1", long=True), self.rows_[0]["email"])

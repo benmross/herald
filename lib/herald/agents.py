@@ -53,10 +53,11 @@ def instruction():
             + peers.GUIDE + "For permitted independent work use herald agent start --name NAME [--engine ENGINE] "
             "[--model ID --effort LEVEL] 'brief'. " + choice
             + "Use herald agent models for exact choices. Default read-only. For writes add --write --cwd DIR "
-            "with separate ownership. Limit queue access with --no-jobs or repeated --job-machine NAME. Engines' own subagent tools are off, so delegate only this way. "
+            "with separate ownership. Workers start with the files linked to this topic; add --no-topic-files for a blind judge or author. Limit queue access with --no-jobs or repeated --job-machine NAME. Engines' own subagent tools are off, so delegate only this way. "
             "For shared branches or deployments reserve repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV via "
             "herald devices claim --exclusive, or --owns on a writer. Queue unattended work with --long --wait-reset even when a login is near its limit. Use an explicit engine without --login, "
             "and --peers topic or off to narrow coordination. "
+            "Link a ledger note to this topic with herald agent topic link . NAME when the user asks. "
             "Reuse a worker with herald agent followup ID 'message' (live or finished) or "
             "herald agent resume ID [message] after it stops. Use the returned ID for the next report. "
             "To wait for a machine job, unit, process or log line run herald wait and end the turn; no model polls. "
@@ -170,7 +171,8 @@ def start(ctx, args, *, previous=None):
     resources = sorted(set(getattr(args, "owns", None) or []))
     if resources and (not args.write or any(not re.fullmatch(r"repo:[\w.-]+/[\w./-]+", r) for r in resources)):
         raise ValueError("--owns requires a writer and repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV")
-    rules = dict(owns=resources, peers=getattr(args, "peers", "all"), wait_reset=getattr(args, "wait_reset", False))
+    rules = dict(owns=resources, peers=getattr(args, "peers", "all"), wait_reset=getattr(args, "wait_reset", False),
+                 topic_files=not getattr(args, "no_topic_files", False))
     device = getattr(args, "device", None)
     if device:
         from . import devices
@@ -186,7 +188,12 @@ def start(ctx, args, *, previous=None):
     if login:
         if args.engine == "auto":
             raise ValueError("Name the engine whose login this is")
-        login = login_label(*named_login(engine, model, login))
+        engine_, chosen = named_login(engine, model, login)
+        login = login_label(engine_, chosen)
+        room, wanted = capacity.left(chosen, model), capacity.need(args.write, long)
+        if room < wanted:
+            print(f"Note: {login} has about {max(0, room):.0f} of the {wanted} points such a worker uses in a 5-hour "
+                  "window. It may stop at the limit in the middle. Omit --login to let Herald choose.")
     job = uuid.uuid4().hex[:16]
     key = args.key or ctx.get("root", ctx["turn"]) + "/" + args.name
     with db.session() as con:
@@ -205,7 +212,9 @@ def start(ctx, args, *, previous=None):
              login, long, previous["task_id"] if previous else job, policy, encoded))
         row = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND assignment=?",
                           (ctx["topic"], ctx["generation"], key)).fetchone()
-        if row["policy"] != encoded and (row["policy"] or rules != dict(owns=[], peers="all", wait_reset=False)):
+        # A row from before a field existed is the same assignment if the rest agrees.
+        saved = {"owns": [], "peers": "all", "wait_reset": False, "topic_files": rules["topic_files"], **json.loads(row["policy"] or "{}")}
+        if not previous and saved != rules:
             raise ValueError("Assignment key reused with a different policy")
         if row["job_machines"] != policy or (row["brief"], row["cwd"], row["writable"], row["device"]) != (
                 brief, str(cwd), args.write, device) or (
@@ -402,6 +411,8 @@ def register(sub):
     launch.add_argument("--device", help="queue until an exclusive machine claim is available")
     launch.add_argument("--owns", action="append", help="exclusive repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV (repeatable)")
     launch.add_argument("--peers", choices=("all", "topic", "off"), default="all", help="internal coordination scope")
+    launch.add_argument("--no-topic-files", action="store_true",
+                        help="don't give it the notes linked to this topic, for a worker that must not know the background")
     launch.add_argument("--wait-reset", action="store_true", help="queue unpinned new work or resume a saved worker after a verified login reset")
     jobs = launch.add_mutually_exclusive_group()
     jobs.add_argument("--job-machine", dest="job_machines", action="append", metavar="NAME",
@@ -427,9 +438,10 @@ def register(sub):
         action.add_argument("message", nargs="?" if name == "resume" else None)
         action.add_argument("--key", help="deduplicate a continuation across parent turns")
     topic = actions.add_parser("topic", help="inspect or leave notes for any nonprivate app topic, or propose an owner control")
-    topic.add_argument("action", choices=("list", "show", "note", "run", "steer", "stop", "new", "model", "effort"))
-    topic.add_argument("target", nargs="?", default="", help="topic number or exact name")
-    topic.add_argument("body", nargs="?", default="", help="text, engine/model, or level. Controls require an owner tap.")
+    topic.add_argument("action", choices=("list", "show", "note", "run", "steer", "stop", "new", "model", "effort", "files", "link", "unlink"))
+    topic.add_argument("target", nargs="?", default="", help="topic number or exact name. For files, link and unlink, . is this topic")
+    topic.add_argument("body", nargs="?", default="", help="text, engine/model, level, or a ledger note. Controls require an owner tap.")
+    topic.add_argument("--force", action="store_true", help="link a note although it is over the size limit")
     actions.add_parser("peers", help="list live nonprivate participants across topics")
     tell = actions.add_parser("tell", help="queue an internal note for a live peer, expires after an hour")
     tell.add_argument("peer")
@@ -461,8 +473,8 @@ def command(args):
         if args.operation == "topic":
             from .surfaces.app import AppSurface, SurfaceError, _ABSENT
             try:
-                result = AppSurface()._rpc("topic", token=ctx.get("peer_token", ""), action=args.action,
-                                           target=args.target, body=args.body)
+                result = AppSurface()._rpc("topic", token=ctx.get("peer_token", ""), action=args.action, target=args.target,
+                                           body=args.body + (" --force" if args.force else ""))
             except SurfaceError as exc:
                 raise ValueError(str(exc)) from exc
             if result is _ABSENT:

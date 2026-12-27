@@ -379,6 +379,12 @@ GET /v1/context?thread=1042
 - `account` is the subscription account's alias or address when account
   routing is on, else null. `session.started` is null for a session older
   than this server that has no recorded run.
+- `topic_files`: the notes linked to the topic, {files: [{path, words, bytes,
+  changed, forced, missing}], words, warn_words, max_words, warning}.
+  `GET /v1/topic-files` returns {available: [{path, title, words, changed}]}, the
+  notes that can be linked. `POST /v1/topic-files` {thread, action: link|unlink,
+  path, force?} returns the new `topic_files`. Over the size limit nothing is linked
+  and the answer has `too_large`, the reason; send it again with `force: true`.
 - `requests`: questions, approvals and choices still showing buttons.
   `todos`: the running turn's plan, else the latest one recorded. `agents`:
   the running turn's subagents, else those of the latest turn that had any.

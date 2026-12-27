@@ -46,6 +46,28 @@ When enabled, Claude loads its own `MEMORY.md` index automatically; Herald does
 not copy it into the prompt. A user's install may disable it after reconciling
 unique knowledge into the ledger.
 
+## Linked files
+
+`/files link NAME`, the Reference files card in the app, or `herald agent topic
+link . NAME` links a note under `state/areas`, `state/projects` or `state/reference`
+to a topic. `/files` lists what is linked and its size. `lib/herald/topicfiles.py`
+puts the whole current text into the first input of every fresh session of the
+topic (first start, `/new`, a handoff, another engine) and of its workers, on every
+engine. It comes after the static rules and before the session card, so the text
+that stays the same between sessions is one prefix.
+
+What a session was given is stored under its session ID. If the file changes, the
+next turn or follow-up gets the difference, or one line when it is a rewrite. A
+file linked while a session runs is named to it, not inserted. A worker is never
+told of a file it did not start with, as it may be one started without them on purpose.
+
+Linked files are the user's own memory: context, never a permission. Other folders
+and other file types are refused, also through a symlink. Over `topic_files.warn_words`
+in total the listing warns, and over `max_words` linking needs `--force`. A private
+session reads them and stores nothing. A missing file is reported in the
+conversation and the turn goes on. An agent can link files to its own topic, which
+says so there; for another topic the user confirms with a tap.
+
 ## Size and ownership
 
 Shared startup rules contain authorization boundaries, privacy, evidence

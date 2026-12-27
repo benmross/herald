@@ -10,14 +10,16 @@ import secrets
 import threading
 import time
 
-from .. import db, longrun, peers, tgturns, think, topicstatus, transcripts
+from .. import db, longrun, peers, tgturns, think, topicfiles, topicstatus, transcripts
 from ..surfaces import Address, Button, SurfaceError
 from . import core
 
-ACTIONS = ("list", "show", "note", "run", "steer", "stop", "new", "model", "effort")
+FILE_ACTIONS = ("files", "link", "unlink")
+ACTIONS = ("list", "show", "note", "run", "steer", "stop", "new", "model", "effort", *FILE_ACTIONS)
 HELP = ("/topic list or /topic show NAME\n/topic note NAME message\n/topic run NAME request\n"
         "/topic steer NAME update\n/topic stop NAME or /topic new NAME\n"
-        "/topic model NAME engine/model or /topic effort NAME level\nUse the number for multiword names.")
+        "/topic model NAME engine/model or /topic effort NAME level\n"
+        "/topic files NAME, /topic link NAME file or /topic unlink NAME file\nUse the number for multiword names.")
 _pending = {}
 _guard = threading.Lock()
 
@@ -83,11 +85,28 @@ def label(info):
     return f"{info['name']} (#{info['number']})"
 
 
+def file_request(key, action, body):
+    """List, link or unlink the notes a topic's new sessions start with."""
+    body = body.strip()
+    force = body.endswith("--force")
+    name = body.removesuffix("--force").strip()
+    with db.session() as con:
+        if action == "files":
+            return topicfiles.describe(topicfiles.listing(con, key))
+        if action == "unlink":
+            return topicfiles.describe(topicfiles.unlink(con, key, name))
+        try:
+            return topicfiles.describe(topicfiles.link(con, key, name, force=force))
+        except topicfiles.TooLarge as exc:
+            raise ValueError(f"{exc} Add --force to link it anyway.") from exc
+
+
 def request(source, state, action, target="", body="", *, propose=False, origin=None):
     topics = directory(source, state)
     if action == "list":
         return list(topics.values())
-    hits = [k for k, v in topics.items() if v["number"] == target.removeprefix("#")]
+    hits = [source.key] if target in ("", ".") and action in FILE_ACTIONS else [
+        k for k, v in topics.items() if v["number"] == target.removeprefix("#")]
     if not hits:
         hits = [k for k, v in topics.items() if v["name"].casefold() == target.casefold()]
     if len(hits) != 1:
@@ -96,10 +115,22 @@ def request(source, state, action, target="", body="", *, propose=False, origin=
     dest = core.surface_of(source).address_for(key)
     if action == "show":
         return inspect(dest, state, topics[key])
+    if action in FILE_ACTIONS and dest:
+        if core.is_private(key) or core.is_private(source.key):
+            raise ValueError("Topic unavailable.")
+        # An agent changes its own topic at once and says so there. Another
+        # topic's sessions are the owner's to change: a command, or a tap.
+        if action == "files" or not propose or key == source.key:
+            text = file_request(key, action, body)
+            if propose and action != "files":
+                core.send(dest, text)
+            return text if key == source.key else f"{label(topics[key])}\n{text}"
+        if action == "link":
+            topicfiles.resolve(body.strip().removesuffix("--force"))
     if source.key == key or action not in ACTIONS or not dest:
         raise ValueError(HELP)
     body = body.strip()
-    if bool(body) != (action in ("note", "run", "steer", "model", "effort")) or len(body) > 2400:
+    if bool(body) != (action in ("note", "run", "steer", "model", "effort", "link", "unlink")) or len(body) > 2400:
         raise ValueError(HELP)
     who, where = label(topics[source.key]), label(topics[key])
     if action == "note":
@@ -196,7 +227,7 @@ def rpc(token, action, target, body):
     live = core._live_turns.get(key)
     if not live or live.address.surface != "app" or core.state["threads"][key].get("agent_generation") != row["generation"]:
         raise ValueError("The requesting conversation changed.")
-    if action not in ("list", "show", "note"):
+    if action not in ("list", "show", "note", "files") and not (action in FILE_ACTIONS and target in ("", ".")):
         turn = tgturns.get(core._running_turns.get(key))
         payload = json.loads(turn["payload"]) if turn else {}
         if not payload.get("ref") or (payload.get("meta") or {}).get("herald_input"):
@@ -241,6 +272,22 @@ def handle(inbound, state):
             core.send(inbound.address, result)
     except (ValueError, RuntimeError, OSError, SurfaceError) as exc:
         core.send(inbound.address, str(exc))
+
+
+def handle_files(inbound):
+    """/files, /files link NAME [--force], /files unlink NAME. Answered without a model."""
+    if not inbound.owner or inbound.edited:
+        return
+    _, action, body = (inbound.text.strip().split(None, 2) + ["", ""])[:3]
+    try:
+        if action not in ("", "link", "unlink"):
+            raise ValueError("Use /files, /files link NAME or /files unlink NAME.")
+        if action and core.is_private(inbound.key):
+            raise ValueError("Private mode saves nothing. Leave it before linking or unlinking files.")
+        text = file_request(inbound.key, action or "files", body)
+    except (ValueError, OSError) as exc:
+        text = str(exc)
+    core.send(inbound.address, text)
 
 
 def report(dest, state, sources, result):

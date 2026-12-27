@@ -330,6 +330,9 @@ def cmd_restart(args) -> int:
     if getattr(args, "checkpoint_workers", False) and not args.defer:
         print("--checkpoint-workers requires --defer", file=sys.stderr)
         return 2
+    if getattr(args, "patient", False) and not args.defer:
+        print("--patient requires --defer", file=sys.stderr)
+        return 2
     if cmd_check(args) != 0:
         print(_c("\nnot restarting: fix the failures above first", BAD),
               file=sys.stderr)
@@ -340,12 +343,14 @@ def cmd_restart(args) -> int:
         deferrable = [u for u in units if u == "herald-telegram.service"]
         skipped = [u for u in units if u != "herald-telegram.service"]
         if deferrable:
-            activity.request_restart(deferrable, args.reason or "requested")
+            activity.request_restart(deferrable, args.reason or "requested", patient=getattr(args, "patient", False))
             if getattr(args, "checkpoint_workers", False):
                 # Also reach a bridge still running the pre-automatic supervisor.
                 print(f"  asked {activity.checkpoint_workers()} active writer(s) to checkpoint")
             print(f"  requested: {', '.join(deferrable)} "
-                  f"(workers will be asked to pause, new work may start for five minutes)")
+                  + ("(no deadline: it waits until every worker has paused at a safe point)"
+                     if (activity.pending_restart() or {}).get("patient") else
+                     "(workers will be asked to pause, new work may start for five minutes)"))
         for u in skipped:
             print(f"  skipped {u}: no idle signal for this surface -- "
                   f"restart it by hand (`herald restart {u}`) when nothing "
@@ -3576,6 +3581,9 @@ def main() -> int:
     rs.add_argument("--defer", action="store_true",
                     help="request a restart instead of doing one now -- safe "
                          "mid-turn; see cmd_restart's docstring")
+    rs.add_argument("--patient", action="store_true",
+                    help="with --defer: no five-minute deadline, so no worker is interrupted; "
+                         "waits until each has paused at a safe point of its own")
     rs.add_argument("--checkpoint-workers", action="store_true",
                     help="compatibility flag, now automatic with --defer")
     rs.add_argument("--reason", help="why, for whoever reads the request later")

@@ -203,11 +203,24 @@ class Api(Harness):
             self.store.set_private(thread, True)
             self.assertEqual(fetch(thread), (200, {"prompt": None}))
 
+    def test_topic_files_are_linked_from_the_app(self):
+        thread = self.topic()
+        self.surface.core = mock.Mock()
+        self.surface.core.topic_files.return_value = {"files": [], "too_large": "too long"}
+        status, answer = self.app("POST", "/v1/topic-files", {"thread": thread, "action": "link", "path": "state/areas/A.md"})
+        self.assertEqual((status, answer["too_large"]), (200, "too long"))
+        self.surface.core.topic_files.assert_called_once_with(self.address(thread), "link", "state/areas/A.md", False)
+        self.surface.core.topic_files.side_effect = ValueError("no such note")
+        self.assertEqual(self.app("POST", "/v1/topic-files", {"thread": thread, "action": "link", "path": "x"})[0], 400)
+        with mock.patch("herald.topicfiles.available", return_value=[{"path": "state/areas/A.md"}]):
+            self.assertEqual(self.app("GET", "/v1/topic-files")[1]["available"][0]["path"], "state/areas/A.md")
+
     def test_context_groups_only_started_runs_of_the_same_worker_session(self):
         thread = self.topic()
         topic = self.address(thread).key
         self.surface.core = mock.Mock()
         self.surface.core.context.return_value = {}
+        self.surface.core.topic_files.return_value = {"files": []}
         con = sqlite3.connect(":memory:", check_same_thread=False)
         self.addCleanup(con.close)
         con.row_factory = sqlite3.Row

@@ -8,13 +8,20 @@ from pathlib import Path
 import threading
 import time
 
-from .. import activity, admission, agents, capacity, config, db, devices, handoff, peers, think, waiting
+from .. import activity, admission, agents, capacity, config, db, devices, handoff, peers, think, topicfiles, waiting
 from .. import claude_accounts, codex_accounts
 from ..surfaces import Address
 from . import core, wakes
 from .working import AgentCard, Working
 
 log = logging.getLogger(__name__)
+
+
+HELD_OPEN = 60
+LEFTOVER = ("\nHerald maintenance: you ended your turn, but a background command you started still runs and keeps this "
+            "assignment open. If you don't need it, stop it and then repeat your last message in full, since only your "
+            "last message is delivered. If you still need its result, end your turn again and you will continue when it "
+            "ends. No new permissions.")
 
 
 def overlaps(left, right):
@@ -202,6 +209,7 @@ def run(job):
     key = job["id"]
     view = None
     partial = []
+    given = None
     fresh = False
     try:
         try:
@@ -211,6 +219,8 @@ def run(job):
 
         def progress(event):
             if event.kind == "session":
+                if given:
+                    given.began(event.text)
                 with db.session() as con:
                     con.execute("UPDATE agent_jobs SET session=? WHERE id=?", (event.text, key))
             elif event.kind in ("interim", "commentary", "text"):
@@ -230,7 +240,8 @@ def run(job):
             rules += " Commands that only look, here or on a configured machine, run through the herald view tool."
         if job["writable"]:
             rules += (" To wait for something long, run herald wait (see its help) and end your turn. "
-                      "You continue here when it is over, and that is not your report yet.")
+                      "You continue here when it is over, and that is not your report yet. "
+                      "Stop background commands you no longer need before you report.")
         if job["device"]:
             rules += f" The supervisor holds the exclusive claim for {job['device']}. Do not claim it again."
         if job["writable"] and not config.get("engines.delegation.allow_writes", True):
@@ -245,10 +256,14 @@ def run(job):
             rules += " Allowed machines for queue submissions: " + job["job_machines"] + "."
         renewal = renewal_brief(job)
         resume = None if renewal else job["session"]
+        if policy.get("topic_files") and not core.is_private(job["topic"]):
+            given = topicfiles.Given(job["topic"], resume, announce=False)
+            for warning in given.warnings if view else ():
+                view.emit("wake", parent="managed-" + key, text=warning)
         with (activity.Turn("telegram", "agent-" + key),
               agents.scope(ctx),
               capacity.allocate(job["engine"], job["model"], job["session"], login=job["login"],
-                                long=bool(job["long"])) as account,
+                                long=bool(job["long"]), need=capacity.need(job["writable"], job["long"])) as account,
               peers.online(ctx, job) as notes):
             with db.session() as con:
                 con.execute("BEGIN IMMEDIATE")
@@ -275,13 +290,15 @@ def run(job):
             if view and renewal and not core.is_private(job["topic"]):
                 view.emit("wake", parent="managed-" + key,
                           text="Continued in a new session because the last one was nearly full")
-            result = think.think(rules + notes + "\nAssignment\n" + (renewal or job["brief"]) + (row["steering"] or ""),
+            result = think.think(rules + (given.text if given else "") + notes + "\nAssignment\n" + (renewal or job["brief"]) + (row["steering"] or ""),
                 **({"audio_paths": tuple(agents.attachment_paths(policy["audio"]))}
                    if policy.get("audio") and not resume else {}),
                 label="agent:" + key, engine=job["engine"], model=job["model"], effort=job["effort"],
                 cwd=job["cwd"], resume=resume, codex_transport="app-server", cancel_key="agent-" + key, tool_detail=view is not None and view.shows_tool_calls,
                 permission_mode=None if job["writable"] else "plan", on_progress=progress, **account)
         if result.session_id:
+            if given and result.ok:
+                given.began(result.session_id)
             with db.session() as con:
                 con.execute("UPDATE agent_jobs SET session=? WHERE id=?", (result.session_id, key))
         if (result.ok and not job["writable"] and (result.text or "").strip() == activity.PAUSED
@@ -303,7 +320,7 @@ def run(job):
                  for w in ("timed out", "timeout", "deadline", "went silent for")) else "failed")
         report = result.text if result.ok else "\n".join(filter(None, [result.error, result.text, *partial]))
         if state == "quota":
-            report += "\n" + elsewhere(key)
+            report = elsewhere(key) + "\n" + report
     except (claude_accounts.AccountError, codex_accounts.AccountError) as exc:
         state, report = "failed", str(exc)
         fresh = not job["session"] and not job["login"]
@@ -384,6 +401,23 @@ class Supervisor:
         self.asked = set()
         self.next_launch = 0
         self.refresh_at = 0
+        self.held = {}      # worker attempt -> since when only background commands hold it open
+
+    def nudge(self, rows, now):
+        """A worker that gave its answer stays open while a background command of
+        its own runs. Only it knows whether the command is a leftover, so it is
+        asked, once. On 26 December 2026 one stayed open eight minutes for nothing."""
+        held = {}
+        for r in rows:
+            key = (r["id"], r["attempt"])
+            if r["state"] != "running" or r["engine"] != "claude" or not think.asleep("agent-" + r["id"]):
+                if self.held.get(key) == 0:
+                    held[key] = 0  # asked already
+                continue
+            since = held[key] = self.held.get(key, now)
+            if since and now - since >= HELD_OPEN and think.steer("agent-" + r["id"], LEFTOVER):
+                held[key] = 0
+        self.held = held
 
     def tick(self, con):
         now = time.time()
@@ -417,6 +451,8 @@ class Supervisor:
                         WHERE id=? AND substr(steering,1,length(?))=?""",
                         (r["steering"], r["id"], r["steering"], r["steering"]))
                     mark_offered(con, r["id"], r["through"])
+        if self.running and not activity.pending_restart():
+            self.nudge(con.execute("SELECT id,attempt,state,engine FROM agent_jobs WHERE state='running'").fetchall(), now)
         if self.running and now - self.tick_at >= 15:
             with con:
                 con.execute("UPDATE agent_jobs SET heartbeat=? WHERE state IN ('running','cancelling')", (now,))
@@ -427,8 +463,8 @@ class Supervisor:
             return
         queued = con.execute("SELECT 1 FROM agent_jobs WHERE state='queued' LIMIT 1").fetchone()
         reason = ("worker limit reached" if limit and len(self.running) >= limit else
-                  "low available memory" if queued and admission.pressure() else
-                  "spacing worker launches" if now < self.next_launch else None)
+                  (queued and admission.pressure()) or
+                  ("spacing worker launches" if now < self.next_launch else None))
         if queued and reason:
             with con:
                 con.execute("UPDATE agent_jobs SET blocked=? WHERE state='queued' AND blocked IS NOT ?",

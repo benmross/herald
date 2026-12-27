@@ -262,6 +262,11 @@ class AppHandler(BaseHTTPRequestHandler):
             return sf.agent_prompt(int(q("thread", "0") or 0), q("turn", ""), q("agent", ""))
         if verb == "GET" and path == "/v1/context":
             return sf.context(int(q("thread", "0") or 0))
+        if verb == "GET" and path == "/v1/topic-files":
+            from ... import topicfiles
+            return {"available": topicfiles.available()}
+        if verb == "POST" and path == "/v1/topic-files":
+            return sf.topic_files(int(body.get("thread") or 0), body)
         if verb == "GET" and path == "/v1/usage":
             return sf.usage(cached=q("cached", "") in ("1", "true", "yes"))
         if verb == "GET" and path == "/v1/models":

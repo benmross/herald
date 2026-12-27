@@ -9,6 +9,8 @@ from herald.conversation import core, workers
 
 
 class Admission(test_worker_logins.Fixture):
+    real_pressure = staticmethod(admission.pressure)
+
     def start_one(self, name, **kw):
         return self.start(name=name, **kw)
 
@@ -23,10 +25,46 @@ class Admission(test_worker_logins.Fixture):
     def test_pressure_holds_queued_work(self):
         self.start_one("edit")
         supervisor = workers.Supervisor(self.state)
-        with mock.patch.object(admission, "pressure", return_value=True):
+        with mock.patch.object(admission, "pressure", return_value="low available memory: 1 GB"):
             supervisor.tick(self.con)
         self.assertEqual(self.rows()[0]["state"], "queued")
-        self.assertEqual(self.rows()[0]["blocked"], "low available memory")
+        self.assertEqual(self.rows()[0]["blocked"], "low available memory: 1 GB")
+
+    def test_clean_file_cache_is_not_held_memory(self):
+        mib = admission.MIB
+        stat = dict(anon=500, shmem=300, active_file=2000, inactive_file=4000, file_dirty=10, file_writeback=0, slab_reclaimable=200)
+        (self.tmp / "memory.current").write_text(str(7100 * mib))
+        (self.tmp / "memory.stat").write_text("\n".join(f"{k} {v * mib}" for k, v in stat.items()))
+        self.assertEqual(admission._held(self.tmp) // mib, 910)  # files in /tmp (shmem) and dirty pages stay counted
+        (self.tmp / "memory.stat").unlink()
+        self.assertEqual(admission._held(self.tmp) // mib, 7100)
+        with mock.patch.object(admission, "headroom", return_value=(500, "3 GB available")):
+            self.assertIn("3 GB available", self.real_pressure())
+        with mock.patch.object(admission, "headroom", return_value=(5000, "")):
+            self.assertIsNone(self.real_pressure())
+
+    def test_a_worker_held_open_is_asked_once(self):
+        self.start_one("edit")
+        job = workers.claim(self.con, 0)
+        supervisor = workers.Supervisor(self.state)
+        rows = lambda: self.con.execute("SELECT id,attempt,state,engine FROM agent_jobs").fetchall()  # noqa: E731
+        with mock.patch.object(think, "asleep", return_value=True), mock.patch.object(think, "steer", return_value=True) as steer:
+            for at in (0, 30, 61, 200, 900):
+                supervisor.nudge(rows(), 1000 + at)
+            steer.assert_called_once_with("agent-" + job["id"], workers.LEFTOVER)
+            with mock.patch.object(think, "asleep", return_value=False):
+                supervisor.nudge(rows(), 2000)  # it works again, and sleeps again
+            supervisor.nudge(rows(), 2100)
+            supervisor.nudge(rows(), 2300)
+            steer.assert_called_once()
+
+    def test_a_patient_restart_has_no_deadline(self):
+        with mock.patch.object(activity, "RESTART_REQUEST", self.tmp / "restart.json"), \
+                mock.patch.object(activity, "pending_restart", new=self.read_request):
+            activity.request_restart(["test"], "first", patient=True)
+            activity.request_restart(["test"], "another session's")
+            self.assertNotIn("requested_at", self.read_request())
+            self.assertFalse(activity.expired(self.read_request()))
 
     def test_claims_are_all_or_nothing(self):
         a, b = "repo:project/main", "repo:project/deploy/staging"

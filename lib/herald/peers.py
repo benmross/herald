@@ -72,6 +72,24 @@ def visible(con, me, other):
         AND json_extract(policy,'$.peers') IN ('topic','off')""", (me["worker"], other["worker"])).fetchone()
 
 
+def worker_address(con, me, wanted):
+    """A topic's main session may name its own running worker, by name or by the
+    ID that `herald agent status` shows, instead of its peer address."""
+    if con.execute("SELECT 1 FROM agent_peers WHERE id=?", (wanted,)).fetchone():
+        return wanted
+    rows = con.execute("""SELECT id,task_id,name,state FROM agent_jobs WHERE topic=? AND generation=?
+        AND (id=? OR task_id=? OR name=?) ORDER BY created DESC""",
+        (me["topic"], me["generation"], wanted, wanted, wanted)).fetchall()
+    if not rows:
+        return wanted
+    live = {r["task_id"] or r["id"] for r in rows if r["state"] == "running"}
+    if len(live) > 1:
+        raise ValueError(f"Several running workers are called {wanted}. Use an ID from herald agent status.")
+    if not live:
+        raise ValueError(f"{wanted} isn't running now. Use herald agent followup {rows[0]['id']} 'message'.")
+    return "work-" + live.pop()
+
+
 def command(ctx, args):
     with db.session() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -95,13 +113,16 @@ def command(ctx, args):
         if not 0 < len(body) <= 1200:
             raise ValueError("Supply 1 to 1200 characters")
         now = time.time()
+        if not me["worker"]:
+            args.peer = worker_address(con, me, args.peer)
         # A question can outlive its sender's turn. Allow a reply to the same address
         # until the original message expires, unless /stop or /new retired it.
         other = con.execute("""SELECT * FROM agent_peers WHERE id=? AND
                 (token IS NOT NULL OR EXISTS (SELECT 1 FROM agent_messages
                  WHERE sender=? AND recipient=? AND expires>?))""", (args.peer, args.peer, me["id"], now)).fetchone()
         if args.peer == me["id"] or not visible(con, me, other):
-            raise ValueError("Choose a live peer or reply to a recent sender")
+            raise ValueError("Choose a live peer from herald agent peers or reply to a recent sender. "
+                             "To instruct your own worker, use herald agent followup ID 'message'.")
         if con.execute("SELECT count(*) FROM agent_messages WHERE sender=? AND created>?",
                        (me["id"], now - 60)).fetchone()[0] >= 10:
             raise ValueError("At most ten peer messages per minute")

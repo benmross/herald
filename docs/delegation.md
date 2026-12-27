@@ -51,6 +51,10 @@ The surfaces daemon runs the queue. Outside chat, these commands use a
 separate terminal inbox with manual collection. Standalone Claude sessions
 still use `herald think --background NAME`. That launcher rejects other engines.
 
+A worker starts with the notes linked to its topic (`docs/session-context.md`,
+Linked files). For a judge or an author in a blind trial, who must not know the
+background, add `--no-topic-files`. That holds for its follow-ups too.
+
 ## Assignment history and internal notes
 
 A worker may need several turns or a new engine
@@ -70,6 +74,10 @@ herald agent peers
 herald agent tell "$peer" 'Which source revision did you test?'
 herald agent inbox
 ```
+
+The main session can name its own running worker instead of a peer address:
+`herald agent tell build '...'`, by name or by the ID in `herald agent status`.
+A note is information. To give a worker an instruction, use `herald agent followup`.
 
 The recipient can reply to the sender address for one hour even if the
 sender has yielded. A worker keeps its address across resumes and login
@@ -180,6 +188,10 @@ A wake joins a running turn that accepts input, or else comes after it. It is
 held while a limit choice is open or the topic is private. /stop and /new drop
 the waits of that conversation. A daemon restart neither loses nor repeats it.
 
+The end of a machine job is seen within about a second: the daemon's look stays on
+the machine until the job ends, up to `devices.job_poll_seconds` at a time. With more
+than six jobs on one machine it goes back to looking every so many seconds.
+
 A worker with a `--write` assignment waits the same way. It gives up its slot and
 its device claim, shows as `waiting`, keeps its directory to itself, and
 continues with the same handoff check as a follow-up. The worker reports when the assignment ends. A
@@ -234,6 +246,10 @@ is never taken for silence. The reason, or why it was overruled, is on the turn
 in `facts.db`, in the daemon's log, and at the end of the run's debug trace with
 the unsent reply. The app shows the turn in its timeline without a notification.
 
+A Claude worker that has given its answer stays open while a background command of
+its own runs. After a minute Herald asks it once whether that is a leftover to stop
+or something it still needs.
+
 ## Delivery and recovery
 
 A worker’s card stays attached to the originating turn. Use `herald agent status` to find finished jobs with no acknowledgement
@@ -255,6 +271,8 @@ count and acknowledgement. Inspect these separately from model runtime.
 
 By default there is no fixed worker count. Herald staggers launches by two
 seconds and checks available host and work slice memory before each launch.
+File cache the kernel can drop does not count as used; files in `/tmp` do. A worker
+that waits for memory says in `blocked` how much there is and what sets the limit.
 A positive `engines.delegation.max_workers` caps concurrent workers across topics.
 Each launch goes to an eligible
 topic with the fewest occupied slots, breaking ties by least recent service
@@ -266,6 +284,13 @@ known plan size and concurrent managed workers and chat turns on that login. It 
 overlapping limit. Plan preferences break ties. Auto also accounts for
 queued work and requires fresh credit evidence for Kiro. Scores are
 estimates. Providers measure different kinds of usage.
+
+Before any of that, Herald checks that the work fits. A writer or `--long` worker is
+expected to take 40 percent of the smallest plan's 5-hour window and a reader 10,
+scaled by plan size, and what running workers on the login are still expected to
+take is set aside. A login without that room comes last, however soon its window
+resets. The figures are in `capacity.py` with where they were measured. With
+`--login`, `herald agent start` says when the login you named is short of it.
 
 For hours of work add `--long`. The score above is then only a tie-break: the
 login with the largest share free in its fullest window, times plan size, is
@@ -292,6 +317,10 @@ Once a result is held only by background work, a saved wait is enough for
 the bridge to restart. Readers can pause without writing a wait.
 The older `--checkpoint-workers` flag still reaches older bridges.
 
+Add `--patient` when no worker may be interrupted. The restart then has no deadline
+and happens once every worker has paused by itself. A later ordinary request does
+not bring the deadline back.
+
 At the deadline, interrupted workers with saved sessions resume under the
 same assignment after restart. Open waits still govern when they resume.
 Finished and cancelled work stays closed. A worker without a saved session
@@ -302,7 +331,7 @@ check existing machine jobs and rerun any interrupted local test.
 Without a scheduled retry, a worker reports its limit to the parent.
 A usage limit ends a turn at once, also while background commands of it still
 run; they are stopped, and the report names them. When a worker stops at a limit, its
-report ends with the step that goes on without it, if another login of the same
+report begins with the step that goes on without it, if another login of the same
 provider has room:
 
 ```sh

@@ -333,6 +333,16 @@ CREATE TABLE IF NOT EXISTS agent_messages (
     body TEXT NOT NULL, created REAL NOT NULL, offered REAL, expires REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_pending ON agent_messages(recipient, offered, expires);
+-- Reference notes linked to a topic, and what each engine session was given of
+-- them, so that a later turn gets only the difference (lib/herald/topicfiles.py).
+CREATE TABLE IF NOT EXISTS topic_files (
+    topic TEXT NOT NULL, path TEXT NOT NULL, forced INTEGER NOT NULL DEFAULT 0, linked REAL NOT NULL,
+    PRIMARY KEY (topic, path)
+);
+CREATE TABLE IF NOT EXISTS topic_file_seen (
+    session TEXT NOT NULL, path TEXT NOT NULL, digest TEXT, at REAL NOT NULL, PRIMARY KEY (session, path)
+);
+CREATE TABLE IF NOT EXISTS topic_file_bodies (digest TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_instructions (
     id INTEGER PRIMARY KEY, job TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL,
     offered REAL, historical INTEGER NOT NULL DEFAULT 0

@@ -43,6 +43,7 @@ import os
 import pathlib
 import re
 import shlex
+import threading
 import time
 import uuid
 
@@ -57,6 +58,10 @@ TAIL_BYTES = 4000
 
 #: Runs on the job's machine, in bash 3.2 (macOS) as well. `$1` is the job's
 #: directory. Its last act is always `result`: "<why> <exit code> <epoch>".
+#: Set when a job ends, so that whoever waits for it is told at once.
+ended = threading.Event()
+HELD = 6  # looks held on one machine at a time
+
 RUNNER = r"""
 d=$1; cd "$d" || exit 1
 trap '' HUP
@@ -118,7 +123,7 @@ while kill -0 $job 2>/dev/null; do
     [ -n "$held" ] || held=$SECONDS
     freeze STOP; sleep 1; SECONDS=$held   # the time limit stands still too
   elif [ -n "$held" ]; then held=; freeze CONT
-  else sleep 1; fi
+  else i=0; while [ $i -lt 4 ] && kill -0 $job 2>/dev/null; do sleep 0.25; i=$((i+1)); done; fi
 done
 wait $job; code=$?
 stop_all   # what it left running belongs to it, and the next job is waiting
@@ -148,6 +153,10 @@ report() {
 #: How a running job is looked at: the look carries whether it is to stand still.
 LOOK = r"""
 if [ -n "$PAUSE" ]; then [ -d "$d" ] && : > "$d/pause"; else rm -f "$d/pause"; fi
+# Stay for a while and answer the moment it ends, or is paused or cancelled.
+until=$((SECONDS+HOLD))
+while [ $SECONDS -lt $until ] && [ ! -f "$d/result" ] && [ ! -f "$d/pause" ] && [ ! -f "$d/cancel" ] \
+  && [ -f "$d/runner" ] && kill -0 "$(cat "$d/runner")" 2>/dev/null; do sleep 0.3; done
 report
 """
 
@@ -378,6 +387,7 @@ def _end(job: dict, state: str, found: dict, *, code=None, note=None, at: float 
     if _set(job, state=state, exit_code=code, finished=at or now, note=note, tail=found.get("tail", ""),
             log=found.get("log") or job["log"]):
         devices.release_holder(_holder(job))
+        ended.set()
 
 
 def _again(job: dict, found: dict, note: str, pause: float = 0) -> None:
@@ -394,7 +404,7 @@ def _away(job: dict, why: str) -> None:
          note=f"{job['machine']} is not answering: {why}")
 
 
-def _absorb(job: dict, found: dict, note: str | None = None) -> None:
+def _absorb(job: dict, found: dict, note: str | None = None, *, held: bool = False) -> None:
     """What the machine says about the job it was given."""
     now = time.time()
     # Both ends are measured on the machine's clock and placed on this one.
@@ -427,6 +437,8 @@ def _absorb(job: dict, found: dict, note: str | None = None) -> None:
                      exclusive=bool(job["exclusive"]), mem_gb=job["mem_gb"])
         pause = 2 if devices.machines().get(job["machine"], {}).get("local") else float(
             config.get("devices.job_poll_seconds", 10))
+        if held or job["state"] == "starting":
+            pause = 0  # the next look stays there, so it can begin at once
         _set(job, _from="starting", state="running")
         _set(job, away_since=None, note=note, next_at=now + pause, tail=found["tail"], log=found["log"])
 
@@ -463,6 +475,12 @@ def _check_free(job: dict, machine: str) -> bool:
     return True
 
 
+def stopping() -> set[str]:
+    """Jobs to be stopped, which must not wait behind a look held on them."""
+    with db.session() as con:
+        return {r[0] for r in con.execute("SELECT id FROM device_jobs WHERE finished IS NULL AND state='cancelling'")}
+
+
 def due() -> list[str]:
     """The jobs on a machine that are to be looked at now."""
     with db.session() as con:
@@ -494,8 +512,9 @@ def _tell(job: dict, person: dict, text: str) -> None:
                           f"{job['name']} ({job['id']}) {text} You need not do anything.")
 
 
-def follow(ident: str) -> None:
-    """One look at one job that is on its machine."""
+def follow(ident: str, *, hold: bool = False) -> None:
+    """One look at one job that is on its machine. With `hold` the look stays
+    there until the job ends, for as long as the next look would have taken."""
     job = get(ident)
     now = time.time()
     if job["state"] not in ACTIVE or (job["next_at"] or 0) > now or job["machine"] not in devices.machines():
@@ -519,7 +538,10 @@ def follow(ident: str) -> None:
                                   CHECK=job["check_cmd"] or "", KEEP=KEEP_DAYS,
                                   LOCAL="1" if devices.machines()[machine].get("local") else "")
     else:
-        body, extra = LOOK, {"PAUSE": pause}
+        # A held look is an open connection, and a machine takes only so many.
+        beside = sum(r["state"] in ACTIVE and r["machine"] == machine for r in listing(machine))
+        stay = min(20, int(float(config.get("devices.job_poll_seconds", 10)))) if hold and not pause and beside <= HELD else 0
+        body, extra = LOOK, {"PAUSE": pause, "HOLD": stay}
     answer = devices.run(machine, _script(job, body, **extra), timeout=45)
     if not answer["reached"]:
         return _away(job, answer["error"])
@@ -528,7 +550,12 @@ def follow(ident: str) -> None:
         return _away(job, "the answer was cut off")
     if job["state"] == "starting":
         job["launched"] = now
-    _absorb(job, found, note)
+    elif job["state"] == "running":
+        # Somebody may have stopped it, or sent it back to the queue, during a held look.
+        latest = get(ident)
+        if (latest["state"], latest["attempt"]) != (job["state"], job["attempt"]):
+            return
+    _absorb(job, found, note, held=bool(extra.get("HOLD")))
 
 
 #: Machines of pooled jobs that did not answer or had no room, until when. Such

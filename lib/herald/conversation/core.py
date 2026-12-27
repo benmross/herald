@@ -47,7 +47,7 @@ from datetime import datetime
 from .. import (activity, approvalflow, approvals, config, db, handoff, limitchoice, limitresume,
                 obligations, outbox, questions, routing, sessioninfo, study, surfaces, tgcommands,
                 tglocation, tglog, tgsessions, tgtext, tgtopics, tgturns, think, topicstatus, usage)
-from .. import agents, jobs, longrun, private as private_mod, waiting
+from .. import agents, jobs, longrun, private as private_mod, topicfiles, waiting
 from ..surfaces import Address, Inbound, MessageRef, Outbound, SurfaceError, TurnEvent
 from .commands import (COMMANDS, DEBUG_COMMANDS, EFFORT_COMMANDS, ENGINE_COMMANDS,
                        ENGINE_COMMANDS_PASSED, HELP_COMMANDS, MODEL_COMMANDS, OBLIGATION_COMMANDS,
@@ -1110,8 +1110,12 @@ def handle(inbound: Inbound, state: dict) -> None:
             _checkpoint(state)
             return
 
+    given = None  # the topic's linked files, as this attempt carries them
+
     def save_progress(event, working):
         if getattr(event, 'kind', None) == 'session':
+            if given:
+                given.began(event.text)
             if ts.get('session_id') != event.text:
                 ts['session_started'] = time.time()
             ts['session_id'] = event.text
@@ -1126,7 +1130,7 @@ def handle(inbound: Inbound, state: dict) -> None:
         return working.on_progress(event)
 
     def attempt(working, fresh: bool, resume_id: str | None):
-        nonlocal journal_root
+        nonlocal journal_root, given
         interactive = (
             "\nWhen delegating, keep the main session available for new messages. "
             "Use background agents and interruptible waits. Answer follow-ups as they arrive, "
@@ -1145,7 +1149,12 @@ def handle(inbound: Inbound, state: dict) -> None:
                                 + json.dumps([dict(id=w["id"], waiting_for=waiting.describe(w)) for w in held]) + "\n")
             interactive += longrun.prompt(key, fresh=fresh, internal=bool(meta.get("agent_generation")))
             ts.setdefault("agent_generation", uuid.uuid4().hex)
-        prompt, system_card = session_input(lead + interactive, body, ts, fresh)
+        # After the static rules and before the facts of the day, so that the
+        # stable part of a new session's input stays one reusable prefix.
+        given = topicfiles.Given(key, None if fresh else resume_id, held=pv)
+        for warning in given.warnings:
+            send(address, warning)
+        prompt, system_card = session_input(lead + interactive + given.text, body, ts, fresh)
         if pv is None:
             tgturns.supersede_paused(key)
             journal_root = tgturns.begin(inbound, key, dict(ts, engine=engine, model=model,
@@ -1215,6 +1224,8 @@ def handle(inbound: Inbound, state: dict) -> None:
                          else _account_label(ts, engine))
             wakes.emit(working, meta)
             result = attempt(working, bool(reason), resume)
+            if given and result.ok:
+                given.began(result.session_id)  # an engine that names its session only at the end
             took = working.elapsed
             silent, overruled = silence.verdict(journal_root, inbound, result)
             if silent or overruled:
@@ -2183,7 +2194,7 @@ def _maybe_restart() -> None:
         for unit in req["units"]:
             subprocess.run(["systemctl", "--user", "restart", unit], check=True)
     except (OSError, subprocess.CalledProcessError):
-        activity.request_restart(req["units"], req.get("reason", "restart failed"))
+        activity.request_restart(req["units"], req.get("reason", "restart failed"), patient=bool(req.get("patient")))
         print("bridge restart failed, request restored", file=sys.stderr)
     finally:
         activity.restarting = False
@@ -2206,6 +2217,9 @@ def _dispatch(inbound: Inbound, state: dict) -> None:
     try:
         if inbound.owner and inbound.kind == "message":
             _observe(inbound, state)
+            if command_word(inbound.text) == "/files":
+                topics.handle_files(inbound)
+                return
             if command_word(inbound.text) == "/topic":
                 topics.handle(inbound, state)
                 _checkpoint(state)
@@ -2604,6 +2618,22 @@ class Core:
     def control(self, address: Address, changes: dict) -> dict:
         from . import control
         return control.apply(address, changes)
+
+    def topic_files(self, address: Address, action: str = "list", path: str = "", force: bool = False) -> dict:
+        """The notes linked to a conversation, for the app: list, link or unlink."""
+        with db.session() as con:
+            if action == "list":
+                return topicfiles.listing(con, address.key)
+            if is_private(address.key):
+                raise ValueError("Private mode saves nothing. Leave it before linking or unlinking files.")
+            if action == "unlink":
+                return topicfiles.unlink(con, address.key, path)
+            if action != "link":
+                raise ValueError("action")
+            try:
+                return topicfiles.link(con, address.key, path, force=force)
+            except topicfiles.TooLarge as exc:
+                return {**topicfiles.listing(con, address.key), "too_large": str(exc)}
 
     def models(self) -> dict:
         from . import control

@@ -870,7 +870,18 @@ class AppSurface(Surface):
         return {**info, "requests": requests, "outputs": outputs[-200:], "todos": todos,
                 "agents": list(agents.values()), "queued": store.queued(thread),
                 "worker_sessions": [] if private else self._worker_sessions(address.key),
+                "topic_files": self._need_core().topic_files(address),
                 "private": private}
+
+    def topic_files(self, thread: int, body: dict) -> dict:
+        """POST /v1/topic-files: link or unlink a note that new sessions start with."""
+        topic = self.store.topic(thread)
+        if not topic:
+            raise NotFound(thread)
+        if topic.get("bot"):
+            raise ValueError("That conversation belongs to another bot.")
+        return self._need_core().topic_files(self._address(thread), str(body.get("action") or ""),
+                                             str(body.get("path") or ""), body.get("force") is True)
 
     def usage(self, *, cached: bool = False) -> dict:
         return self._need_core().usage(cached=cached)
