@@ -438,6 +438,38 @@ class SideBySide(Room):
         self.assertEqual(self.running(a, clock, quick, slow), [True, False, True, False])
         self.assertIn("clock has waited longer", self.why(slow))
 
+    def test_what_others_wait_for_goes_first(self):
+        now = time.time()
+        row = lambda i, **kw: dict(dict(id=i, name=i, state="queued", machine="box", machines=None, topic=i, task_id=None, holder=None,  # noqa: E731
+            exclusive=0, gpu_gb=0, mem_gb=1, cores=1, about_s=60, limit_s=600, created=now, started=None, launched=None, next_at=0,
+            note=None, any_order=0, with_person=0, mem_free=None, priority=0), **kw)
+        order = lambda rows: [j["id"] for j, _ in jobqueue.plan("box", rows, [], {"cpus": 4}, now)]  # noqa: E731
+        self.assertEqual(order([row("old", created=now - 9000), row("low", priority=-1, about_s=1), row("high", priority=1, about_s=500)]),
+                         ["high", "old", "low"])
+        # What its own session submitted before it has to run first, so it ranks as high.
+        self.assertEqual(order([row("other", about_s=1), row("build", topic="s", created=now - 5), row("test", topic="s", priority=1)])[0], "build")
+        self.assertEqual(order([row("low", priority=-1, about_s=1, created=now - 4000), row("normal", about_s=90)])[0], "low")
+        # It holds the door at once: a job that would delay it does not start.
+        rows = [row("runs", state="running", started=now - 30, cores=2), row("big", priority=1, cores=4), row("small", about_s=300)]
+        waits = {j["id"]: w for j, w in jobqueue.plan("box", rows, [], {"cpus": 4}, now)}
+        self.assertIn("big has high priority", waits["small"].reason)
+
+    def test_a_job_names_what_it_needs(self):
+        found = {"here": {"local": True}, "box": {"os": "linux", "has": ["blender"]}, "mac": {"os": "macos", "has": ["xcode"]},
+                 "his": {"os": "macos", "has": ["xcode"], "jobs": False}}
+        with mock.patch.object(devices, "machines", lambda: found), mock.patch.object(
+                devices, "capacity", lambda n: {"box": {"gpu_gb": 6, "mem_gb": 24, "cpus": 16}, "mac": {"gpu_gb": 0, "mem_gb": 16, "cpus": 10}}.get(n, {})):
+            self.assertEqual(jobs.suited("", {}), ["box", "mac"])
+            self.assertEqual(jobs.suited("xcode", {}), ["mac"])
+            self.assertEqual(jobs.suited("linux", {}, gpu_gb=2), ["box"])
+            self.assertEqual(jobs.suited("", {}, mem_gb=20), ["box"])
+            with self.assertRaisesRegex(ValueError, "They offer"):
+                jobs.suited("xcode,gpu", {})
+            job = jobs.submit("any", "look", "true", needs="blender", priority=1)
+            self.assertEqual((job["machine"], job["priority"]), ("box", 1))
+        with self.assertRaises(ValueError):
+            self.submit("x", "true", needs="gpu")
+
     def test_length_is_learnt(self):
         a = self.put("build", "sleep 1")
         self.until(self.ended(a))

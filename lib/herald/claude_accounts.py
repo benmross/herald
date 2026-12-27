@@ -362,7 +362,7 @@ def manual_switch(session: str, previous: dict, target: dict, model: str | None)
     return True
 
 
-def select(resume: str | None, model: str | None, *, preferred: dict | None = None, long: bool = False, need: float = 0) -> dict:
+def select(resume: str | None, model: str | None, *, preferred: dict | None = None, long: bool = False, need=None) -> dict:
     rows = accounts()
 
     def target(row):
@@ -396,6 +396,9 @@ def select(resume: str | None, model: str | None, *, preferred: dict | None = No
     candidates = [(pct, row) for pct, row in candidates if pct is not None and pct < 100]
     if not candidates:
         raise AccountError("No Claude subscription has verified capacity for a new conversation; check herald usage claude")
+    if need:
+        ready = quotas.open_to([row for _, row in candidates], need)
+        candidates = [c for c in candidates if any(c[1] is r for r in ready)]
     preferred_plan = config.get("engines.claude.accounts.preferred_plan")
     # A plan preference breaks ties after reset pressure. Cold moves
     # still need to pass all existing budget and cooldown checks.
@@ -403,7 +406,7 @@ def select(resume: str | None, model: str | None, *, preferred: dict | None = No
         five = float(((item[1].get("usage") or {}).get("fiveHour") or {}).get("pct", 0))
         return capacity(item[1]) * (100 - five - reserved(item[1], session=resume))
     return target(min(candidates, key=lambda item: (
-        quotas.fits(item[1], model, need),
+        quotas.fits(item[1], need),
         -round(quotas.room(item[1], model, reserved(item[1], session=resume)), 2) if long else 0,
         -quotas.rank(quotas.claude(item[1], model, reserved(item[1], session=resume))),
         bool(preferred_plan and item[1]["plan"].get("label") != preferred_plan),

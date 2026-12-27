@@ -910,13 +910,20 @@ so a job says what it needs:
 | `--gpu [GB]`, `--no-gpu` | card memory, or the whole card; or none | the whole card, on a machine with one |
 | `--about TIME` | expected length | learnt from the last five of that name, else 10 minutes |
 | `--exclusive` | runs alone, for measuring time | shared |
+| `--priority high`, `low` | other work waits for it; or it can wait | normal |
 | `--any-order` | independent of this session's earlier jobs | one session's jobs keep their order and do not overlap |
 
 Memory that a running job asked for counts as taken from its start. Short jobs
 go first. A job that has waited for its own length, and at least
 `devices.job_patience_minutes`, comes before them, and nothing starts that would
-make it wait longer. `submit legion,mini ...` takes the first machine with room;
-the command must work on each. `herald devices jobs` says why each job waits, for
+make it wait longer. High priority
+goes before all of that, together with what its session submitted before it, and
+nothing starts that would delay it. Running jobs are not interrupted, so say
+`--about` for a long one. Low priority goes last until it has waited an hour.
+`submit legion,mini ...` takes the first machine with room, and `submit any --needs
+xcode,gpu ...` the first of those that have it: `linux`, `macos`, `gpu`, or what a
+machine lists under `has` in `devices.machines`. `any` leaves out this machine and
+one with `jobs: false`. The command must work on each. `herald devices jobs` says why each job waits, for
 about how long, and the time jobs waited and ran today (`--days 7` for more).
 
 `herald devices person <machine> "in the headset"` clears a machine for someone

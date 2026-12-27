@@ -258,14 +258,14 @@ class Recovery(unittest.TestCase):
                 mock.patch.object(think.config, 'get', side_effect=lambda k, d=None:
                     {'engines.worker_memory_high': '2G', 'engines.worker_memory_max': '3G'}.get(k, original_get(k, d))), \
                 mock.patch.object(think.shutil, 'which', side_effect=lambda c: '/usr/bin/' + c), \
-                mock.patch.object(think, '_scope_oom_policy', return_value=['--property=OOMPolicy=kill']), \
+                mock.patch.object(think, '_scope_oom_policy', return_value=['--property=OOMPolicy=continue']), \
                 mock.patch.object(think.subprocess, 'Popen') as spawn:
             think._spawn('claude', ['claude', '-p'], cwd=str(ROOT))
         command = spawn.call_args.args[0]
         self.assertIn('--slice=herald-work.slice', command)
         self.assertIn('--property=BindsTo=herald-telegram.service', command)
         self.assertIn('--property=MemoryMax=3G', command)
-        self.assertIn('--property=OOMPolicy=kill', command)
+        self.assertIn('--property=OOMPolicy=continue', command)
         self.assertIn('500', command)
         self.assertEqual(command[-2:], ['claude', '-p'])
 

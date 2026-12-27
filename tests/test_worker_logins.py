@@ -13,7 +13,7 @@ from unittest import mock
 
 import test_managed_agents
 from test_claude_accounts import account
-from herald import agents, capacity, claude_accounts as ca, codex_accounts, think, transcripts
+from herald import agents, capacity, claude_accounts as ca, codex_accounts, pace, think, transcripts
 from herald.conversation import workers
 
 
@@ -33,6 +33,7 @@ class Fixture(test_managed_agents.Managed):
             self.addCleanup(p.stop)
         capacity._busy.clear()
         capacity._taken.clear()
+        pace._learnt.clear()
 
     @staticmethod
     def reset(row, seconds):
@@ -93,17 +94,20 @@ class Choosing(Fixture):
         big, small = self.rows_
         big["plan"] = {"label": "Max 5x", "tier": "default_claude_max_5x", "expired": False}
         small["plan"] = {"label": "Pro", "tier": "pro", "expired": False}
-        big["usage"]["fiveHour"]["pct"], small["usage"]["fiveHour"]["pct"] = 60, 70
+        big["usage"]["fiveHour"]["pct"], small["usage"]["fiveHour"]["pct"] = 60, 95
         self.reset(small, 600)
         self.reset(big, 9000)
-        self.assertEqual(self.took(name="reader", write=False), small["email"])
+        builder = pace.Demand(130_000, 5_000_000)
+        self.assertLess(capacity.left(small, builder), capacity.wanted(small, builder))
         self.assertEqual(self.took(name="builder"), big["email"])
-        small["usage"]["fiveHour"]["pct"] = 0
-        with capacity.allocate("claude", "exact", login="2", need=capacity.WRITER), \
-                capacity.allocate("claude", "exact", login="2", need=capacity.WRITER):
-            self.assertLess(capacity.left(small), capacity.WRITER)
+        # With enough left for the minutes until its reset it is the bargain it looks like.
+        small["usage"]["fiveHour"]["pct"] = 70
+        self.assertEqual(self.took(name="second"), small["email"])
+        small["usage"]["fiveHour"]["pct"] = 10
+        self.reset(small, 17000)
+        with capacity.allocate("claude", "exact", login="2", need=builder), capacity.allocate("claude", "exact", login="2", need=builder):
             self.assertEqual(self.took(name="third"), big["email"])
-        self.assertEqual(capacity.left(small), 100)
+        self.assertEqual(round(capacity.left(small)), 90 * pace.PER_PERCENT["claude"])
 
     def test_a_limit_puts_the_way_on_first(self):
         self.start(name="long report")

@@ -335,7 +335,7 @@
     "max_words": 6000
   },
   "devices": {
-    "_comment": "Machines sessions may work on, for `herald devices`: name -> {ssh, os: linux|macos, role, local, gpu_watch, gpu_wedge_fix}. This machine is listed as \"here\" unless one entry sets local: true. herald-gpu-wedge.timer checks every Linux machine unless gpu_watch is false; gpu_wedge_fix is the one-line command the alert names for that machine.",
+    "_comment": "Machines sessions may work on, for `herald devices`: name -> {ssh, os: linux|macos, role, local, has: [tools a job can ask for with --needs], jobs: false to leave it out of `any`, gpu_watch, gpu_wedge_fix}. This machine is listed as \"here\" unless one entry sets local: true. herald-gpu-wedge.timer checks every Linux machine unless gpu_watch is false; gpu_wedge_fix is the one-line command the alert names for that machine.",
     "machines": {},
     "job_limit_hours": 4,
     "job_poll_seconds": 10,

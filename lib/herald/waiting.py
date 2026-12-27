@@ -26,7 +26,7 @@ import uuid
 from . import config, db, devices, jobs, private
 
 BROKEN = 3
-KINDS = ("job", "unit", "process", "line")
+KINDS = ("job", "unit", "process", "line", "time", "usage")  # usage: an early warning, never asked for
 
 _HOME = r'case $FILE in "~/"*) FILE=$HOME/${FILE#"~/"};; esac' + "\n"
 _CHECKS = {
@@ -60,6 +60,11 @@ echo "tail="; tail -n 20 -- "$FILE"
 
 
 def describe(row) -> str:
+    if row["kind"] == "time":
+        from . import pace
+        return pace.clock(float(row["target"]))
+    if row["kind"] == "usage":
+        return f"early warning about the usage of {row['target']}"
     where = f" on {row['machine']}" if row["machine"] else ""
     what = f"a line matching {row['target']!r} in {row['file']}" if row["kind"] == "line" else f"{row['kind']} {row['target']}"
     return what + where
@@ -146,6 +151,10 @@ def begin(ctx: dict, kind: str, target: str, *, machine: str | None = None, file
         if job["finished"]:
             return None, dict(state="over", outcome=jobs.line(job), tail=job["tail"] or "")
         return add(ctx, "job", job["id"], then=then, seconds=seconds), {"state": "open", "note": jobs.line(job)}
+    if kind == "time":
+        from . import pace
+        at = pace.moment(target)
+        return add(ctx, "time", str(at), then=then, seconds=int(at - time.time()) + 3600), {"state": "open"}
     if machine is None:
         machine = next(n for n, s in devices.machines().items() if s.get("local"))
     if machine not in devices.machines():
@@ -198,12 +207,14 @@ def settle(con) -> None:
                             WHERE w.kind='job' AND w.state='waiting' AND j.finished IS NOT NULL""").fetchall():
         fire(con, r["id"], r["state"] + (": " + r["note"] if r["note"] else ""), r["exit_code"], r["tail"] or "",
              bad=r["state"] not in ("done", "cancelled"))
+    for r in con.execute("SELECT id FROM waits WHERE kind='time' AND state='waiting' AND CAST(target AS REAL)<=?", (now,)).fetchall():
+        fire(con, r["id"], "the time has come")
     for r in con.execute("""SELECT id,note,failing FROM waits WHERE state='waiting' AND deadline<=?""", (now,)).fetchall():
         fire(con, r["id"], "the time given for this passed and it is not over" + (f". Last: {r['note']}" if r["note"] else ""), bad=True)
 
 
 def due(con) -> list[str]:
-    return [r[0] for r in con.execute("SELECT id FROM waits WHERE state='waiting' AND kind!='job' "
+    return [r[0] for r in con.execute("SELECT id FROM waits WHERE state='waiting' AND kind NOT IN ('job','time') "
                                       "AND coalesce(next_at,0)<=?", (time.time(),))]
 
 
@@ -274,6 +285,10 @@ def register(sub) -> None:
     q.add_argument("target", metavar="regex", help="an extended regular expression, as for grep -E")
     q.add_argument("--new", action="store_true", help="only lines written after now; otherwise one already there counts")
     common(q)
+    q = kinds.add_parser("until", help="a time, or the reset of a login")
+    q.add_argument("target", metavar="TIME", help="45m, 8:30AM, reset:codex or reset:codex:second")
+    q.add_argument("--then", metavar="TEXT", help="what you will do next, handed back to you")
+    q.set_defaults(fn=command, limit=None)
     q = kinds.add_parser("list", help="what this conversation is waiting for")
     q.set_defaults(fn=command)
     q = kinds.add_parser("drop", help="stop waiting for something")
@@ -298,7 +313,7 @@ def command(args) -> int:
                 con.execute("UPDATE waits SET state='dropped' WHERE id=?", (args.id,))
             print("dropped")
             return 0
-        row, found = begin(ctx, args.kind, args.target, machine=getattr(args, "on", None), file=getattr(args, "file", None),
+        row, found = begin(ctx, "time" if args.kind == "until" else args.kind, args.target, machine=getattr(args, "on", None), file=getattr(args, "file", None),
                            then=args.then, seconds=limit(args.limit), new=getattr(args, "new", False))
     except (ValueError, OSError, private.Refused) as exc:
         print(str(exc), file=sys.stderr)

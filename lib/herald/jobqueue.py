@@ -13,6 +13,10 @@ daemon that starts jobs and the command that explains them cannot disagree.
   the whole card: a wrong guess then costs time and not a crashed render.
 - **Order.** Jobs of one session keep their order and do not overlap, because
   sessions submit a build and then its test. `--any-order` lifts that.
+- **Priority.** `--priority high` is for work that others wait for: it goes
+  before everything else and holds the door at once. What the same session
+  submitted before it ranks as high, since it has to run first. Low goes last,
+  until it has waited an hour.
 - **Short first**, until a job is overdue: it has waited for its own length, and
   at least `devices.job_patience_minutes`. Overdue jobs come before the others,
   oldest first.
@@ -148,6 +152,15 @@ def _blocked(job, running, held, cap, now) -> Wait | None:
     return Wait("busy", f"behind {_names(whose)}: {why}", until)
 
 
+def ranked(job, queued: list[dict], now: float) -> int:
+    """Its priority, or that of a later job of its session that waits for it."""
+    own = job.get("priority") or 0
+    if own < 0 and now - job["created"] > 3600:
+        own = 0
+    return max([own, *((r.get("priority") or 0) for r in queued if not r.get("any_order")
+                       and lane(r) == lane(job) and r["created"] > job["created"])])
+
+
 def plan(machine: str, rows: list[dict], held: list[dict], cap: dict, now: float | None = None) -> list[tuple[dict, Wait | None]]:
     """The jobs waiting for a machine in the order they are considered, each with
     what it waits for. None means that nothing known here is in its way."""
@@ -157,7 +170,8 @@ def plan(machine: str, rows: list[dict], held: list[dict], cap: dict, now: float
     queued = [r for r in rows if r["state"] == "queued" and machine in candidates(r)]
     patience = setting("job_patience_minutes", 5) * 60
     overdue = {r["id"] for r in queued if now - r["created"] > max(patience, length(r))}
-    queued.sort(key=lambda r: (0, 0, r["created"]) if r["id"] in overdue else (1, length(r), r["created"]))
+    rank = {r["id"]: ranked(r, queued, now) for r in queued}
+    queued.sort(key=lambda r: (-rank[r["id"]], *((0, 0, r["created"]) if r["id"] in overdue else (1, length(r), r["created"]))))
     door, out, until = None, [], {r["id"]: ends(r, now) for r in running}
     for job in queued:
         earlier = [] if job.get("any_order") else [
@@ -169,9 +183,9 @@ def plan(machine: str, rows: list[dict], held: list[dict], cap: dict, now: float
         else:
             wait = _blocked(job, running, held, cap, now)
         if wait is None and door and now + length(job) > door[0]:
-            wait = Wait("turn", f"{door[1]} has waited longer and goes first", door[0])
-        elif wait and wait.kind == "busy" and not door and job["id"] in overdue:
-            door = (wait.until or now, job["name"])
+            wait = Wait("turn", f"{door[1]} {door[2]} and goes first", door[0])
+        elif wait and wait.kind == "busy" and not door and (job["id"] in overdue or rank[job["id"]] > 0):
+            door = (wait.until or now, job["name"], "has high priority" if rank[job["id"]] > 0 else "has waited longer")
         if wait is None and (job["next_at"] or 0) > now and job["note"]:
             wait = Wait("own", job["note"])
         out.append((job, wait))

@@ -229,11 +229,39 @@ def guard(command: str, cwd: str | None = None) -> None:
         raise ValueError(reason)
 
 
+def suited(needs: str, ctx: dict, mem_gb=None, cores=None, gpu_gb=None) -> list[str]:
+    """The machines that have all of "linux,gpu,xcode". A machine offers its os,
+    `gpu` if it has a card, and what its `has` lists in devices.machines. This
+    machine and one with `jobs: false` are for other things."""
+    wanted = {n.strip().casefold() for n in needs.split(",") if n.strip()}
+    if gpu_gb:
+        wanted.add("gpu")
+    offers = {}
+    for name, spec in devices.machines().items():
+        if spec.get("local") or spec.get("jobs") is False:
+            continue
+        cap = devices.capacity(name)
+        offers[name] = {spec.get("os", "linux"), *(str(h).casefold() for h in spec.get("has") or ()), *(["gpu"] if cap.get("gpu_gb") else [])}
+        if (mem_gb and cap.get("mem_gb", math.inf) < mem_gb) or (cores and cap.get("cpus", math.inf) < cores):
+            del offers[name]
+    found = [name for name, has in offers.items() if wanted <= has]
+    if ctx.get("worker"):
+        with db.session() as con:
+            row = con.execute("SELECT job_machines FROM agent_jobs WHERE id=?", (ctx["worker"],)).fetchone()
+        if row and row[0] is not None:
+            found = [name for name in found if name in json.loads(row[0])]
+    if not found:
+        raise ValueError(f"No machine you may use has {', '.join(sorted(wanted)) or 'room for that'}. They offer: "
+                         + "; ".join(f"{n}: {', '.join(sorted(h))}" for n, h in offers.items()))
+    return found
+
+
 def submit(machine: str, name: str, command: str, *, ctx: dict | None = None, cwd: str | None = None,
            limit: int | None = None, check: str | None = None, again: bool = False, free_for: int = 0,
            exclusive: bool = False, mem_gb: float | None = None, wake: str | None = None,
            gpu_gb: float | None = None, cores: float | None = None, about: int | None = None,
-           any_order: bool = False, with_person: bool = False, once: bool = False) -> dict:
+           any_order: bool = False, with_person: bool = False, once: bool = False,
+           needs: str | None = None, priority: int = 0) -> dict:
     """Queue a command for a machine, or for the first free one of several
     ("a,b"). Returns the row. `wake` (what to do next, or "") continues this
     conversation or worker when the job has ended. `gpu_gb` is -1 for the whole
@@ -242,7 +270,10 @@ def submit(machine: str, name: str, command: str, *, ctx: dict | None = None, cw
     ctx = ctx or {}
     if ctx.get("readonly"):
         raise ValueError("A read-only worker cannot run jobs")
-    places = list(dict.fromkeys(m.strip() for m in machine.split(",") if m.strip()))
+    places = (suited(needs or "", ctx, mem_gb, cores, gpu_gb) if machine == "any" else
+              list(dict.fromkeys(m.strip() for m in machine.split(",") if m.strip())))
+    if needs and machine != "any":
+        raise ValueError("--needs goes with the machine `any`")
     for place in places or [machine]:
         if place not in devices.machines():
             raise ValueError(f"no machine called {place}; see `herald devices`")
@@ -276,7 +307,7 @@ def submit(machine: str, name: str, command: str, *, ctx: dict | None = None, cw
                limit_s=limit, check_cmd=check, again=int(again), free_for=int(free_for), exclusive=int(exclusive),
                machines=json.dumps(places) if len(places) > 1 else None, gpu_gb=gpu_gb, cores=cores, about_s=about,
                any_order=int(any_order), with_person=int(with_person), once=int(once),
-               mem_gb=mem_gb, topic=ctx.get("topic"), holder=devices._holder(), created=time.time())
+               priority=priority, mem_gb=mem_gb, topic=ctx.get("topic"), holder=devices._holder(), created=time.time())
     with db.session() as con:
         if ctx.get("worker"):
             con.execute("BEGIN IMMEDIATE")
@@ -756,6 +787,7 @@ def needs(job: dict) -> str:
         f"{job['mem_gb']:g} GB" if job["mem_gb"] else None, f"{job['cores']:g} cores" if job["cores"] else None,
         None if gpu is None else "no graphics card" if gpu == 0 else "the whole graphics card" if gpu < 0
         else f"{gpu:g} GB of the graphics card", "alone" if job["exclusive"] else None,
+        {1: "high priority", -1: "low priority"}.get(job.get("priority") or 0),
         f"about {span(job['about_s'])}" if job["about_s"] else None))) or "nothing said"
 
 
@@ -798,7 +830,10 @@ def register(dv_sub) -> None:
         "graphics card have room, short jobs first, so say what it needs. Jobs of one session keep their order unless "
         "--any-order. It runs detached from this session and holds a claim only while it runs. Needs the surfaces daemon. "
         "The command passes the same guard as any other.")
-    s.add_argument("machine", help="where; several as a,b take the first with room")
+    s.add_argument("machine", help="where; several as a,b take the first with room, and any takes the first that has what --needs says")
+    s.add_argument("--needs", metavar="LIST", help="with any: linux, macos, gpu, or a tool that devices.machines lists under has")
+    s.add_argument("--priority", choices=("high", "normal", "low"), default="normal", help="high if other work waits for this one: "
+                   "it goes first. low for what can wait")
     s.add_argument("name", help="what it is, in a few words")
     s.add_argument("command", nargs="?", help="one shell command line, quoted; or use --file")
     s.add_argument("--file", help="a local bash script to run there instead")
@@ -858,7 +893,8 @@ def command(args) -> int:
                      limit=duration(args.limit) if args.limit else None, check=args.check, again=args.again,
                      free_for=duration(args.free_for), exclusive=args.exclusive, mem_gb=args.mem, wake=args.wake,
                      gpu_gb=0.0 if args.no_gpu else args.gpu, cores=args.cores, any_order=args.any_order,
-                     about=duration(args.about) if args.about else None, with_person=args.with_person, once=args.once)
+                     about=duration(args.about) if args.about else None, with_person=args.with_person, once=args.once,
+                     needs=args.needs, priority={"high": 1, "normal": 0, "low": -1}[args.priority])
         why = reasons([job]).get(job["id"], "starting")
         guess = job["gpu_gb"] is None and any(devices.capacity(m).get("gpu_gb") for m in jobqueue.candidates(job))
         print(f"queued {job['id']} on {' or '.join(jobqueue.candidates(job))}"

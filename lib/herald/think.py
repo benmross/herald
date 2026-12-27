@@ -85,11 +85,16 @@ def _private_scratch() -> Path | None:
 
 @functools.lru_cache(maxsize=1)
 def _scope_oom_policy(runner: str) -> list[str]:
-    """OOMPolicy on scopes arrived in systemd 253; older installs still isolate."""
+    """OOMPolicy on scopes arrived in systemd 253; older installs still isolate.
+
+    `continue`: at the memory limit the kernel ends the largest process, which is
+    what a tool started, and the session reads that its command was killed. With
+    `kill` everything went at once: on 27 December 2026 two Python programs of a
+    worker filled its 4 GB and took the whole session with them."""
     try:
         version = subprocess.run([runner, '--version'], capture_output=True, text=True,
                                  timeout=5, check=True).stdout.split()[1]
-        return ['--property=OOMPolicy=kill'] if int(version) >= 253 else []
+        return ['--property=OOMPolicy=continue'] if int(version) >= 253 else []
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return []
 

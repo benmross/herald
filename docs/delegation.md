@@ -259,6 +259,42 @@ A Claude worker that has given its answer stays open while a background command 
 its own runs. After a minute Herald asks it once whether that is a leftover to stop
 or something it still needs.
 
+## Planning around usage limits
+
+```sh
+herald agent forecast                                   # pace of each login, and when it runs out
+herald agent start --name extras --priority low ...     # pauses first when a login gets tight
+herald agent priority "$job" high
+herald agent reserve codex:second 40 --for 'sound*' --until 5:00AM --note 'only it can hear'
+herald agent reserve                                    # list; --drop ID ends one
+herald agent start --name props --after reset ...       # or --after 8:30AM, 45m, reset:codex:second
+herald wait until reset:codex --then 'start the second round'
+herald agent move "$job" --engine claude                # a parked or stopped one, on another engine
+```
+
+While workers run, the daemon reads their logins every minute. Codex reports its
+usage in the session's own transcript, so that costs nothing; a Claude reading is
+refreshed when it is over four minutes old. The pace of the last 25 minutes, chats
+included, gives the forecast. A worker that has just begun is counted by what its
+kind uses.
+
+A topic is woken once per window when a login its workers use will run out within
+45 minutes and well before its reset. The wake lists the workers and what can be
+done. When eight minutes are left, the workers of the lowest priority there are
+asked to finish their step, commit and pause. If all rank the same, all are asked,
+since the limit would cut each of them off in the middle. A paused worker is
+`waiting`, says until when in `blocked`, keeps its directory and goes on in its
+session after the reset. Nothing is stopped by force, and Kiro workers, which take
+no message during a turn, are not asked.
+
+A reserve keeps a share of one login's 5-hour window for workers of the topic that
+match a name. Others do not start on that share, wait if nothing else has room, and
+are asked to pause before they reach it. It ends by itself, within a day at the
+latest. The user's own chats are never held back by one.
+
+Herald never changes the provider by itself. `move --engine` is the parent's
+decision, and the new session gets the brief, the directory's state and a digest.
+
 ## Delivery and recovery
 
 A worker’s card stays attached to the originating turn. Use `herald agent status` to find finished jobs with no acknowledgement
@@ -294,12 +330,13 @@ overlapping limit. Plan preferences break ties. Auto also accounts for
 queued work and requires fresh credit evidence for Kiro. Scores are
 estimates. Providers measure different kinds of usage.
 
-Before any of that, Herald checks that the work fits. A writer or `--long` worker is
-expected to take 40 percent of the smallest plan's 5-hour window and a reader 10,
-scaled by plan size, and what running workers on the login are still expected to
-take is set aside. A login without that room comes last, however soon its window
-resets. The figures are in `capacity.py` with where they were measured. With
-`--login`, `herald agent start` says when the login you named is short of it.
+Before any of that, Herald checks that the work fits. `lib/herald/pace.py` learns
+from the runs of the last two weeks what a worker of an engine, model, effort and
+access uses per minute and in all, and what one percent of each login holds. Until
+there are enough runs it uses priors measured in December 2026. A login has room if
+its 5-hour window, without reserves and what running workers are still expected to
+take, covers the work or the minutes until the reset. One without room comes last.
+With `--login`, `herald agent start` says when the login you named is short of it.
 
 For hours of work add `--long`. The score above is then only a tie-break: the
 login with the largest share free in its fullest window, times plan size, is

@@ -290,7 +290,7 @@ CREATE TABLE IF NOT EXISTS device_jobs (
     note TEXT, next_at REAL, away_since REAL, free_since REAL, broken INTEGER NOT NULL DEFAULT 0,
     -- jobqueue.py. machines: JSON, where it may run if more than one. gpu_gb: null not said, 0 none, -1 the whole card.
     machines TEXT, gpu_gb REAL, cores REAL, about_s INTEGER, any_order INTEGER, with_person INTEGER, once INTEGER,
-    yielded INTEGER, mem_free REAL
+    yielded INTEGER, mem_free REAL, priority INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS device_job_queue ON device_jobs(finished, machine, created);
 -- What a conversation or worker ended its turn to wait for (waiting.py).
@@ -319,7 +319,7 @@ CREATE TABLE IF NOT EXISTS agent_jobs (
     attempt INTEGER DEFAULT 0, suppressed INTEGER DEFAULT 0, offered REAL,
     deliveries INTEGER DEFAULT 0, reviewed TEXT, acknowledged REAL, card TEXT, alerted REAL,
     login TEXT, long INTEGER NOT NULL DEFAULT 0, task_id TEXT, outcome TEXT, job_machines TEXT,
-    policy TEXT, retry_at REAL, blocked TEXT,
+    policy TEXT, retry_at REAL, blocked TEXT, priority INTEGER NOT NULL DEFAULT 0,
     UNIQUE(topic, generation, assignment)
 );
 CREATE INDEX IF NOT EXISTS agent_queue ON agent_jobs(state, created);
@@ -341,6 +341,21 @@ CREATE TABLE IF NOT EXISTS topic_files (
 );
 CREATE TABLE IF NOT EXISTS topic_file_seen (
     session TEXT NOT NULL, path TEXT NOT NULL, digest TEXT, at REAL NOT NULL, PRIMARY KEY (session, path)
+);
+-- Where each subscription login stood, for its pace (pace.py), and shares of one
+-- kept for named workers of a topic.
+CREATE TABLE IF NOT EXISTS login_samples (
+    engine TEXT NOT NULL, login TEXT NOT NULL, at REAL NOT NULL, used REAL NOT NULL, resets_at REAL NOT NULL,
+    PRIMARY KEY (engine, login, at)
+);
+CREATE TABLE IF NOT EXISTS login_reserves (
+    id TEXT PRIMARY KEY, engine TEXT NOT NULL, login TEXT NOT NULL, percent REAL NOT NULL, match TEXT NOT NULL,
+    topic TEXT NOT NULL, until REAL NOT NULL, note TEXT, created REAL NOT NULL
+);
+-- One early warning per topic, login and window.
+CREATE TABLE IF NOT EXISTS login_warnings (
+    topic TEXT NOT NULL, engine TEXT NOT NULL, login TEXT NOT NULL, resets_at REAL NOT NULL, at REAL NOT NULL,
+    PRIMARY KEY (topic, engine, login, resets_at)
 );
 CREATE TABLE IF NOT EXISTS topic_file_bodies (digest TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_instructions (
@@ -645,6 +660,11 @@ def migrate_admission(con):
         _add_column_if_missing(con, "agent_jobs", col, typ)
 
 
+def migrate_priority(con):
+    _add_column_if_missing(con, "agent_jobs", "priority", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(con, "device_jobs", "priority", "INTEGER NOT NULL DEFAULT 0")
+
+
 def migrate_assignments(con):
     _add_column_if_missing(con, "agent_jobs", "task_id", "TEXT")
     _add_column_if_missing(con, "agent_jobs", "outcome", "TEXT")
@@ -677,6 +697,7 @@ def _migrate(con: sqlite3.Connection) -> None:
     _add_column_if_missing(con, "telegram_turns", "silent", "TEXT")
     migrate_assignments(con)
     migrate_admission(con)
+    migrate_priority(con)
     _add_column_if_missing(con, "agent_jobs", "login", "TEXT")
     _add_column_if_missing(con, "agent_jobs", "long", "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(con, "telegram_log", "surface", "TEXT NOT NULL DEFAULT 'telegram'")

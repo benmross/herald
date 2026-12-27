@@ -44,37 +44,63 @@ def codex(row):
     return urgency([(w['used_percent'], w['resets_at']) for w in row["windows"]]) / share(row)
 
 
-#: What a worker takes from a 5-hour window, in percent of the smallest plan's.
-#: Measured 24 to 26 December 2026: a builder used 30 to 45 percent of a Pro
-#: window and 5 to 7 percent of a Max 5x one. A reader or judge took far less.
-WRITER, READER = 40, 10
-
-
-def need(writable, long=False):
-    return WRITER if writable or long else READER
-
-
-def left(row, model=None):
-    """What the short window still holds for one more worker, in percent of the
-    smallest plan's window, after what running workers are expected to take."""
-    if "organizationUuid" in row:
-        from . import claude_accounts as ca
-        used = float(((row.get("usage") or {}).get("fiveHour") or {}).get("pct") or 0)
-        free = (100 - used - ca.reserved(row)) * ca.capacity(row)
-    else:
-        free = 100 - min(row["windows"], key=lambda w: w.get("window_minutes") or 0)["used_percent"]
-    now = time.time()
+def left(row, who=None):
+    """Units the short window still holds for one more worker, without what is
+    reserved for others and what running workers are expected to take."""
+    from . import claude_accounts as ca, pace
+    login = pace.of(row)
+    if login is None:
+        return 0
+    percent = 100 - login.used - pace.held(login, who)[0] - (ca.reserved(row) if login.engine == "claude" else 0)
+    now, until = time.time(), _minutes(login)
     with lock:
-        # What a running worker has used shows in the reading as it goes.
-        return free - sum(n * max(.25, 1 - (now - at) / 3600) for at, n in _taken.get(key_for(row), {}).values())
+        running = list(_taken.get(key_for(row), {}).values())
+    # What a running worker has used shows in the reading as it goes. One that
+    # has used all that was expected is not over yet.
+    ahead = sum(min(max(d.units / 4, d.units - d.rate * (now - at) / 60), d.rate * until) for at, d in running if d)
+    return percent * pace.per_percent(login.engine, login.name, login.size) - ahead
 
 
-def fits(row, model, wanted):
+def _minutes(login):
+    return max(0, (login.resets_at - time.time()) / 60) if login.resets_at else 300
+
+
+def wanted(row, who):
+    """Units it will take from this window: all it needs, or as much as it can
+    use before the window starts over."""
+    from . import pace
+    login = pace.of(row)
+    return min(who.units, who.rate * _minutes(login)) if login else who.units
+
+
+def fits(row, who):
     """Sort key: every login with room for the work is equal here, whatever its
     percentage says, and one without comes after them, the fullest last. On 26
-    December 2026 two builders went to a small plan because its window was about
-    to reset, and both stopped in the middle at its limit."""
-    return -min(wanted, round(left(row, model), 1)) if wanted else 0
+    December 2026 two builders went to a small plan that was nearly used up,
+    and both stopped in the middle at its limit."""
+    return -min(1, round(left(row, who) / max(1, wanted(row, who)), 2)) if who else 0
+
+
+def closed(row, who):
+    """When a login opens again for this worker, if the rest of it is reserved
+    for others; else None. A reserve is kept, not weighed."""
+    from . import pace
+    login = pace.of(row) if who else None
+    if login is None:
+        return None
+    percent, until = pace.held(login, who)
+    if not percent or login.used < 100 - percent:
+        return None
+    return min(until, login.resets_at or until)
+
+
+def open_to(rows, who):
+    """The logins whose reserves leave something for this worker."""
+    ends = [closed(r, who) for r in rows]
+    found = [r for r, end in zip(rows, ends) if end is None]
+    if rows and not found:
+        raise Reserved(min(ends))
+    return found
 
 
 def rank(score):
@@ -87,7 +113,7 @@ def rank(score):
 
 lock = threading.RLock()
 _busy = {}
-_taken = {}  # login -> {token: (start, expected use)} of its running workers
+_taken = {}  # login -> {token: (start, pace.Demand)} of its running workers
 
 
 def key_for(row):
@@ -101,6 +127,15 @@ def share(row):
 
 class Exhausted(RuntimeError):
     """A verified window is full before a saved worker resumes."""
+
+
+class Reserved(Exhausted):
+    """What is left of the login is kept for other workers until `until`."""
+
+    def __init__(self, until):
+        from . import pace
+        super().__init__(f"What is left is reserved for other workers until {pace.clock(until)}.")
+        self.until = until
 
 
 @contextlib.contextmanager
@@ -120,7 +155,7 @@ def chat_load(row, scope):
 
 
 @contextlib.contextmanager
-def allocate(engine, model, session=None, *, login=None, long=False, need=0):
+def allocate(engine, model, session=None, *, login=None, long=False, need=None):
     """Pick and count the login of a worker. A saved session keeps its own; a
     fresh one takes the named login, or one with room for what it `need`s,
     and of those the one with most room if it is long."""
@@ -136,6 +171,8 @@ def allocate(engine, model, session=None, *, login=None, long=False, need=0):
             row = (codex_accounts.target(codex_accounts.accounts(), login) if login and not session
                    else codex_accounts.select(session, long=long, need=need))
             options["codex_account_preference"] = codex_accounts.identity(row)
+        if row and need:
+            open_to([row], need)
         if row and session:
             used = claude_accounts.pressure(row, model) if engine == "claude" else codex_accounts.pressure(row)
             if used == 100:

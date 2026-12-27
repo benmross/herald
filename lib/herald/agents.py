@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-from . import admission, capacity, claude_accounts, codex_accounts, config, db, longrun, peers, private, think, transcripts, usage, waiting
+from . import admission, capacity, claude_accounts, codex_accounts, config, db, longrun, pace, peers, private, think, transcripts, usage, waiting
 
 changed = threading.Event()
 
@@ -61,6 +61,8 @@ def instruction():
             "Reuse a worker with herald agent followup ID 'message' (live or finished) or "
             "herald agent resume ID [message] after it stops. Use the returned ID for the next report. "
             "To wait for a machine job, unit, process or log line run herald wait and end the turn; no model polls. "
+            "Several workers can empty a login within an hour: herald agent forecast shows when. Mark work that can wait --priority low, "
+            "keep a share with herald agent reserve, and start later with --after reset. "
             "Do other work first. When only workers remain run herald agent yield 'objective and next steps' "
             "then end this turn with a brief progress update. Don't poll. Reports wake you automatically. "
             "Review each report and run herald agent ack ID [ID ...] before the final answer.\n")
@@ -194,10 +196,16 @@ def start(ctx, args, *, previous=None):
             raise ValueError("Name the engine whose login this is")
         engine_, chosen = named_login(engine, model, login)
         login = login_label(engine_, chosen)
-        room, wanted = capacity.left(chosen, model), capacity.need(args.write, long)
+        who = pace.demand(dict(engine=engine, model=model, effort=effort, writable=args.write, long=long,
+                               name=args.name, topic=ctx["topic"]))
+        room, wanted = capacity.left(chosen, who), capacity.wanted(chosen, who)
         if room < wanted:
-            print(f"Note: {login} has about {max(0, room):.0f} of the {wanted} points such a worker uses in a 5-hour "
-                  "window. It may stop at the limit in the middle. Omit --login to let Herald choose.")
+            print(f"Note: {login} has room for about {max(0, room / wanted):.0%} of what such a worker uses. "
+                  "It may stop at the limit in the middle. Omit --login to let Herald choose.")
+    rank = previous["priority"] if previous else pace.level(getattr(args, "priority", None) or "normal")
+    after = getattr(args, "after", None)
+    begin = pace.moment(after, f"{engine}:{login}" if login else engine) if after else None
+    state, why = ("waiting", f"starts {pace.clock(begin)}") if begin else ("queued", None)
     job = uuid.uuid4().hex[:16]
     key = args.key or ctx.get("root", ctx["turn"]) + "/" + args.name
     with db.session() as con:
@@ -209,11 +217,11 @@ def start(ctx, args, *, previous=None):
         if previous:
             check_latest(con, previous, key)
         con.execute("""INSERT INTO agent_jobs
-            (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,login,long,task_id,job_machines,policy)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(topic,generation,assignment) DO NOTHING""",
+            (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,login,long,task_id,job_machines,policy,priority,state,retry_at,blocked)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(topic,generation,assignment) DO NOTHING""",
             (job, ctx["topic"], ctx["generation"], json.dumps(ctx["address"]) if ctx.get("address") else None,
              ctx["turn"], key, args.name, brief, str(cwd), args.write, engine, model, effort, time.time(), device,
-             login, long, previous["task_id"] if previous else job, policy, encoded))
+             login, long, previous["task_id"] if previous else job, policy, encoded, rank, state, begin, why))
         row = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND assignment=?",
                           (ctx["topic"], ctx["generation"], key)).fetchone()
         # A row from before a field existed is the same assignment if the rest agrees.
@@ -273,11 +281,11 @@ def _continue(con, ctx, row, args):
     check_latest(con, row, key)
     job = uuid.uuid4().hex[:16]
     con.execute("""INSERT INTO agent_jobs
-        (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,session,login,long,task_id,job_machines,policy)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (id,topic,generation,address,parent_turn,assignment,name,brief,cwd,writable,engine,model,effort,created,device,session,login,long,task_id,job_machines,policy,priority)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (job, ctx["topic"], ctx["generation"], json.dumps(ctx["address"]) if ctx.get("address") else None,
          ctx["turn"], key, row["name"], brief, row["cwd"], row["writable"], row["engine"], row["model"],
-         row["effort"], time.time(), row["device"], row["session"], row["login"], row["long"], row["task_id"], row["job_machines"], row["policy"]))
+         row["effort"], time.time(), row["device"], row["session"], row["login"], row["long"], row["task_id"], row["job_machines"], row["policy"], row["priority"]))
     return con.execute("SELECT * FROM agent_jobs WHERE id=?", (job,)).fetchone()
 
 
@@ -420,7 +428,8 @@ def push(ctx):
 
 
 def move(ctx, args):
-    """Continue a stopped worker's assignment on another login of its provider."""
+    """Continue a stopped or parked worker's assignment on another login of its
+    provider, or on another engine if the caller names one."""
     who = (ctx["topic"], ctx["generation"])
     key = "move/" + args.id
     with db.session() as con:
@@ -431,15 +440,59 @@ def move(ctx, args):
         if before:
             return dict(before)
         chain = assignment_chain(con, row)
-    if not row["finished"] or row["state"] == "done":
-        raise ValueError("Only a worker that stopped unfinished can move. Use followup for one that is done or running.")
+    parked = row["state"] == "waiting"
+    if row["state"] == "done" or not (row["finished"] or parked):
+        raise ValueError("Only a worker that stopped unfinished or waits can move. Use followup for one that is done or running.")
     if chain[-1]["id"] != row["id"]:
         raise ValueError(f"It went on as {chain[-1]['id']}; move that one")
-    login = login_label(row["engine"], other_login(row, args.login))
+    engine = getattr(args, "engine", None) or row["engine"]
+    model, effort = getattr(args, "model", None), getattr(args, "effort", None)
+    if engine != row["engine"]:
+        if json.loads(row["policy"] or "{}").get("audio"):
+            raise ValueError("This assignment has audio, which only its engine takes")
+        login = args.login
+    else:
+        login = login_label(engine, other_login(row, args.login))
+        model, effort = model or row["model"], effort or row["effort"]
     go = argparse.Namespace(name=row["name"], key=key, brief=takeover(row, chain), brief_file=None, cwd=row["cwd"],
-                            write=bool(row["writable"]), device=row["device"], engine=row["engine"], model=row["model"],
-                            effort=row["effort"], login=login, long=True)
-    return start(ctx, go, previous=row)
+                            write=bool(row["writable"]), device=row["device"], engine=engine, model=model,
+                            effort=effort, login=login, long=True)
+    new = start(ctx, go, previous=row)
+    if parked:
+        # Its report is in the new brief, so nobody has to read it again.
+        with db.session() as con:
+            con.execute("""UPDATE agent_jobs SET state='cancelled',finished=?,acknowledged=?,blocked=NULL,retry_at=NULL,
+                report=coalesce(report||char(10),'')||? WHERE id=? AND state='waiting'""",
+                        (time.time(), time.time(), f"Moved to {engine} as {new['id']}", row["id"]))
+            con.execute("UPDATE waits SET state='dropped' WHERE worker=? AND state IN ('waiting','fired')", (row["id"],))
+    return new
+
+
+def plan_command(ctx, args):
+    """forecast, reserve and priority: how the logins are shared out."""
+    with db.session() as con:
+        if args.operation == "forecast":
+            views = pace.outlook(con)
+            return [pace.describe(v) for v in views] or ["No login has been in use during the last hour."]
+        if args.operation == "priority":
+            rank = pace.level(args.level)
+            done = con.execute("UPDATE agent_jobs SET priority=? WHERE topic=? AND generation=? AND id=? AND finished IS NULL",
+                               (rank, ctx["topic"], ctx["generation"], args.id)).rowcount
+            if not done:
+                raise ValueError("Unknown or finished assignment in this conversation")
+            return [f"{args.id} has {args.level} priority"]
+        if args.drop:
+            if not con.execute("DELETE FROM login_reserves WHERE id=? AND topic=?", (args.drop, ctx["topic"])).rowcount:
+                raise ValueError("This conversation has no such reserve")
+            return ["Dropped."]
+        if args.login:
+            if args.percent is None or not args.match or not args.until:
+                raise ValueError("A reserve needs a login, a percentage, --for WORKER and --until TIME")
+            engine = pace.find(args.login)[0].engine
+            row = pace.reserve(con, ctx["topic"], args.login, args.percent, args.match, pace.moment(args.until, engine), args.note or "")
+            return [f"{row['id']}: {row['percent']:g}% of {row['engine']}:{row['login']} is kept for {row['match']} until {pace.clock(row['until'])}"]
+        return [f"{r['id']}: {r['percent']:g}% of {r['engine']}:{r['login']} for {r['match']} until {pace.clock(r['until'])}"
+                + (f" ({r['note']})" if r["note"] else "") for r in pace.reserves(con)] or ["Nothing is reserved."]
 
 
 def register(sub):
@@ -462,6 +515,8 @@ def register(sub):
     launch.add_argument("--device", help="queue until an exclusive machine claim is available")
     launch.add_argument("--owns", action="append", help="exclusive repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV (repeatable)")
     launch.add_argument("--peers", choices=("all", "topic", "off"), default="all", help="internal coordination scope")
+    launch.add_argument("--priority", choices=pace.LEVELS, default="normal", help="low pauses first when a login gets tight")
+    launch.add_argument("--after", metavar="TIME", help="start later: 45m, 8:30AM, reset (of this engine's next login) or reset:codex:second")
     launch.add_argument("--push", metavar="BRANCH", help="let this writer push only this branch, checked out in --cwd, also "
                         "if the repository is public. Without it a writer can push its own branch in the user's private "
                         "repositories. Never the default branch, never forced")
@@ -484,6 +539,21 @@ def register(sub):
         "directory and a digest of what it did. Same provider, model, effort, directory and permissions.")
     shift.add_argument("id")
     shift.add_argument("--login", help="default is the other login with most room")
+    shift.add_argument("--engine", choices=think.ENGINES, help="go on with another engine, with its default model and effort unless given")
+    shift.add_argument("--model")
+    shift.add_argument("--effort")
+    actions.add_parser("forecast", help="how fast each login is used now and when it runs out")
+    keep = actions.add_parser("reserve", help="keep a share of a login's 5-hour window for named workers; without arguments lists them",
+        description="Other workers don't start on that share, and those running are asked to pause before they reach it.")
+    keep.add_argument("login", nargs="?", help="codex:second, or a login's name")
+    keep.add_argument("percent", nargs="?", type=float)
+    keep.add_argument("--for", dest="match", metavar="WORKER", help="name of the workers of this topic it is for; sound* is a pattern")
+    keep.add_argument("--until", metavar="TIME", help="45m, 5:00AM or reset")
+    keep.add_argument("--note")
+    keep.add_argument("--drop", metavar="ID")
+    rank = actions.add_parser("priority", help="who is asked to pause first when a login gets tight, and who is started first")
+    rank.add_argument("id")
+    rank.add_argument("level", choices=pace.LEVELS)
     for name, help_text in (("resume", "continue a stopped worker with its saved session"),
                             ("followup", "steer an active worker or continue its saved session")):
         action = actions.add_parser(name, help=help_text, description=help_text + ". "
@@ -555,6 +625,9 @@ def command(args):
             if os.environ.get("HERALD_TOPIC"):
                 raise ValueError("No managed parent context. Restart the bridge before delegating.")
             ctx = dict(topic="terminal", generation="terminal", turn=uuid.uuid4().hex)
+        if args.operation in ("forecast", "reserve", "priority"):
+            print("\n".join(plan_command(ctx, args)))
+            return 0
         if args.operation == "start":
             rows = [start(ctx, args)]
         elif args.operation == "move":

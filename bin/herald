@@ -3986,7 +3986,14 @@ def main() -> int:
             upstream.install_hook()
         except (OSError, FileExistsError):
             pass
-    return args.fn(args)
+    try:
+        code = args.fn(args)
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:
+        # `herald ... | head`: the reader has what it wanted, and the work is done.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
 
 
 if __name__ == "__main__":

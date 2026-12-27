@@ -12,6 +12,9 @@ def waits(con, rows):
         if kind == "job":
             job = con.execute("SELECT name,machine FROM device_jobs WHERE id=?", (target,)).fetchone()
             what = f"{job['name']} on {job['machine']}" if job else "Machine job"
+        elif kind in ("time", "usage"):
+            yield {"text": f"Usage warning: {target[:120]}" if kind == "usage" else "The time has come"}
+            continue
         elif kind == "line":
             what = f"Log match in {Path(row['file']).name}"
         if (row["outcome"] or "").startswith("the time given"):
