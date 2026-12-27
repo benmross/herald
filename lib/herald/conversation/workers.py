@@ -248,6 +248,9 @@ def run(job):
             raise RuntimeError("Worker writes disabled before launch")
         ctx = dict(worker=key, readonly=not job["writable"])
         policy = json.loads(job.get("policy") or "{}")
+        if policy.get("push"):
+            rules += (f" One exception to not pushing: `herald agent push` pushes your branch {policy['push']}. Commit and use it "
+                      "as you go. It is the only push allowed, whatever the brief says.")
         if policy.get("owns"):
             rules += " The supervisor owns these resources for your assignment: " + json.dumps(policy["owns"])
         if job["writable"] and job.get("address") and policy.get("peers") != "off":

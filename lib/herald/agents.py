@@ -53,7 +53,7 @@ def instruction():
             + peers.GUIDE + "For permitted independent work use herald agent start --name NAME [--engine ENGINE] "
             "[--model ID --effort LEVEL] 'brief'. " + choice
             + "Use herald agent models for exact choices. Default read-only. For writes add --write --cwd DIR "
-            "with separate ownership. Workers start with the files linked to this topic; add --no-topic-files for a blind judge or author. Limit queue access with --no-jobs or repeated --job-machine NAME. Engines' own subagent tools are off, so delegate only this way. "
+            "with separate ownership. Workers start with the files linked to this topic; add --no-topic-files for a blind judge or author. To let a writer push its branch add --push BRANCH, else push it yourself. Limit queue access with --no-jobs or repeated --job-machine NAME. Engines' own subagent tools are off, so delegate only this way. "
             "For shared branches or deployments reserve repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV via "
             "herald devices claim --exclusive, or --owns on a writer. Queue unattended work with --long --wait-reset even when a login is near its limit. Use an explicit engine without --login, "
             "and --peers topic or off to narrow coordination. "
@@ -172,7 +172,11 @@ def start(ctx, args, *, previous=None):
     if resources and (not args.write or any(not re.fullmatch(r"repo:[\w.-]+/[\w./-]+", r) for r in resources)):
         raise ValueError("--owns requires a writer and repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV")
     rules = dict(owns=resources, peers=getattr(args, "peers", "all"), wait_reset=getattr(args, "wait_reset", False),
-                 topic_files=not getattr(args, "no_topic_files", False))
+                 topic_files=not getattr(args, "no_topic_files", False), push=getattr(args, "push", None))
+    if rules["push"]:
+        if not args.write:
+            raise ValueError("--push requires a writer")
+        push_target(str(cwd), rules["push"])
     device = getattr(args, "device", None)
     if device:
         from . import devices
@@ -213,7 +217,7 @@ def start(ctx, args, *, previous=None):
         row = con.execute("SELECT * FROM agent_jobs WHERE topic=? AND generation=? AND assignment=?",
                           (ctx["topic"], ctx["generation"], key)).fetchone()
         # A row from before a field existed is the same assignment if the rest agrees.
-        saved = {"owns": [], "peers": "all", "wait_reset": False, "topic_files": rules["topic_files"], **json.loads(row["policy"] or "{}")}
+        saved = {"owns": [], "peers": "all", "wait_reset": False, "topic_files": rules["topic_files"], "push": None, **json.loads(row["policy"] or "{}")}
         if not previous and saved != rules:
             raise ValueError("Assignment key reused with a different policy")
         if row["job_machines"] != policy or (row["brief"], row["cwd"], row["writable"], row["device"]) != (
@@ -368,6 +372,43 @@ def takeover(row, chain, *, renewal=False):
     return "\n\n".join(parts)
 
 
+def push_target(cwd, branch):
+    """Refuse any push that is not a worker's own named branch of the user's own
+    repository. Asked at the start and again at every push."""
+    def ask(*cmd):
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=30)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    if not re.fullmatch(r"[\w][\w./-]*", branch) or not ask("git", "check-ref-format", "--branch", branch):
+        raise ValueError("--push takes one plain branch name")
+    if _git(cwd, "branch", "--show-current") != branch:
+        raise ValueError(f"{branch} is not the branch checked out in {cwd}")
+    urls = ask("git", "remote", "get-url", "--push", "--all", "origin").splitlines()
+    where = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?", urls[0]) if len(urls) == 1 else None
+    owner = ask("gh", "api", "user", "--jq", ".login")
+    if not where or not owner or where[1].casefold() != owner.casefold():
+        raise ValueError("origin is not verifiably one of the user's own GitHub repositories")
+    head = re.search(r"^ref: refs/heads/(\S+)\s+HEAD$", ask("git", "ls-remote", "--symref", "origin", "HEAD"), re.M)
+    if not head or branch in (head[1], "main", "master"):
+        raise ValueError("A worker never pushes the default branch" if head else "Could not verify the default branch of origin")
+    return f"{where[1]}/{where[2]}"
+
+
+def push(ctx):
+    """`herald agent push`, run by a worker started with --push BRANCH."""
+    with db.session() as con:
+        row = con.execute("SELECT * FROM agent_jobs WHERE id=? AND state='running' AND writable=1 AND suppressed=0",
+                          (ctx.get("worker"),)).fetchone()
+    branch = json.loads(row["policy"] or "{}").get("push") if row else None
+    if not branch:
+        raise ValueError("This assignment may not push. Leave the commits local and say so in your report.")
+    repo = push_target(row["cwd"], branch)
+    r = subprocess.run(["git", "push", "origin", f"refs/heads/{branch}:refs/heads/{branch}"], cwd=row["cwd"],
+                       capture_output=True, text=True, errors="replace", timeout=600)
+    if r.returncode:
+        raise ValueError("The push was refused. Never force it. " + r.stderr.strip()[-600:])
+    return f"Pushed {branch} to {repo} at {_git(row['cwd'], 'rev-parse', '--short', branch)}."
+
+
 def move(ctx, args):
     """Continue a stopped worker's assignment on another login of its provider."""
     who = (ctx["topic"], ctx["generation"])
@@ -411,6 +452,8 @@ def register(sub):
     launch.add_argument("--device", help="queue until an exclusive machine claim is available")
     launch.add_argument("--owns", action="append", help="exclusive repo:PROJECT/BRANCH or repo:PROJECT/deploy/ENV (repeatable)")
     launch.add_argument("--peers", choices=("all", "topic", "off"), default="all", help="internal coordination scope")
+    launch.add_argument("--push", metavar="BRANCH", help="let this writer push the one branch checked out in --cwd, in the user's "
+                        "own repository. Never the default branch, never forced")
     launch.add_argument("--no-topic-files", action="store_true",
                         help="don't give it the notes linked to this topic, for a worker that must not know the background")
     launch.add_argument("--wait-reset", action="store_true", help="queue unpinned new work or resume a saved worker after a verified login reset")
@@ -442,6 +485,7 @@ def register(sub):
     topic.add_argument("target", nargs="?", default="", help="topic number or exact name. For files, link and unlink, . is this topic")
     topic.add_argument("body", nargs="?", default="", help="text, engine/model, level, or a ledger note. Controls require an owner tap.")
     topic.add_argument("--force", action="store_true", help="link a note although it is over the size limit")
+    actions.add_parser("push", help="for a worker started with --push: push its branch")
     actions.add_parser("peers", help="list live nonprivate participants across topics")
     tell = actions.add_parser("tell", help="queue an internal note for a live peer, expires after an hour")
     tell.add_argument("peer")
@@ -467,6 +511,9 @@ def command(args):
         if args.operation in ("peers", "tell", "inbox"):
             for entry in peers.command(ctx, args):
                 print(json.dumps(entry))
+            return 0
+        if args.operation == "push":
+            print(push(ctx))
             return 0
         if ctx.get("worker"):
             raise ValueError("Nested delegation is disabled")

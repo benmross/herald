@@ -107,6 +107,13 @@ a scheduling rule, not a filesystem sandbox. Existing guard and approval
 rules still apply. Keep integration, pushes and external actions with the
 parent. Private sessions cannot start jobs.
 
+A worker does not push, even if its brief says so, unless it was started with
+`--push BRANCH`. Then `herald agent push`, run by the worker, pushes that branch and
+nothing else. The branch must be the one checked out in `--cwd`, `origin` must belong
+to the GitHub account `gh` is signed in to, and the default branch, `main` and
+`master` are refused, as is a forced push. All of it is checked at the start and at
+each push. The permission stays with the assignment through follow-ups and moves.
+
 For writers, add `--no-jobs` or repeat `--job-machine NAME` to restrict
 machine queue submissions. By default writers can submit to configured
 machines. The policy follows the assignment. Workers may cancel only jobs

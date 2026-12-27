@@ -50,6 +50,48 @@ class Managed(Fixture):
         self.assertIn("check the rollback", self.thinks[0]["prompt"])
         self.assertEqual(self.rows()[0]["session"], "full")
 
+    def test_a_worker_pushes_only_its_named_branch(self):
+        import pathlib, shutil, subprocess, tempfile
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        git = lambda *a: subprocess.run(["git", "-C", str(tmp / "work"), *a], check=True, capture_output=True, text=True).stdout  # noqa: E731
+        subprocess.run(["git", "init", "-q", "-b", "trunk", str(tmp / "hub")], check=True)
+        subprocess.run(["git", "-C", str(tmp / "hub"), "config", "receive.denyCurrentBranch", "ignore"], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "trunk", str(tmp / "work")], check=True)
+        git("config", "user.email", "a@b.c"), git("config", "user.name", "a")
+        git("commit", "-q", "--allow-empty", "-m", "one")
+        git("remote", "add", "origin", str(tmp / "hub")), git("push", "-q", "origin", "trunk")
+        git("checkout", "-q", "-b", "mine"), git("commit", "-q", "--allow-empty", "-m", "two")
+        real, shown = subprocess.run, {"url": "https://github.com/Owner/repo.git"}
+
+        def run(cmd, **kw):
+            answer = {"gh": "owner\n", "remote": shown["url"] + "\n"}.get(cmd[0] if cmd[0] == "gh" else cmd[1])
+            return subprocess.CompletedProcess(cmd, 0, answer, "") if answer else real(cmd, **kw)
+        work = str(tmp / "work")
+        with mock.patch.object(agents.subprocess, "run", run):
+            for branch in ("trunk", "main", "other", "mine:trunk", "--force", "+mine"):
+                with self.assertRaises(ValueError, msg=branch):
+                    agents.push_target(work, branch)
+            git("checkout", "-q", "trunk")
+            with self.assertRaisesRegex(ValueError, "default branch"):
+                agents.push_target(work, "trunk")
+            git("checkout", "-q", "mine")
+            shown["url"] = "https://github.com/somebody/repo.git"
+            with self.assertRaisesRegex(ValueError, "own GitHub"):
+                agents.push_target(work, "mine")
+            shown["url"] = "git@github.com:owner/repo.git"
+            job = self.launch("build", write=True)
+            with self.con:
+                self.con.execute("UPDATE agent_jobs SET state='running',cwd=?", (work,))
+            with self.assertRaisesRegex(ValueError, "may not push"):
+                agents.push(dict(worker=job["id"]))
+            with self.assertRaises(ValueError):
+                self.launch("reader", push="mine")
+            with self.con:
+                self.con.execute("""UPDATE agent_jobs SET policy=json_set(policy,'$.push','mine')""")
+            self.assertIn("Pushed mine to owner/repo", agents.push(dict(worker=job["id"])))
+        self.assertEqual(real(["git", "-C", str(tmp / "hub"), "rev-parse", "mine"], capture_output=True, text=True).stdout, git("rev-parse", "mine"))
+
     def test_worker_conversation(self):
         for engine in config.enabled_engines():
             first = self.launch(engine, engine)["id"]
