@@ -32,6 +32,8 @@ import json
 import os
 import pathlib
 import sys
+import tempfile
+import threading
 from zoneinfo import ZoneInfo
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -293,14 +295,24 @@ def link_ledger() -> str | None:
                 return None
         except OSError:
             pass                        # dangling; replace it
-        link.unlink()
-        link.symlink_to(LEDGER)
+        # A test runs this checkout with a home of its own. It must not take the
+        # link from the install that is using it.
+        scratch = pathlib.Path(tempfile.gettempdir()).resolve()
+        if link.is_dir() and HOME.resolve().is_relative_to(scratch) and not ROOT.resolve().is_relative_to(scratch):
+            return None
+        # Replaced in one step: another process may be reading through it.
+        new = link.with_name(f".ledger-{os.getpid()}-{threading.get_ident()}")
+        new.symlink_to(LEDGER)
+        os.replace(new, link)
         return f"repointed at {LEDGER}"
     if link.exists():
         # A real directory here in a split layout means somebody has data in
         # the wrong place. Not this function's business to move or delete it.
         return f"{link} is a real directory, not a link into {HOME}"
-    link.symlink_to(LEDGER)
+    try:
+        link.symlink_to(LEDGER)
+    except FileExistsError:             # another process made it just now
+        return None
     return f"linked to {LEDGER}"
 
 

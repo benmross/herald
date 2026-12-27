@@ -15,6 +15,10 @@ def waits(con, rows):
         elif kind in ("time", "usage"):
             yield {"text": f"Usage warning: {target[:120]}" if kind == "usage" else "The time has come"}
             continue
+        elif kind == "secret":
+            stored = (row["outcome"] or "").startswith("the user stored")
+            yield {"text": f"Secret stored: {row['file']}" if stored else f"Secret link expired: {row['file']}"}
+            continue
         elif kind == "line":
             what = f"Log match in {Path(row['file']).name}"
         if (row["outcome"] or "").startswith("the time given"):

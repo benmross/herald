@@ -404,7 +404,7 @@ def describe(view: Outlook) -> str:
     text = f"{login.label}: {login.used:.0f}% used"
     if view.rate >= .02:
         text += f", {view.rate * 60:.0f} points an hour"
-    text += (f", runs out about {clock(view.empty_at)}" if view.empty_at else ", lasts until its reset") + (
+    text += (", used up" if login.used >= 100 else f", runs out about {clock(view.empty_at)}" if view.empty_at else ", lasts until its reset") + (
         f" (resets {clock(login.resets_at)})" if login.resets_at else "")
     if view.workers:
         text += ". On it: " + ", ".join(w["name"] + {1: " (high)", -1: " (low)"}.get(w["priority"] or 0, "") for w in view.workers)

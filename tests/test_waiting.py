@@ -239,6 +239,64 @@ class Waking(Fixture):
         self.assertIn("it is not over", self.thinks[0]["prompt"])
 
 
+class ASecret(Fixture):
+    """Asked for on the phone: storing it, or letting the link expire, goes on."""
+
+    def setUp(self):
+        super().setUp()
+        from herald import config, secretintake
+        self.intake = secretintake
+        (self.tmp / "secrets.json").write_text("{}")
+        for p in (mock.patch.object(config, "HOME", self.tmp), mock.patch.object(config, "SECRETS_PATH", self.tmp / "secrets.json"),
+                  mock.patch.object(config, "_secrets", None), mock.patch.object(secretintake, "base_url", return_value="https://box")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def ask(self, ctx=None):
+        req, url = self.intake.request("hub.token", why="the model")
+        waiting.add(ctx or self.ctx, "secret", req["id"], file=req["path"], then="fetch the model")
+        return url.rsplit("/", 1)[1]
+
+    def test_storing_it_wakes_the_conversation_without_the_value(self):
+        token = self.ask()
+        self.tick()
+        self.assertEqual(self.thinks, [])
+        self.intake.store(token, "hf_verysecret")
+        self.tick()
+        self.assertEqual(len(self.thinks), 1)
+        for part in ("hub.token", "fetch the model", "stored it"):
+            self.assertIn(part, self.thinks[0]["prompt"])
+        self.assertNotIn("verysecret", self.thinks[0]["prompt"])
+        self.assertNotIn("verysecret", str([tuple(r) for r in self.con.execute("SELECT * FROM waits")]))
+        self.assertEqual([e.data["text"] for e in self.fake.events if e.type == "wake"], ["Secret stored: hub.token"])
+        self.tick()
+        self.assertEqual(len(self.thinks), 1)
+
+    def test_so_does_the_end_of_the_link(self):
+        self.ask()
+        with mock.patch.object(self.intake, "_now", return_value=time.time() + 3600):
+            self.tick()
+        self.assertIn("the link expired", self.thinks[0]["prompt"])
+
+    def test_a_worker_goes_on_with_it(self):
+        job = self.launch("fetch", write=True)
+        tokens = []
+
+        def engine(prompt, **kw):
+            kw["on_progress"](think.Progress("session", "child"))
+            tokens.append(self.ask(think.agent_scope.get()))
+            return think.Result(ok=True, text="asked for the token", session_id="child")
+        with mock.patch.object(think, "think", engine):
+            workers.run(workers.claim(self.con, 1))
+        self.assertEqual(self.rows()[0]["state"], "waiting")
+        self.intake.store(tokens[0], "hf_x")
+        self.tick()
+        self.assertEqual(self.thinks, [], "only the worker is woken")
+        ready = workers.claim(self.con, 1)
+        self.assertEqual((ready["id"], ready["session"]), (job["id"], "child"))
+        self.assertIn("hub.token", ready["steering"])
+
+
 class WholeWay(Fixture):
     """The daemon's own threads on a database file, where every session is a
     connection of its own, with a real job on this machine."""

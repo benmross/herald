@@ -2418,6 +2418,12 @@ def cmd_secret(args) -> int:
         state = secretintake.wait(req["id"])
         print(state)
         return 0 if state == "stored" else 1
+    from herald import jobs, private, waiting  # noqa: PLC0415
+    try:
+        waiting.add(jobs.scope(), "secret", req["id"], file=req["path"], then=args.then)
+    except (ValueError, private.Refused):
+        return 0  # a terminal or a reader: nobody to wake, so `secret wait` or `secret status`
+    print("You are woken when it is stored or the link expires. Do other work or end your turn; do not poll.")
     return 0
 
 
@@ -3429,7 +3435,9 @@ def main() -> int:
     sr.add_argument("--why", help="one line the user sees, labelled as your words")
     sr.add_argument("--json", action="store_true", help="the value is JSON; store it parsed")
     sr.add_argument("--minutes", type=int, default=15, help="how long the link works")
-    sr.add_argument("--wait", action="store_true", help="block until stored or expired")
+    sr.add_argument("--wait", action="store_true", help="block until stored or expired. Without it a managed "
+                    "conversation or worker is woken by either")
+    sr.add_argument("--then", metavar="TEXT", help="what you will do once it is stored, handed back to you")
     sr.add_argument("--actor", default="session")
     sh = se_sub.add_parser("has", help="whether a path is set (never its value)")
     sh.add_argument("path")

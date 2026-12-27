@@ -175,6 +175,7 @@ herald wait job "$id"
 herald wait unit nightly-build --on big-box --for 3h --then 'read the report'
 herald wait process 41532
 herald wait line ~/build/log '^(DONE|FAILED)' --on big-box
+herald secret request huggingface.token --why '...' --then 'fetch the model'   # wakes you by itself
 herald wait list                # and: herald wait drop ID
 ```
 

@@ -26,7 +26,7 @@ import uuid
 from . import config, db, devices, jobs, private
 
 BROKEN = 3
-KINDS = ("job", "unit", "process", "line", "time", "usage")  # usage: an early warning, never asked for
+KINDS = ("job", "unit", "process", "line", "time", "secret", "usage")  # usage: an early warning, never asked for
 
 _HOME = r'case $FILE in "~/"*) FILE=$HOME/${FILE#"~/"};; esac' + "\n"
 _CHECKS = {
@@ -63,6 +63,8 @@ def describe(row) -> str:
     if row["kind"] == "time":
         from . import pace
         return pace.clock(float(row["target"]))
+    if row["kind"] == "secret":
+        return f"the value for {row['file']}"  # the name of the place, never what is in it
     if row["kind"] == "usage":
         return f"early warning about the usage of {row['target']}"
     where = f" on {row['machine']}" if row["machine"] else ""
@@ -207,6 +209,16 @@ def settle(con) -> None:
                             WHERE w.kind='job' AND w.state='waiting' AND j.finished IS NOT NULL""").fetchall():
         fire(con, r["id"], r["state"] + (": " + r["note"] if r["note"] else ""), r["exit_code"], r["tail"] or "",
              bad=r["state"] not in ("done", "cancelled"))
+    secrets = con.execute("SELECT id,target,file FROM waits WHERE kind='secret' AND state='waiting'").fetchall()
+    if secrets:
+        from . import secretintake
+        known = {r["id"]: r["state"] for r in secretintake.all_requests()}
+        for r in secrets:
+            state = known.get(r["target"], "missing")
+            if state == "stored":
+                fire(con, r["id"], f"the user stored it at {r['file']}. The value is not shown to you.")
+            elif state != "pending":
+                fire(con, r["id"], "nothing was stored: the link expired" if state == "expired" else "that request is gone")
     for r in con.execute("SELECT id FROM waits WHERE kind='time' AND state='waiting' AND CAST(target AS REAL)<=?", (now,)).fetchall():
         fire(con, r["id"], "the time has come")
     for r in con.execute("""SELECT id,note,failing FROM waits WHERE state='waiting' AND deadline<=?""", (now,)).fetchall():
@@ -214,7 +226,7 @@ def settle(con) -> None:
 
 
 def due(con) -> list[str]:
-    return [r[0] for r in con.execute("SELECT id FROM waits WHERE state='waiting' AND kind NOT IN ('job','time') "
+    return [r[0] for r in con.execute("SELECT id FROM waits WHERE state='waiting' AND kind NOT IN ('job','time','secret') "
                                       "AND coalesce(next_at,0)<=?", (time.time(),))]
 
 

@@ -278,6 +278,21 @@ class LedgerSymlink(unittest.TestCase):
             self.assertIn("repointed", cfg.link_ledger() or "")
             self.assertEqual((root / "ledger").resolve(), (home / "ledger").resolve())
 
+    def test_a_test_home_does_not_take_the_link(self):
+        """A test that ran this checkout with its own home left the install in
+        use without its ledger for a moment (27 December 2026)."""
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory(dir=ROOT / "logs" if (ROOT / "logs").is_dir() else ROOT) as place:
+            root, real = pathlib.Path(place) / "program", pathlib.Path(place) / "real"
+            root.mkdir(), real.mkdir()
+            (pathlib.Path(td) / "ledger").mkdir()
+            (root / "ledger").symlink_to(real)
+            cfg = _fresh_config(HERALD_HOME=td)
+            cfg.ROOT = root
+            self.assertIsNone(cfg.link_ledger())
+            self.assertEqual((root / "ledger").resolve(), real.resolve())
+            real.rmdir()  # with nothing at the other end there is nothing to protect
+            self.assertIn("repointed", cfg.link_ledger())
+
     def test_a_real_directory_is_never_clobbered(self):
         """Data in the wrong place is still data. Report it; do not delete it."""
         with tempfile.TemporaryDirectory() as td:

@@ -656,7 +656,9 @@ and tells them on Telegram that the path is set. The value never reaches a
 session: no route returns it and the spool under `$HERALD_HOME/run/secrets/`
 holds only the path, the reason and a hash of the token. A link works once and
 expires after 15 minutes (`--minutes`). `herald secret status` lists recent
-requests; `herald secret wait <id>` blocks until one is stored.
+requests. The conversation or worker that asked is woken when the value is stored
+or the link has expired, with the path and never the value, and with its `--then`
+note. A terminal has nobody to wake: `herald secret wait <id>` blocks there.
 
 The server binds to `127.0.0.1:8792` (`surfaces.secret_intake.port`) and stays
 off until `surfaces.secret_intake.url` says where the phone reaches it. On a
