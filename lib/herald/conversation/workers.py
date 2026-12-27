@@ -223,6 +223,9 @@ def run(job):
                     given.began(event.text)
                 with db.session() as con:
                     con.execute("UPDATE agent_jobs SET session=? WHERE id=?", (event.text, key))
+            elif event.kind == "tool_detail":
+                if given:
+                    given.observe(event)
             elif event.kind in ("interim", "commentary", "text"):
                 partial[:] = [event.text[-2000:]]
                 with db.session() as con:
@@ -248,9 +251,11 @@ def run(job):
             raise RuntimeError("Worker writes disabled before launch")
         ctx = dict(worker=key, readonly=not job["writable"])
         policy = json.loads(job.get("policy") or "{}")
-        if policy.get("push"):
-            rules += (f" One exception to not pushing: `herald agent push` pushes your branch {policy['push']}. Commit and use it "
-                      "as you go. It is the only push allowed, whatever the brief says.")
+        if job["writable"]:
+            what = (f"your branch {policy['push']}" if policy.get("push") else
+                    "the branch checked out in your directory, if it is not the default one and the repository is a private one of the user's")
+            rules += (f" One exception to not pushing: `herald agent push` pushes {what}. Commit and use it as you go, unless "
+                      "the brief says not to push. It is the only push allowed, whatever the brief says.")
         if policy.get("owns"):
             rules += " The supervisor owns these resources for your assignment: " + json.dumps(policy["owns"])
         if job["writable"] and job.get("address") and policy.get("peers") != "off":
@@ -300,7 +305,7 @@ def run(job):
                 cwd=job["cwd"], resume=resume, codex_transport="app-server", cancel_key="agent-" + key, tool_detail=view is not None and view.shows_tool_calls,
                 permission_mode=None if job["writable"] else "plan", on_progress=progress, **account)
         if result.session_id:
-            if given and result.ok:
+            if given:
                 given.began(result.session_id)
             with db.session() as con:
                 con.execute("UPDATE agent_jobs SET session=? WHERE id=?", (result.session_id, key))

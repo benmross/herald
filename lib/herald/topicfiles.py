@@ -3,7 +3,8 @@ of the topic, and every worker it starts, is given instead of having to read.
 
 The person links ledger notes. A fresh session gets each file whole in its first
 input. What a session was given is remembered under its session id, so a later
-turn gets the difference and never the whole file again. The files are context.
+turn gets the difference and never the whole file again, and nothing for what the
+session changed itself. One section can be linked alone, as `note.md#Current`. The files are context.
 They never carry permission, and a missing one never stops a turn.
 """
 from __future__ import annotations
@@ -11,7 +12,9 @@ from __future__ import annotations
 import datetime as dt
 import difflib
 import hashlib
+import json
 import pathlib
+import re
 import time
 
 from . import config, db
@@ -44,8 +47,40 @@ def _inside(path: pathlib.Path) -> pathlib.Path:
 
 
 def resolve(name: str) -> str:
-    """`state/projects/x.md` from a path or a note's bare name."""
-    name = (name or "").strip().strip('"\'')
+    """`state/projects/x.md` from a path or a note's bare name, with `#Heading`
+    kept, in the note's own spelling, if one section is meant."""
+    name, _, heading = (name or "").strip().strip('"\'').partition("#")
+    path = _resolve(name.strip())
+    if not heading.strip():
+        return path
+    text = (config.LEDGER / path).read_text(errors="replace")
+    titles, asked = [title for title, _ in sections(text)], heading.strip().casefold()
+    found = [t for t in titles if t.casefold() == asked]
+    if not found:  # `#Current` for "Current: the state in ten lines"
+        found = [t for t in titles if t.casefold().startswith(asked)]
+        if len(found) > 1:
+            raise ValueError(f"{path} has several sections that begin with {heading.strip()}. Give the whole heading.")
+    if not found:
+        raise ValueError(f"{path} has no section called {heading.strip()}.")
+    return f"{path}#{found[0]}"
+
+
+def sections(text: str) -> list[tuple[str, str]]:
+    """[(heading, its text down to the next heading of the same or a higher level)]."""
+    lines, heads, fenced = text.splitlines(), [], False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced and (m := re.match(r"(#{1,6})\s+(.+?)\s*#*\s*$", line)):
+            heads.append((i, len(m[1]), m[2]))
+    out = []
+    for n, (at, level, title) in enumerate(heads):
+        end = next((i for i, other, _ in heads[n + 1:] if other <= level), len(lines))
+        out.append((title, "\n".join(lines[at:end]).strip()))
+    return out
+
+
+def _resolve(name: str) -> str:
     if not name:
         raise ValueError("Name a note, for example state/projects/my-project.md.")
     if "/" in name:
@@ -64,8 +99,14 @@ def resolve(name: str) -> str:
 
 
 def read(path: str) -> tuple[str, float]:
-    real = _inside(config.LEDGER / path)
-    return real.read_text(errors="replace"), real.stat().st_mtime
+    file, _, heading = path.partition("#")
+    real = _inside(config.LEDGER / file)
+    text = real.read_text(errors="replace")
+    if heading:
+        text = next((body for title, body in sections(text) if title == heading), None)
+        if text is None:
+            raise ValueError(f"{file} has no section called {heading}")
+    return text, real.stat().st_mtime
 
 
 def words(text: str) -> int:
@@ -98,12 +139,17 @@ def listing(con, topic: str) -> dict:
 def link(con, topic: str, name: str, *, force: bool = False) -> dict:
     path = resolve(name)
     size = words(read(path)[0])
-    others = sum(f["words"] for f in listing(con, topic)["files"] if f["path"] != path)
+    # The whole note and a section of it are never both linked: the later one counts.
+    file = path.partition("#")[0]
+    replaced = [r["path"] for r in linked(con, topic) if r["path"].partition("#")[0] == file
+                and r["path"] != path and ("#" not in path or "#" not in r["path"])]
+    others = sum(f["words"] for f in listing(con, topic)["files"] if f["path"] != path and f["path"] not in replaced)
     if size > HARD_WORDS:
         raise ValueError(f"{path} has {size:,} words. Notes over {HARD_WORDS:,} words can't be linked.")
     if size + others > limits()[1] and not force:
         raise TooLarge(f"{path} would bring this topic's linked files to {size + others:,} words, over the limit of "
                        f"{limits()[1]:,}. Every new session and worker reads all of it.")
+    con.executemany("DELETE FROM topic_files WHERE topic=? AND path=?", [(topic, p) for p in replaced])
     con.execute("""INSERT INTO topic_files(topic,path,forced,linked) VALUES(?,?,?,?)
                    ON CONFLICT(topic,path) DO UPDATE SET forced=excluded.forced""", (topic, path, int(force), time.time()))
     return listing(con, topic)
@@ -113,7 +159,12 @@ def unlink(con, topic: str, name: str) -> dict:
     """Works for a file that is gone, too."""
     wanted = name.strip().removeprefix("ledger/")
     paths = [r["path"] for r in linked(con, topic)]
-    hits = [p for p in paths if p == wanted or pathlib.PurePath(p).stem.casefold() == wanted.removesuffix(".md").casefold()]
+    def short(p):
+        file, mark, heading = p.partition("#")
+        return (pathlib.PurePath(file).stem + mark + heading).casefold()
+    asked = wanted.replace(".md", "").casefold()
+    hits = [p for p in paths if p == wanted] or [p for p in paths if short(p) == short(wanted)] or [
+        p for p in paths if short(p).partition("#")[0] == asked]
     if len(hits) != 1:
         raise ValueError(f"{name} isn't linked to this topic." if not hits else f"Several linked notes are called {name}. Give the path.")
     con.execute("DELETE FROM topic_files WHERE topic=? AND path=?", (topic, hits[0]))
@@ -131,7 +182,10 @@ def available() -> list[dict]:
             except (OSError, ValueError):
                 continue
             title = next((ln.lstrip("# ").strip() for ln in text.splitlines() if ln.startswith("# ")), p.stem)
-            out.append({"path": "state/" + p.relative_to(_root()).as_posix(), "title": title[:120],
+            parts = [(t, words(b)) for t, b in sections(text) if re.search(rf"^## +{re.escape(t)}", b)]
+            # `Current` is where a maintained note says what holds now, so it comes first.
+            parts.sort(key=lambda p: not p[0].casefold().startswith("current"))
+            out.append({"sections": [{"name": t, "words": n} for t, n in parts[:30]], "path": "state/" + p.relative_to(_root()).as_posix(), "title": title[:120],
                         "words": words(text), "changed": real.stat().st_mtime})
     return sorted(out, key=lambda f: -f["changed"])
 
@@ -153,6 +207,9 @@ def _when(stamp: float) -> str:
 
 
 def _moved(path: str) -> str:
+    path = path.partition("#")[0]
+    if (config.LEDGER / path).is_file():
+        return " The note is there, but no longer has that section."
     same = [p for f in FOLDERS for p in (_root() / f).rglob(pathlib.PurePath(path).name)]
     return f" A note of the same name is at state/{same[0].relative_to(_root()).as_posix()}." if len(same) == 1 else ""
 
@@ -230,33 +287,76 @@ def remember(con, session: str, seen: dict) -> None:
 
 class Given:
     """The linked files of one turn. `text` goes into the prompt. `began` is
-    called with the session id once the engine has one, and files what it saw."""
+    called with the session id once the engine has one, and files what it saw.
+    `observe` takes the turn's progress events and `ended` closes it: what the
+    session changed itself it knows, so it is not told of that later."""
 
     def __init__(self, topic: str, session: str | None, *, announce: bool = True, held: dict | None = None):
         """`held`: a private session's own memory, so that nothing is stored."""
-        self.text, self.warnings, self.seen, self.held = "", [], None, held
+        self.text, self.warnings, self.held = "", [], held
+        self.session, self.seen, self.filed = None, {}, None
+        self.disk, self.behind, self.calls = {}, set(), set()
         try:
             with db.session() as con:
                 paths = [r["path"] for r in linked(con, topic)]
                 before = (held.get("files_seen") or {} if held is not None else recall(con, session)) if session else None
             if paths or before:
                 self.text, self.seen, self.warnings = compose(paths, before, announce=announce)
-            if self.seen == before:
-                self.seen = None
+            self.filed = dict(before or {})
+            self.disk = {p: text for p, text in self.seen.items() if text is not None}
         except Exception as exc:  # noqa: BLE001 -- context is never worth failing a turn
             print(f"linked files unavailable ({type(exc).__name__}: {exc})", flush=True)
-            self.text, self.seen = "", None
+            self.text, self.seen, self.disk = "", {}, {}
             self.warnings = ["This topic's linked files couldn't be read, so this turn runs without them."]
 
     def began(self, session: str) -> None:
-        if self.seen is None or not session:
+        self.session = session or self.session
+        self._file()
+
+    def ended(self) -> None:
+        self._file()
+
+    def _file(self) -> None:
+        if not self.session or self.filed is None or self.seen == self.filed:
             return
-        seen, self.seen = self.seen, None
         try:
             if self.held is not None:
-                self.held["files_seen"] = seen
-                return
-            with db.session() as con:
-                remember(con, session, seen)
+                self.held["files_seen"] = dict(self.seen)
+            else:
+                with db.session() as con:
+                    remember(con, self.session, self.seen)
+            self.filed = dict(self.seen)
         except Exception as exc:  # noqa: BLE001
             print(f"linked files not recorded ({type(exc).__name__}: {exc})", flush=True)
+
+    def observe(self, event) -> None:
+        """Tell the session's own edits from everybody else's. An edit is its own
+        if it lands while one of its tool calls that names the file runs. After
+        somebody else's edit the session is behind, and is told all of it later."""
+        if not self.disk or getattr(event, "kind", None) != "tool_detail" or getattr(event, "agent", None):
+            return
+        try:
+            detail = json.loads(event.text)
+            ident, running = event.tool, detail.get("state") == "running"
+            asked = json.dumps(detail.get("input"), ensure_ascii=False) if running else ""
+            for path, known in list(self.disk.items()):
+                name = pathlib.PurePath(path.partition("#")[0]).name
+                if running and name in asked:
+                    self.calls.add((ident, path))
+                try:
+                    text, changed = read(path)
+                except (OSError, ValueError):
+                    continue
+                if text != known:
+                    self.disk[path] = text
+                    # A quick command can be over before its start is read here.
+                    own = any(p == path for _, p in self.calls) and (
+                        not running or name not in asked or time.time() - changed < 2)
+                    if own and path not in self.behind:
+                        self.seen[path] = text
+                    else:
+                        self.behind.add(path)
+            if not running:
+                self.calls = {c for c in self.calls if c[0] != ident}
+        except Exception as exc:  # noqa: BLE001 -- at worst it is told what it knows
+            print(f"linked files not followed ({type(exc).__name__}: {exc})", flush=True)

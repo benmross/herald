@@ -1,4 +1,5 @@
 """Reference files linked to a topic: who gets them, when, and what never happens."""
+import json
 import os
 import pathlib
 import shutil
@@ -136,6 +137,67 @@ class Files(test_managed_agents.Managed):
             self.say("third", mid=44)
         self.assertEqual(["line 40" in p for p in self.prompts], [True, False, True])
         self.assertLess(self.prompts[0].index("line 40"), self.prompts[0].index("zebra question"))
+
+    def tool(self, given, ident, command=None, state="running"):
+        given.observe(think.Progress("tool_detail", json.dumps(dict(id=ident, state=state, input=command)), tool=ident))
+
+    def test_own_changes_are_not_told_back(self):
+        self.link()
+        given = self.given()
+        given.began("s1")
+        self.tool(given, "a", "sed -i s/7/seven/ state/projects/world.md")
+        self.note.write_text(self.note.read_text() + "\nmine")
+        self.tool(given, "a", state="ok")
+        given.ended()
+        self.assertEqual(self.given("s1").text, "")
+        # So quick that the start is read when it is over already.
+        given = self.given("s1")
+        given.began("s1")
+        self.note.write_text(self.note.read_text() + "\nmine too")
+        self.tool(given, "b", "echo >> world.md")
+        given.ended()
+        self.assertEqual(self.given("s1").text, "")
+
+    def test_changes_of_others_are_told_even_among_own_ones(self):
+        self.link()
+        given = self.given()
+        given.began("s1")
+        self.tool(given, "a", "make")
+        self.note.write_text(self.note.read_text() + "\ntheirs")
+        self.tool(given, "a", state="ok")
+        self.tool(given, "b", "echo >> world.md")
+        self.note.write_text(self.note.read_text() + "\nmine")
+        self.tool(given, "b", state="ok")
+        given.ended()
+        self.assertIn("+theirs", self.given("s1").text)
+        # An old change found at the start of a call was somebody else's.
+        given = self.given("s1")
+        given.began("s1")
+        self.note.write_text(self.note.read_text() + "\nearlier")
+        os.utime(self.note, (time.time() - 60,) * 2)
+        self.tool(given, "c", "cat world.md")
+        given.ended()
+        self.assertIn("+earlier", self.given("s1").text)
+
+    def test_one_section(self):
+        self.note.write_text("# World\nintro\n## Current\nnow\n### Detail\nfine\n```\n## not a heading\n```\n## History\nlong ago\n")
+        with self.assertRaisesRegex(ValueError, "no section"):
+            self.link("world#Nothing")
+        self.assertEqual([f["path"] for f in self.link("world#current")["files"]], ["state/projects/world.md#Current"])
+        self.assertEqual(topicfiles.resolve("world#hist"), "state/projects/world.md#History")
+        first = self.given()
+        for text, there in (("now", True), ("fine", True), ("not a heading", True), ("long ago", False), ("intro", False)):
+            self.assertEqual(text in first.text.split("last-changed")[1], there, text)
+        first.began("s1")
+        self.note.write_text(self.note.read_text().replace("long ago", "changed history"))
+        self.assertEqual(self.given("s1").text, "")
+        self.assertEqual([s["name"] for s in topicfiles.available()[0]["sections"]], ["Current", "History"])
+        self.assertEqual([f["path"] for f in self.link("world")["files"]], ["state/projects/world.md"], "the whole note replaces its section")
+        self.link("world#Current")
+        self.note.write_text("# World\n## Now\nrenamed\n")
+        self.assertIn("no longer has that section", self.given().warnings[0])
+        with self.con:
+            self.assertEqual(topicfiles.unlink(self.con, self.key, "world")["files"], [])
 
     # -- workers
 

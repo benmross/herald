@@ -65,6 +65,8 @@ class Managed(Fixture):
         real, shown = subprocess.run, {"url": "https://github.com/Owner/repo.git"}
 
         def run(cmd, **kw):
+            if cmd[0] == "gh" and "repos/" in cmd[2]:
+                return subprocess.CompletedProcess(cmd, 0, shown.get("private", ""), "")
             answer = {"gh": "owner\n", "remote": shown["url"] + "\n"}.get(cmd[0] if cmd[0] == "gh" else cmd[1])
             return subprocess.CompletedProcess(cmd, 0, answer, "") if answer else real(cmd, **kw)
         work = str(tmp / "work")
@@ -83,8 +85,14 @@ class Managed(Fixture):
             job = self.launch("build", write=True)
             with self.con:
                 self.con.execute("UPDATE agent_jobs SET state='running',cwd=?", (work,))
-            with self.assertRaisesRegex(ValueError, "may not push"):
+            with self.assertRaisesRegex(ValueError, "not verifiably private"):
                 agents.push(dict(worker=job["id"]))
+            with self.assertRaisesRegex(ValueError, "running worker"):
+                agents.push(self.ctx)
+            shown["private"] = "true\n"
+            self.assertIn("Pushed mine", agents.push(dict(worker=job["id"])))
+            git("commit", "-q", "--allow-empty", "-m", "three")
+            shown["private"] = "false\n"
             with self.assertRaises(ValueError):
                 self.launch("reader", push="mine")
             with self.con:

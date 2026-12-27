@@ -381,8 +381,8 @@ GET /v1/context?thread=1042
   than this server that has no recorded run.
 - `topic_files`: the notes linked to the topic, {files: [{path, words, bytes,
   changed, forced, missing}], words, warn_words, max_words, warning}.
-  `GET /v1/topic-files` returns {available: [{path, title, words, changed}]}, the
-  notes that can be linked. `POST /v1/topic-files` {thread, action: link|unlink,
+  `GET /v1/topic-files` returns {available: [{path, title, words, changed, sections: [{name, words}]}]}, the
+  notes that can be linked, whole or as `path#section name`. `POST /v1/topic-files` {thread, action: link|unlink,
   path, force?} returns the new `topic_files`. Over the size limit nothing is linked
   and the answer has `too_large`, the reason; send it again with `force: true`.
 - `requests`: questions, approvals and choices still showing buttons.

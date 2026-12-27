@@ -1127,6 +1127,8 @@ def handle(inbound: Inbound, state: dict) -> None:
                     _scope(address), [*inbound.message_ids, *working.message_ids])
                 _checkpoint(state)
             return
+        if given:
+            given.observe(event)
         return working.on_progress(event)
 
     def attempt(working, fresh: bool, resume_id: str | None):
@@ -1226,6 +1228,8 @@ def handle(inbound: Inbound, state: dict) -> None:
             result = attempt(working, bool(reason), resume)
             if given and result.ok:
                 given.began(result.session_id)  # an engine that names its session only at the end
+            elif given:
+                given.ended()
             took = working.elapsed
             silent, overruled = silence.verdict(journal_root, inbound, result)
             if silent or overruled:

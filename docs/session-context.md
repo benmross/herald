@@ -50,7 +50,8 @@ unique knowledge into the ledger.
 
 `/files link NAME`, the Reference files card in the app, or `herald agent topic
 link . NAME` links a note under `state/areas`, `state/projects` or `state/reference`
-to a topic. `/files` lists what is linked and its size. `lib/herald/topicfiles.py`
+to a topic. `NAME#Heading` links one section, down to the next heading of its level,
+and only changes to that section are passed on. `/files` lists what is linked and its size. `lib/herald/topicfiles.py`
 puts the whole current text into the first input of every fresh session of the
 topic (first start, `/new`, a handoff, another engine) and of its workers, on every
 engine. It comes after the static rules and before the session card, so the text
@@ -58,6 +59,8 @@ that stays the same between sessions is one prefix.
 
 What a session was given is stored under its session ID. If the file changes, the
 next turn or follow-up gets the difference, or one line when it is a rewrite. A
+What the session changed itself is left out: an edit counts as its own if it lands
+while one of its tool calls that names the file runs. If in doubt it is told. A
 file linked while a session runs is named to it, not inserted. A worker is never
 told of a file it did not start with, as it may be one started without them on purpose.
 
