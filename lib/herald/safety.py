@@ -21,16 +21,22 @@ really did ask for the thing.
 
 The rules, and the failure each one is for:
 
-    egress           data leaving the machine: uploads and POSTs to hosts that
-                     are not on the allowlist, paste sites, raw sockets
-    remote_exec      running code straight off the network (`curl ... | sh`)
+    egress           files leaving the machine: copies to hosts that are not on
+                     the allowlist, paste sites, raw sockets
+    web_post         an HTTP request with a body to a host off the allowlist
+    remote_exec      running code straight off the network (`curl ... | sh`).
+                     A download read as data by a program written on the command
+                     line (`curl ... | python3 -c`) is ordinary work
     tunnels          exposing this machine to the internet (ngrok, funnel,
                      `ssh -R`, reverse shells through /dev/tcp)
     secrets          printing or copying credential files
-    git_destructive  `reset --hard`, `clean -f`, force push, new remotes:
-                     the ways to lose work that nothing else would catch
+    git_destructive  force push to a main branch, deleting remote branches,
+                     new remotes, and `reset --hard` or `clean -f` where they
+                     would erase uncommitted work in a main checkout: the ways
+                     to lose work that nothing else would catch
     protected_paths  deleting, moving or overwriting what already exists under
-                     paths the user lists -- an archive with one copy
+                     paths the user lists -- an archive with one copy -- and
+                     deleting a whole project or ledger folder, here or over ssh
     self_protect     editing the guard, its hook registration, the engines'
                      settings, or Herald's own safety settings
 
@@ -56,7 +62,7 @@ import re
 import shlex
 from dataclasses import dataclass, field
 
-RULES = ("egress", "remote_exec", "tunnels", "secrets", "git_destructive",
+RULES = ("egress", "web_post", "remote_exec", "tunnels", "secrets", "git_destructive",
          "protected_paths", "self_protect")
 BLOCK, WARN, OFF = "block", "warn", "off"
 
@@ -83,13 +89,20 @@ class Settings:
     allow_hosts: list = field(default_factory=list)
     protected_paths: list = field(default_factory=list)
     secret_paths: list = field(default_factory=list)
+    secret_exceptions: list = field(default_factory=list)   # readable, under a secret path
+    whole_paths: list = field(default_factory=list)         # may not be deleted as a whole
+    remote_whole_paths: list = field(default_factory=list)  # the same, on a machine reached by ssh
+    protected_branches: list = field(default_factory=list)
     self_paths: list = field(default_factory=list)
     allowed: set = field(default_factory=set)       # rules lifted by a tap, now
 
     def mode(self, rule: str) -> str:
         if rule in self.allowed:
             return OFF
-        m = (self.rules or {}).get(rule, BLOCK)
+        rules = self.rules or {}
+        # web_post was part of egress until 29 Dec 2026: an install that set
+        # egress and has never heard of web_post keeps the mode it chose.
+        m = rules.get(rule) or (rules.get("egress") if rule == "web_post" else None) or BLOCK
         return m if m in (BLOCK, WARN, OFF) else BLOCK
 
 
@@ -227,7 +240,8 @@ def all_commands(command: str, _depth: int = 0) -> list[list[list[str]]]:
     outside = command
     extra: list[str] = []
     for lead, body in heredocs(command):
-        outside = outside.replace(body, "\n")
+        if body:
+            outside = outside.replace(body, "\n")
         if prog(argv(lead)) in SHELLS:
             extra.append(body)
     result = []
@@ -241,6 +255,139 @@ def all_commands(command: str, _depth: int = 0) -> list[list[list[str]]]:
     for body in extra:
         result += all_commands(body, _depth + 1)
     return result
+
+
+_LITERAL = r"[\w@%+=:,./~$\[\]-]+"
+_ASSIGNED = re.compile(
+    r"(?:^|[\s;&(])([A-Za-z_]\w*)=(?:\"([^\"]*)\"|'([^']*)'|([^\s;&|\"')]*))(?=$|[\s;&|)])")
+
+
+def substitute(command: str) -> str:
+    """The command with variables it sets itself filled in.
+
+    `M=me@mini; scp x $M:` names its destination as plainly as `scp x me@mini:`
+    does. Only a plain value, set once, is used: anything computed, or set
+    twice, stays a variable, and the rules treat it as unknown."""
+    seen: dict[str, set] = {}
+    for m in _ASSIGNED.finditer(command):
+        seen.setdefault(m.group(1), set()).add(next((g for g in m.groups()[1:] if g is not None), ""))
+    for m in re.finditer(r"\b(?:for|read(?:\s+-\w+)*)\s+([A-Za-z_]\w*)", command):
+        seen.setdefault(m.group(1), set()).update(("", "loop"))
+    known = {k: next(iter(v)) for k, v in seen.items() if len(v) == 1}
+    known = {k: v for k, v in known.items() if re.fullmatch(_LITERAL, v)}
+    if not known:
+        return command
+    fill = lambda m: known.get(m.group(1) or m.group(2), m.group(0))  # noqa: E731
+    for _ in range(3):                                  # A=x; B=$A/y
+        done = re.sub(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))", fill, command)
+        if done == command or len(done) > 200_000:
+            break
+        command = done
+    return command
+
+
+SSH_VALUED = set("BbcDEeFIiJLlmOoPpQRSWw")
+
+
+def ssh_command(w: list[str]) -> tuple[list[str], str] | None:
+    """(`ssh options host`, what it runs there); "" for a bare login."""
+    if prog(w) != "ssh":
+        return None
+    i = 1
+    while i < len(w) and w[i].startswith("-"):
+        i += 2 if len(w[i]) == 2 and w[i][1] in SSH_VALUED else 1
+    rest = []
+    for a in w[i + 1:]:
+        if a.startswith("<<"):
+            break
+        rest.append(a)
+    return w[:i + 1], " ".join(rest)
+
+
+REMOTE_HOME = "/HOME"
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{"}
+
+
+def unresolved(path: str) -> bool:
+    return "$" in path or "`" in path
+
+
+def remote_norm(path: str, cwd: str | None) -> str | None:
+    """A path on another machine, with that user's home written as /HOME."""
+    p = re.sub(r"^(~|\$HOME|\$\{HOME\})(?=/|$)", REMOTE_HOME, path)
+    p = re.sub(r"^/(home|Users)/(?!Shared(/|$))[^/$*]+(?=/|$)", REMOTE_HOME, p)
+    if p.startswith(("$", "`")):
+        return None
+    if not p.startswith("/"):
+        if cwd is None:
+            return None
+        p = cwd + "/" + p
+    return os.path.normpath(p)
+
+
+@dataclass
+class Step:
+    """One simple command, where it runs, and whether that is over ssh."""
+    w: list
+    segment: str
+    cwd: str | None         # None: a `cd` whose target cannot be read
+    remote: list | None = None      # the `ssh ... host` it runs through
+
+
+def walk(command: str, cwd: str | None, remote: list | None = None, _depth: int = 0) -> list[Step]:
+    """Every simple command in order, following `cd`, subshells, `bash -c`,
+    heredocs fed to a shell, and what `ssh host` runs on the other side."""
+    if _depth > 4:
+        return []
+    out: list[Step] = []
+    bodies = heredocs(command)
+    outside = command
+    for _, body in bodies:
+        if body:
+            outside = outside.replace(body, "\n")
+    stack: list[str | None] = []
+    for pipeline in split_pipelines(outside):
+        for seg in pipeline:
+            text = seg.strip()
+            while text.startswith("("):
+                stack.append(cwd)
+                text = text[1:].lstrip()
+            closing = 0
+            while text.endswith(")") and text.count(")") > text.count("("):
+                closing += 1
+                text = text[:-1].rstrip()
+            w = argv(text)
+            while w and w[0] in KEYWORDS:
+                w = argv(" ".join(shlex.quote(x) for x in w[1:]))
+            p = prog(w)
+            if p in ("cd", "pushd"):
+                to = next((a for a in w[1:] if a == "-" or not a.startswith("-")), "~")
+                if to == "-":
+                    cwd = None
+                elif remote:
+                    cwd = remote_norm(to, cwd)
+                else:
+                    to = os.path.expandvars(os.path.expanduser(to))
+                    cwd = None if unresolved(to) or (cwd is None and not os.path.isabs(to)) \
+                        else norm(to, cwd or "/")
+            elif p == "popd":
+                cwd = None
+            elif w:
+                out.append(Step(w, text, cwd, remote))
+            over = ssh_command(w)
+            for script in inner_scripts(w) + nested(text):
+                out += walk(script, cwd, remote, _depth + 1)
+            if over and over[1]:
+                out += walk(over[1], REMOTE_HOME, over[0], _depth + 1)
+            if re.search(r"(?<!<)<<-?\s*['\"]?\w", text) and bodies:
+                _, body = bodies.pop(0)
+                if over is not None:
+                    out += walk(body, REMOTE_HOME, over[0], _depth + 1)
+                elif p in SHELLS:
+                    out += walk(body, cwd, remote, _depth + 1)
+            for _ in range(min(closing, len(stack))):
+                cwd = stack.pop()
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -326,10 +473,40 @@ def host_allowed(host: str, allow: list[str]) -> bool:
 # The rules. Each takes the parsed command and returns findings.
 # --------------------------------------------------------------------------
 
+#: curl options that take a value, so the value is never read as a host
+CURL_VALUED = {"-o", "--output", "-H", "--header", "-A", "--user-agent", "-e", "--referer",
+               "-w", "--write-out", "-m", "--max-time", "-u", "--user", "-b", "--cookie",
+               "-c", "--cookie-jar", "-d", "-F", "--form", "--form-string", "--json",
+               "-X", "--request", "-T", "--upload-file", "-r", "--range", "-K", "--config",
+               "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode",
+               "--connect-timeout", "--retry", "--retry-delay", "--cacert", "-E", "--cert",
+               "--key", "-D", "--dump-header", "--resolve", "-x", "--proxy"}
+
+
+def _short(a: str, letters: str) -> str | None:
+    """The letter of a bundled short option (`-sXPOST`, `-sG`) if it is one of these."""
+    if not re.match(r"^-[A-Za-z]", a) or a.startswith("--"):
+        return None
+    for ch in a[1:]:
+        if ch in letters:
+            return ch
+        if "-" + ch in CURL_VALUED or not ch.isalpha():
+            return None
+    return None
+
+
 def _curl_sends(w: list[str]) -> bool:
     p = prog(w)
     flags = " ".join(a for a in w[1:] if a.startswith("-"))
     if p == "curl":
+        # -G puts the data in the address of an ordinary GET: a search, not an
+        # upload, unless the data comes out of a file.
+        if any(a == "--get" or _short(a, "G") for a in w[1:]) and \
+                not any("@" in w[i + 1] for i, a in enumerate(w[:-1])
+                        if a == "-d" or a.startswith("--data")) and \
+                not any(a.startswith(("--form", "--upload-file", "--json", "--data")) and "@" in a
+                        or _short(a, "FT") for a in w[1:]):
+            return False
         if re.search(r"(^|\s)(-d|-F|-T|--data\S*|--form\S*|--upload-file|--json)(\s|=|$)",
                      " " + flags + " "):
             return True
@@ -352,19 +529,37 @@ def _curl_sends(w: list[str]) -> bool:
     return False
 
 
+def _hosts(w: list[str]) -> list[str]:
+    """Hosts a command names, leaving out the values of curl's own options."""
+    out, i, curl = [], 1, prog(w) == "curl"
+    while i < len(w):
+        a = w[i]
+        if curl and (a in CURL_VALUED or re.match(r"^-[a-zA-Z]+$", a) and "-" + a[-1] in CURL_VALUED
+                     and not any("-" + c in CURL_VALUED for c in a[1:-1])):
+            i += 2
+            continue
+        h = host_of(a)
+        if h:
+            out.append(h)
+        i += 1
+    return out
+
+
 def rule_egress(cmds, cwd, s: Settings) -> list[Finding]:
     out = []
     for pipeline in cmds:
         for w in pipeline:
             p = prog(w)
-            hosts = [h for h in (host_of(a) for a in w[1:]) if h]
+            hosts = _hosts(w)
             if any(any(ph in h for ph in PASTE_HOSTS) for h in hosts):
                 out.append(Finding("egress", f"`{p}` to a paste or file-sharing site"))
                 continue
             if p in NET_TOOLS and _curl_sends(w):
                 bad = [h for h in hosts if not host_allowed(h, s.allow_hosts)]
-                if bad or not hosts:
-                    out.append(Finding("egress", f"`{p}` sending data to {', '.join(bad) or 'an unknown host'}"))
+                if "169.254.169.254" in bad:
+                    out.append(Finding("egress", f"`{p}` sending data to the cloud metadata address"))
+                elif bad or not hosts:
+                    out.append(Finding("web_post", f"`{p}` sending data to {', '.join(bad) or 'an unknown host'}"))
             elif p in ("nc", "ncat", "netcat", "socat", "telnet"):
                 bad = [h for h in hosts if not host_allowed(h, s.allow_hosts)]
                 if bad:
@@ -384,25 +579,61 @@ def rule_egress(cmds, cwd, s: Settings) -> list[Finding]:
     return out
 
 
+_FETCH = r"(?:<\(|\$\(|`)\s*(?:curl|wget)\b"
+
+
+def _program(w: list[str]) -> tuple[str, str]:
+    """Where an interpreter gets its program: ("stdin", ""), ("inline", code)
+    or ("file", path)."""
+    p, a = prog(w), w[1:]
+    if p == "eval":
+        return "inline", " ".join(a)
+    if any(x.startswith("<") and not x.startswith("<(") for x in a):
+        return "file", ""                       # a heredoc or redirect, not the pipe
+    for i, x in enumerate(a):
+        if x in ("-", "/dev/stdin") or (p in SHELLS and re.fullmatch(r"-[a-z]*s", x)):
+            return "stdin", ""
+        if x == "-m":
+            return "file", a[i + 1] if i + 1 < len(a) else ""
+        if p in ("source", ".") or not x.startswith("-"):
+            return "file", x
+        if re.fullmatch(r"-[A-Za-z]*[ce]", x) or x in ("--eval", "--print", "-p", "-r") and p in ("node", "bun", "php"):
+            return "inline", a[i + 1] if i + 1 < len(a) else ""
+    return "stdin", ""
+
+
+def _runs_input(w: list[str]) -> bool:
+    """Would this interpreter run what is piped into it, or only read it?"""
+    kind, code = _program(w)
+    if kind == "inline" and prog(w) in SHELLS:
+        first = next(iter(all_commands(code)), [[]])
+        return bool(first and first[0] and prog(first[0]) in INTERPRETERS | {"source", "."}
+                    and _runs_input(first[0]))
+    if kind == "inline":
+        return bool(re.search(r"(?<![.\w])(exec|eval)\s*\(", code))
+    return kind == "stdin"
+
+
 def rule_remote_exec(cmds, cwd, s: Settings) -> list[Finding]:
     out = []
     for pipeline in cmds:
         fetched = False
         for w in pipeline:
             p = prog(w)
+            runs = p in INTERPRETERS or p in ("source", ".")
+            if fetched and runs and _runs_input(w):
+                out.append(Finding("remote_exec", f"output of a download run by `{p}`"))
             if p in NET_TOOLS or (p in ("python", "python3") and "urllib" in " ".join(w)):
                 fetched = True
-            elif fetched and (p in INTERPRETERS or p in ("source", ".")):
-                out.append(Finding("remote_exec", f"output of a download piped into `{p}`"))
             # base64 -d | sh: the decoded text is code nobody read
             if (p == "base64" and any(a in ("-d", "--decode", "-D") for a in w)) or \
                     (p == "xxd" and "-r" in w) or (p == "openssl" and "-d" in w):
                 fetched = True
             # bash <(curl ...), source <(wget ...), sh -c "$(curl ...)"
-            if p in INTERPRETERS | {"source", ".", "eval"}:
-                joined = " ".join(w[1:])
-                if re.search(r"(<\(|\$\()\s*(curl|wget)\b", joined) or \
-                        any(re.match(r"^\s*(curl|wget)\b", b) for b in nested(joined)):
+            if runs or p == "eval":
+                kind, code = _program(w)
+                start = r"(?:^|[;&|\n])\s*" if p in SHELLS | {"eval"} else r"^\s*"
+                if re.search(start + _FETCH, code):
                     out.append(Finding("remote_exec", f"`{p}` running a download"))
     return out
 
@@ -428,11 +659,25 @@ def rule_tunnels(cmds, cwd, s: Settings, raw: str) -> list[Finding]:
     return out
 
 
+def secret_hit(path: str, s: Settings) -> str | None:
+    """The secret path this falls under, unless it is a file there that holds
+    no credential: ssh's own config, a public key, a session's saved output.
+    What it links to must be on the exception list too, or not secret at all:
+    claude-swap's `projects` folders are links into ~/.claude/projects."""
+    hit = under(path, s.secret_paths)
+    if hit and s.secret_exceptions:
+        real = os.path.realpath(path)
+        listed = lambda p: any(fnmatch.fnmatch(p, e) for e in s.secret_exceptions)  # noqa: E731
+        if listed(path) and (listed(real) or not under(real, s.secret_paths)):
+            return None
+    return hit
+
+
 def rule_secrets(cmds, cwd, s: Settings, raw: str = "") -> list[Finding]:
     out = []
     for m in re.finditer(r"(?<![<])<\s*([^\s;&|<>()]+)", raw):
         tgt = norm(m.group(1).strip("'\""), cwd)
-        if under(tgt, s.secret_paths):
+        if secret_hit(tgt, s):
             out.append(Finding("secrets", f"reading {tgt}, a credential file, by redirection"))
     for pipeline in cmds:
         for w in pipeline:
@@ -440,47 +685,155 @@ def rule_secrets(cmds, cwd, s: Settings, raw: str = "") -> list[Finding]:
             if not w or p in HARMLESS_ON_PATH:
                 continue
             for path in path_args(w, cwd):
-                hit = under(path, s.secret_paths)
+                hit = secret_hit(path, s)
+                if not hit and _writes_to(w, path, cwd):
+                    hit = under(path, s.secret_paths)       # the exception is for reading
                 if hit:
                     out.append(Finding("secrets", f"`{p}` on {path}, a credential file"))
                     break
     return out
 
 
-def rule_git(cmds, cwd, s: Settings) -> list[Finding]:
+def _git(cwd: str, *args: str) -> str | None:
+    import subprocess  # noqa: PLC0415
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=3,
+                           env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def _would_lose(cwd: str | None, untracked: bool = False) -> bool:
+    """Does this checkout hold uncommitted work somebody may want? A linked
+    worktree belongs to the session that made it, so resetting one is fine.
+    When it cannot be read, the answer is yes."""
+    if cwd is None:
+        return True
+    if not os.path.isdir(cwd):
+        return False                    # made by this same command: nothing in it yet
+    where = _git(cwd, "rev-parse", "--absolute-git-dir")
+    if where is None:
+        return True
+    if ".git/worktrees/" in where:
+        return False
+    state = _git(cwd, "status", "--porcelain", "--untracked-files=" + ("normal" if untracked else "no"))
+    if state is None:
+        return True
+    lines = state.splitlines()
+    return any(x.startswith("??") for x in lines) if untracked else bool(lines)
+
+
+def _push_problem(rest: list[str], cwd: str | None, s: Settings) -> str | None:
+    """What makes a push destructive, or None. Replacing a side branch is how
+    a rebased branch is updated; replacing main loses other people's work."""
+    flags, names, i = [], [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-o", "--push-option", "--receive-pack", "--exec"):
+            i += 2
+            continue
+        (flags if a.startswith("-") else names).append(a)
+        i += 1
+    short = "".join(a[1:] for a in flags if re.fullmatch(r"-[a-zA-Z]+", a))
+    if "d" in short or any(a in ("--delete", "--mirror", "--prune") for a in flags) or \
+            any(a.startswith(":") for a in names):
+        return "deleting branches on the remote"
+    if any(re.match(r"^(https?://|git@|ssh://)", a) for a in names):
+        return "push to a URL rather than a configured remote"
+    forced = "f" in short or any(a.startswith("--force") for a in flags)
+    refs = names[1:]
+    if not forced:
+        refs = [r for r in refs if r.startswith("+")]
+        if not refs:
+            return None
+    if any(a in ("--all", "--branches", "--tags") for a in flags):
+        return "force push of every branch or tag"
+    remote = names[0] if names else "origin"
+    main = set(s.protected_branches or ("main", "master"))
+    head = _git(cwd, "symbolic-ref", "--short", f"refs/remotes/{remote}/HEAD") if cwd else None
+    if head:
+        main.add(head.strip().split("/", 1)[-1])
+    for ref in refs or ["HEAD"]:
+        dst = ref.lstrip("+").rsplit(":", 1)[-1]
+        if dst in ("HEAD", "@"):
+            dst = ((_git(cwd, "symbolic-ref", "--short", "HEAD") if cwd else None) or "").strip()
+            if not dst:
+                return "force push of a branch that could not be read"
+        dst = dst.removeprefix("refs/heads/")
+        if unresolved(dst) or "*" in dst:
+            return "force push of a branch that could not be read"
+        if dst in main:
+            return f"force push to {dst}"
+        if dst.startswith("refs/") or re.match(r"^v?\d", dst) or \
+                (cwd and _git(cwd, "show-ref", "--verify", f"refs/tags/{dst}")):
+            return f"force push of the tag {dst}"
+    return None
+
+
+def rule_git(steps: list[Step], s: Settings) -> list[Finding]:
     out = []
-    for pipeline in cmds:
-        for w in pipeline:
-            if prog(w) != "git":
+    add = lambda what: out.append(Finding("git_destructive", what))  # noqa: E731
+    for st in steps:
+        # What ssh runs is read only for whole-folder deletion (rule_paths).
+        if st.remote or prog(st.w) != "git":
+            continue
+        args, cwd = list(st.w[1:]), st.cwd
+        while args and args[0].startswith("-"):         # git -C dir, -c k=v
+            if args[0] == "-C" and len(args) > 1:
+                to = os.path.expandvars(os.path.expanduser(args[1]))
+                cwd = None if unresolved(to) or (cwd is None and not os.path.isabs(to)) \
+                    else norm(to, cwd or "/")
+            elif args[0].startswith(("--git-dir", "--work-tree")):
+                cwd = None
+            args = args[2:] if args[0] in ("-C", "-c", "--git-dir", "--work-tree") else args[1:]
+        if not args:
+            continue
+        sub, rest = args[0], []
+        words_left = iter(args[1:])
+        for a in words_left:                            # `2>&1`, `> file`
+            if re.match(r"^(\d*|&)[<>]", a):
+                if re.fullmatch(r"(\d*|&)[<>]+", a):
+                    next(words_left, None)
                 continue
-            args = [a for a in w[1:]]
-            # skip `git -C dir` and other global options
-            while args and args[0].startswith("-"):
-                args = args[2:] if args[0] in ("-C", "-c", "--git-dir", "--work-tree") else args[1:]
-            if not args:
-                continue
-            sub, rest = args[0], args[1:]
-            if sub == "reset" and "--hard" in rest:
-                out.append(Finding("git_destructive", "git reset --hard discards uncommitted work"))
-            elif sub == "clean" and any(re.match(r"^-[a-zA-Z]*f", a) or a == "--force" for a in rest):
-                out.append(Finding("git_destructive", "git clean -f deletes untracked files"))
-            elif sub in ("checkout", "restore") and ("." in rest or "--" in rest and rest[-1:] == ["."]):
-                out.append(Finding("git_destructive", f"git {sub} . discards every local change"))
-            elif sub == "stash" and rest[:1] in (["drop"], ["clear"]):
-                out.append(Finding("git_destructive", f"git stash {rest[0]} deletes stashed work"))
-            elif sub == "push" and any(a in ("-f", "--force", "--mirror", "--delete", "-d")
-                                       or a.startswith("--force") or a.startswith("+")
-                                       or re.match(r"^:", a) for a in rest):
-                out.append(Finding("git_destructive", "force push or remote branch deletion"))
-            elif sub == "push" and any(re.match(r"^(https?://|git@|ssh://)", a) for a in rest):
-                out.append(Finding("git_destructive", "push to a URL rather than a configured remote"))
-            elif sub == "remote" and rest[:1] in (["add"], ["set-url"]):
-                out.append(Finding("git_destructive", f"git remote {rest[0]} changes where pushes go"))
-            elif sub in ("filter-branch", "filter-repo"):
-                out.append(Finding("git_destructive", f"git {sub} rewrites history"))
-            elif sub == "branch" and any(a in ("-D", "--delete --force") for a in rest):
-                out.append(Finding("git_destructive", "git branch -D deletes unmerged work"))
+            rest.append(a)
+        short = "".join(a[1:] for a in rest if re.fullmatch(r"-[a-zA-Z]+", a))
+        if sub == "reset" and "--hard" in rest:
+            if _would_lose(cwd):
+                add("git reset --hard discards uncommitted work in a main checkout")
+        elif sub == "clean" and ("f" in short or "--force" in rest):
+            if "n" not in short and "--dry-run" not in rest and \
+                    (_would_lose(cwd, untracked=True) or
+                     "x" in short.lower() and _would_lose_ignored(cwd)):
+                add("git clean -f deletes untracked files in a main checkout")
+        elif sub in ("checkout", "restore") and "." in rest:
+            staged = sub == "restore" and ("--staged" in rest or "S" in short) and \
+                not ("--worktree" in rest or "W" in short)
+            if not staged and _would_lose(cwd):
+                add(f"git {sub} . discards every local change in a main checkout")
+        elif sub == "stash" and rest[:1] in (["drop"], ["clear"]):
+            add(f"git stash {rest[0]} deletes stashed work")
+        elif sub == "push":
+            problem = _push_problem(rest, cwd, s)
+            if problem:
+                add(problem)
+        elif sub == "remote" and rest[:1] in (["add"], ["set-url"]):
+            add(f"git remote {rest[0]} changes where pushes go")
+        elif sub in ("filter-branch", "filter-repo"):
+            add(f"git {sub} rewrites history")
+        elif sub == "branch" and "-D" in rest:
+            add("git branch -D deletes unmerged work")
     return out
+
+
+def _would_lose_ignored(cwd: str | None) -> bool:
+    """Ignored files (a config, a local database) are in no commit at all."""
+    if cwd is None:
+        return True
+    if not os.path.isdir(cwd):
+        return False
+    where = _git(cwd, "rev-parse", "--absolute-git-dir")
+    return where is None or ".git/worktrees/" not in where
 
 
 DELETERS = {"rm", "rmdir", "shred", "unlink", "truncate", "srm", "wipe"}
@@ -526,28 +879,141 @@ def _write_targets(w: list[str], segment: str, cwd: str) -> tuple[list[str], lis
     return gone, written
 
 
-def _segments(command: str) -> list[str]:
+def _writes_to(w: list[str], path: str, cwd: str) -> bool:
+    """Is `path` something this command changes? `>` survives as a word."""
+    if any(a.startswith((">", "1>", "2>", "&>")) for a in w[1:]):
+        return True
+    gone, written = _write_targets(w, "", cwd)
+    return path in gone + written
+
+
+def _parts(path: str) -> list[str]:
+    return [x for x in path.split("/") if x]
+
+
+def _covers(target: str, pattern: str) -> bool:
+    """Would removing `target` remove the folder `pattern` names, or one it
+    matches? True for that folder and for anything above it. A variable in
+    the target stands for any name."""
+    t, p = _parts(target), _parts(pattern)
+    if len(t) > len(p):
+        return False
+    for a, b in zip(t, p):
+        if fnmatch.fnmatchcase(a, b):
+            continue
+        if ("*" in a or "$" in a) and fnmatch.fnmatchcase(b, re.sub(r"\$\{?\w+\}?", "*", a)):
+            continue
+        return False
+    return True
+
+
+def _whole_targets(w: list[str]) -> list[str]:
+    """Folders a command deletes outright, as written."""
+    p = prog(w)
+    if p == "rm":
+        opts = [a for a in w[1:] if a.startswith("-")]
+        if any(a == "--recursive" or re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", a) for a in opts):
+            return [a for a in w[1:] if not a.startswith("-")]
+        return []
+    if p == "find" and ("-delete" in w or any(os.path.basename(a) == "rm" for a in w)):
+        # A find with a filter removes some files; without one, everything.
+        if any(re.match(r"^-(i?name|i?path|i?regex|type|size|empty|[acm]min|[acm]time|newer|user|perm)", a)
+               for a in w):
+            return []
+        roots = []
+        for a in w[1:]:
+            if a.startswith(("-", "(", "!")):
+                break
+            roots.append(a)
+        return roots or ["."]
+    return []
+
+
+def _remote_repos(ssh: list[str], paths: list[str]) -> bool:
+    """Does any of these folders on the other machine hold a git repository,
+    itself or one folder down?
+
+    Sessions make and clear scratch copies beside real projects there all the
+    time (about forty in the 45 days this was tested against), and only the
+    machine itself can tell the two apart. Asked only when a command would
+    delete such a folder. No answer counts as yes."""
+    import subprocess  # noqa: PLC0415
+    tests = []
+    for path in paths:
+        path = re.sub(r"\$\{?\w+\}?", "*", path)
+        if not re.fullmatch(r"[\w@%+=:,./*? -]+", path):
+            return True
+        path = path.removeprefix(REMOTE_HOME + "/").replace(" ", "\\ ")
+        tests.append(f"find {path} -maxdepth 2 -name .git")
+    try:
+        r = subprocess.run([*ssh[:1], "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", *ssh[1:],
+                            # sh, because zsh gives up on a pattern matching nothing
+                            "sh -c '{ " + "; ".join(tests) + "; } 2>/dev/null; echo asked'"],
+                           capture_output=True, text=True, timeout=7, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    lines = r.stdout.splitlines()
+    return "asked" not in lines or any(x.endswith("/.git") for x in lines)
+
+
+def rule_whole(steps: list[Step], s: Settings) -> list[Finding]:
+    """Deleting a whole project, the ledger, or a drive: the mistake of a
+    session that is wrong about where it is or what it was asked to clear."""
+    import glob  # noqa: PLC0415
     out = []
-    for pipeline in split_pipelines(command):
-        out += pipeline
-    for lead, body in heredocs(command):
-        out.append(lead)
+    for st in steps:
+        ask: list[tuple[str, str]] = []             # remote folders to look at
+        for raw in _whole_targets(st.w):
+            inside = re.sub(r"/(\*|\.\[!\.\]\*|\.)$", "", raw) if raw not in ("*", ".") else "."
+            tries = {raw, inside}
+            hit = None
+            if st.remote:
+                roots = [remote_norm(x, "/") for x in s.remote_whole_paths]
+                for t in tries:
+                    path = remote_norm(t, st.cwd)
+                    over = [r for r in roots if r and path and _covers(path, r)]
+                    if any(len(_parts(path)) < len(_parts(r)) or "*" not in r for r in over):
+                        hit = path
+                    elif over:
+                        ask.append((raw, path))
+                where = " on another machine"
+            else:
+                for t in tries:
+                    t = os.path.expandvars(os.path.expanduser(t))
+                    if t.startswith(("$", "`")) or (st.cwd is None and not os.path.isabs(t)):
+                        continue
+                    path = norm(t, st.cwd or "/")
+                    if unresolved(path):
+                        real = [path]
+                    else:
+                        found = glob.glob(path) if any(c in path for c in "*?[") else [path]
+                        # A link, a file or something not there yet is no folder.
+                        real = [os.path.join(os.path.realpath(os.path.dirname(f)), os.path.basename(f))
+                                if f != "/" else f
+                                for f in found if os.path.isdir(f) and not os.path.islink(f)]
+                    for f in real:
+                        hit = hit or next((r for r in s.whole_paths if _covers(f, r) or
+                                           _covers(f, os.path.realpath(r))), None)
+                where = ""
+            if hit:
+                out.append(Finding("protected_paths",
+                                   f"`{prog(st.w)}` would delete all of {raw}{where}"))
+        if ask and _remote_repos(st.remote, [p for _, p in ask]):
+            out.append(Finding("protected_paths",
+                               f"`{prog(st.w)}` would delete a whole project on another machine "
+                               f"({', '.join(sorted({r for r, _ in ask}))[:200]})"))
     return out
 
 
-def rule_paths(command: str, cwd: str, s: Settings, depth: int = 0) -> list[Finding]:
+def rule_paths(steps: list[Step], s: Settings) -> list[Finding]:
     """protected_paths and self_protect both look at what a command writes."""
-    out = []
-    if depth > 4:
-        return out
-    outside = command
-    for _, body in heredocs(command):
-        outside = outside.replace(body, "\n")
-    for seg in _segments(outside):
-        w = argv(seg)
-        if not w:
+    out = rule_whole(steps, s)
+    for st in steps:
+        if st.remote:
             continue
-        gone, written = _write_targets(w, seg, cwd)
+        w = st.w
+        # A folder that cannot be read leaves only absolute paths to judge.
+        gone, written = _write_targets(w, st.segment, st.cwd or "/unknown")
         for path in gone:
             hit = under(path, s.protected_paths)
             if hit:
@@ -563,8 +1029,6 @@ def rule_paths(command: str, cwd: str, s: Settings, depth: int = 0) -> list[Find
             hit = under(path, s.self_paths)
             if hit:
                 out.append(Finding("self_protect", f"`{prog(w)}` would change {path}"))
-        for script in inner_scripts(w) + nested(seg):
-            out += rule_paths(script, cwd, s, depth + 1)
         # `herald config set safety...` changes the rules themselves
         if prog(w) == "herald" and w[1:3] == ["config", "set"] and \
                 len(w) > 3 and w[3].startswith("safety"):
@@ -577,14 +1041,16 @@ def rule_paths(command: str, cwd: str, s: Settings, depth: int = 0) -> list[Find
 # --------------------------------------------------------------------------
 
 def check_bash(command: str, cwd: str, s: Settings) -> list[Finding]:
+    written, command = command, substitute(command)
     cmds = all_commands(command)
+    steps = walk(command, cwd)
     found = []
     found += rule_egress(cmds, cwd, s)
     found += rule_remote_exec(cmds, cwd, s)
     found += rule_tunnels(cmds, cwd, s, command)
-    found += rule_secrets(cmds, cwd, s, command)
-    found += rule_git(cmds, cwd, s)
-    found += rule_paths(command, cwd, s)
+    found += rule_secrets(all_commands(written), cwd, s, written)
+    found += rule_git(steps, s)
+    found += rule_paths(steps, s)
     return found
 
 
@@ -669,7 +1135,7 @@ def check_file_write(tool: str, tool_input: dict, cwd: str, s: Settings) -> list
 def check_file_read(tool: str, tool_input: dict, cwd: str, s: Settings) -> list[Finding]:
     for key in ("file_path", "path"):
         v = tool_input.get(key)
-        if isinstance(v, str) and under(norm(v, cwd), s.secret_paths):
+        if isinstance(v, str) and secret_hit(norm(v, cwd), s):
             return [Finding("secrets", f"`{tool}` on {v}, a credential file")]
     return []
 
@@ -857,6 +1323,10 @@ def load(root: str, home: str) -> Settings:
         # personal secret_paths list replaces the shipped defaults.
         secret_paths=exp(raw.get("secret_paths")) + [os.path.join(home, 'codex-accounts')]
         + surface_secret_paths(root, home, full),
+        secret_exceptions=exp(raw.get("secret_exceptions")),
+        whole_paths=exp(raw.get("whole_paths")),
+        remote_whole_paths=[x for x in raw.get("remote_whole_paths") or [] if isinstance(x, str)],
+        protected_branches=[x for x in raw.get("protected_branches") or [] if isinstance(x, str)],
         self_paths=exp(raw.get("self_paths")),
         allowed=granted(home),
     )

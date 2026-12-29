@@ -2012,8 +2012,10 @@ def cmd_safety(args) -> int:
               f"{safety.engine_mode('cycle', root, home)} for cycles")
         for rule in safety.RULES:
             lifted = "  (lifted by a tap, for now)" if rule in s.allowed else ""
-            print(f"  {rule:16} {s.rules.get(rule, 'block')}{lifted}")
+            print(f"  {rule:16} {(s.rules.get(rule) or s.mode(rule)) if lifted else s.mode(rule)}{lifted}")
         print(f"  protected paths: {', '.join(s.protected_paths) or '(none)'}")
+        print(f"  never deleted whole: {', '.join(s.whole_paths) or '(none)'}")
+        print(f"  the same over ssh: {', '.join(s.remote_whole_paths) or '(none)'}")
         return 0
 
     if args.op == "test":

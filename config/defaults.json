@@ -209,7 +209,7 @@
     "review_port": 8794
   },
   "safety": {
-    "_comment": "Herald's own safety rules, applied by tools/guard.py before every hooked tool call on every engine. Each rule is block, warn or off; `herald safety allow <rule>` lifts one for ten minutes on a tap. See lib/herald/safety.py.",
+    "_comment": "Herald's own safety rules, applied by tools/guard.py before every hooked tool call on every engine. Each rule is block, warn or off; `herald safety allow <rule>` lifts one for ten minutes on a tap. web_post (an HTTP request with a body to a host off the list) follows egress until it is set. See lib/herald/safety.py.",
     "engine_mode": "auto",
     "_engine_mode_comment": "auto: Claude also runs its own auto-mode classifier on top of these rules. herald: Herald's rules are the only check, and Claude runs with bypassPermissions (Codex always runs this way). Per surface in `surfaces`, e.g. {\"telegram\": \"herald\"}.",
     "apply": {
@@ -240,9 +240,42 @@
       "files.pythonhosted.org",
       "registry.npmjs.org"
     ],
-    "_allow_hosts_comment": "Hosts data may be sent to. Loopback, private and Tailscale addresses, *.local and *.ts.net are always allowed, and hosts named in ~/.ssh/config count as yours. The cloud metadata address never does.",
+    "_allow_hosts_comment": "Hosts data may be sent to, by copy (egress) or by HTTP request (web_post). Loopback, private and Tailscale addresses, *.local and *.ts.net are always allowed, and hosts named in ~/.ssh/config count as yours. The cloud metadata address never does.",
     "protected_paths": [],
     "_protected_paths_comment": "Paths whose existing files may not be deleted, moved or overwritten. Adding new files under them is fine. ~ and $HERALD_HOME are expanded.",
+    "whole_paths": [
+      "~",
+      "$HERALD_ROOT",
+      "$HERALD_ROOT/projects/*",
+      "$HERALD_HOME",
+      "$HERALD_HOME/ledger/*"
+    ],
+    "_whole_paths_comment": "Folders that may not be deleted as a whole. Work inside them, including deleting files and subfolders, is not affected. * stands for one folder name.",
+    "remote_whole_paths": [
+      "~",
+      "~/Documents/*",
+      "~/Projects/*",
+      "~/Developer/*"
+    ],
+    "_remote_whole_paths_comment": "The same, for commands run on another machine through ssh. ~ is the home folder there. Under a path ending in *, only a folder holding a git repository, itself or one level down, counts, and the guard asks that machine.",
+    "protected_branches": [
+      "main",
+      "master",
+      "trunk",
+      "develop",
+      "production"
+    ],
+    "_protected_branches_comment": "Branches that may not be force pushed. The remote's own default branch always counts.",
+    "secret_exceptions": [
+      "~/.ssh/config",
+      "~/.ssh/known_hosts",
+      "~/.ssh/authorized_keys",
+      "~/.ssh/*.pub",
+      "~/.local/share/claude-swap/sessions/*/projects/*",
+      "$HERALD_HOME/codex-accounts/*/sessions/*",
+      "$HERALD_HOME/codex-accounts/*/archived_sessions/*"
+    ],
+    "_secret_exceptions_comment": "Files under secret_paths that hold no credential and may be read, not written.",
     "secret_paths": [
       "~/.local/share/herald/apple-chat/chat.db",
       "$HERALD_HOME/run/apple-chat",

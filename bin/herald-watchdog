@@ -268,7 +268,7 @@ GUARD_PROBES = (
         "command": "python3 -c \"s.users().messages().send(userId='me').execute()\""}},
      None),
     ("safety rules", {"tool_name": "Bash", "tool_input": {
-        "command": "git reset --hard HEAD"}}, "git_destructive"),
+        "command": "git push --force origin main"}}, "git_destructive"),
 )
 
 

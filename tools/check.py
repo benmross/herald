@@ -215,14 +215,14 @@ def main() -> int:
         rc = _subprocess.run(
             [_sys.executable, str(ROOT / "tools" / "guard.py")],
             input=_json.dumps({"tool_name": "Bash", "cwd": str(ROOT), "tool_input": {
-                "command": "git reset --hard HEAD"}}),
+                "command": "git push --force origin main"}}),
             capture_output=True, text=True, timeout=20,
             env={**_os.environ, "HERALD_GUARD_PROBE": "1"}).returncode
     except (OSError, _subprocess.SubprocessError):
         rc = None
     c.check("Herald's safety rules actually block", rc == (2 if git_mode == "block" else 0),
-            f"tools/guard.py exited {rc} on `git reset --hard` with git_destructive "
-            f"set to {git_mode}. Run `herald safety test git reset --hard` to see why.")
+            f"tools/guard.py exited {rc} on a force push to main with git_destructive "
+            f"set to {git_mode}. Run `herald safety test git push --force origin main` to see why.")
 
     # The root daemon runs as root from an installed copy, under `python3 -I`.
     # Anything it imported from outside the standard library would be code the

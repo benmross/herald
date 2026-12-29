@@ -232,13 +232,27 @@ without editing the engine's own flags.
 
 `lib/herald/safety.py` is Herald's own version, applied by the same
 `tools/guard.py` hook both engines already ran, now matched on shell, file and
-connector calls. Seven rules, each `block`, `warn` or `off` under
-`safety.rules`: **egress** (data sent to hosts off `safety.allow_hosts`),
-**remote_exec** (`curl | sh` and decoded payloads piped to a shell),
-**tunnels**, **secrets** (reading `safety.secret_paths`), **git_destructive**,
-**protected_paths** (deleting or overwriting under `safety.protected_paths`;
-adding files is fine) and **self_protect** (the guard, its hook registration,
-the engines' settings and the safety settings themselves).
+connector calls. Eight rules, each `block`, `warn` or `off` under
+`safety.rules`: **egress** (files copied to hosts off `safety.allow_hosts`,
+paste sites), **web_post** (an HTTP request with a body to such a host; follows
+`egress` until it is set), **remote_exec** (`curl | sh` and decoded payloads
+piped to a shell), **tunnels**, **secrets** (reading `safety.secret_paths`,
+except the `safety.secret_exceptions` that hold no credential),
+**git_destructive**, **protected_paths** and **self_protect** (the guard, its
+hook registration, the engines' settings and the safety settings themselves).
+
+Three of them look past the text of the command, because until 29 December 2026
+most blocks were ordinary work (318 in twelve weeks; of 66 requests to lift a
+rule, none was refused). `remote_exec` asks whether the interpreter would run
+the download or only read it, so `curl | python3 -c` passes. `git_destructive`
+follows `cd` and `git -C` to the checkout and blocks a reset, checkout or clean
+only where it would erase uncommitted work outside a linked worktree; a force
+push is blocked to `safety.protected_branches` and the remote's default branch,
+not to a side branch. `protected_paths` covers existing files under
+`safety.protected_paths` and also deleting a whole folder named in
+`safety.whole_paths`, or in `safety.remote_whole_paths` when the command runs
+through ssh, where the guard asks that machine whether the folder holds a git
+repository. Variables set to plain values in the same command are filled in first.
 
 `safety.engine_mode` (per surface in `safety.surfaces`) decides whether Claude
 also keeps its own checks: `auto` runs Claude's classifier on top, `herald` runs

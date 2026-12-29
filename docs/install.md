@@ -167,9 +167,10 @@ command and run it only if you tap yes. It needs your password once, at setup.
 
 **Safety rules.** `herald safety status` lists the rules Herald applies to every
 command its sessions run, whichever engine runs them. Each can be `block`,
-`warn` or `off`. Two settings to know on day one: `safety.protected_paths`,
+`warn` or `off`. Three settings to know on day one: `safety.protected_paths`,
 for folders whose existing files must never be deleted or overwritten (a photo
-archive with one copy), and `safety.surfaces`, e.g. `{"telegram": "herald"}` to
+archive with one copy), `safety.whole_paths`, for folders whose contents may
+change but which must never be deleted outright, and `safety.surfaces`, e.g. `{"telegram": "herald"}` to
 let Telegram sessions run on Herald's rules alone without Claude's own
 permission checks on top.
 
