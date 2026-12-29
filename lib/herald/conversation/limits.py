@@ -407,7 +407,7 @@ def _run_limit_resume(state: dict, key: str, record: dict) -> None:
                 if ts.get("engine") != record["engine"]:
                     return
                 if target.get("fresh"):
-                    c._hand_off(ts, ts.get("session_id"))
+                    c._hand_off(ts, ts.get("session_id"), "You chose to start fresh after a usage limit.")
                 ts.update(model=target["model"], effort=target.get("effort"), pinned=True)
                 ts.pop("effort_caps", None)
             last_ts = ts.get("last_ts")

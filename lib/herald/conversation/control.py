@@ -94,7 +94,8 @@ def session_info(address: Address) -> dict:
             "effort_label": topicstatus.thinking(ts),
             "account": None if private else c._account_label(ts, engine),
             "session": _session(ts, private),
-            "context": {"tokens": tokens, "window": ts.get("context_window")},
+            "context": {"tokens": tokens, "window": ts.get("context_window"),
+                        "renew_at": None if private else c.handoff.renewal_share()},
             "cwd": str(config.ROOT), "machine": socket.gethostname(), "branch": _git_branch(),
             "running": running, "private": bool(private),
             "todos": list(getattr(live, "todos", None) or []) if live is not None else None}

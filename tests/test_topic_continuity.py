@@ -51,16 +51,30 @@ class Renewal(unittest.TestCase):
     def test_a_handoff_clears_the_old_sessions_size_and_keeps_its_work(self):
         ts = {"session_id": "a", "turns": 9, "context_tokens": 9, "context_window": 10,
               "work": {"request": "build it"}}
-        self.tg._hand_off(ts, "a")
+        self.tg._hand_off(ts, "a", self.tg.handoff.explain("context at 90%"))
         self.assertEqual((ts["handoff_from"], ts["session_id"], ts["turns"]), ("a", None, 0))
         self.assertIsNone(ts.get("context_window"))
         self.assertEqual(ts["work"]["request"], "build it")
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE telegram_sessions(session_id, engine, model, turns)")
+        con.execute("INSERT INTO telegram_sessions VALUES('a', 'claude', 'opus', 8)")
+        event = handoff.shown(con, ts, "\n## Work\n")
+        self.assertEqual(event["reason"], "The last session had used 90% of its context.")
+        self.assertEqual(event["text"], "## Work")
+        self.assertEqual({k: event["last"][k] for k in ("engine", "model", "turns", "tokens", "window")},
+                         {"engine": "claude", "model": "opus", "turns": 9, "tokens": 9, "window": 10})
+        ts["handoff_from"] = "b"
+        self.assertEqual(handoff.shown(con, ts, "")["reason"], "The last session ended.", "another session's reason")
+        ts["handoff_from"] = None
+        self.assertIsNone(handoff.shown(con, ts, ""), "nothing handed over, nothing shown")
 
     def test_the_session_after_new_reads_the_old_turns_but_not_its_work(self):
         ts = {"handoff_from": "a", "handoff_after_new": True, "scratch": "x"}
         with mock.patch.object(self.tg._snapshot(), "orientation", return_value="card"), \
                 mock.patch.object(self.tg.handoff, "absorb") as absorb, \
                 mock.patch.object(self.tg.handoff, "brief", return_value="") as brief, \
+                mock.patch.object(self.tg.handoff, "shown", return_value=None), \
                 mock.patch.object(self.tg.db, "session", return_value=contextlib.nullcontext()):
             self.tg.orientation_for(ts, True)
         absorb.assert_not_called()
@@ -69,9 +83,9 @@ class Renewal(unittest.TestCase):
 
     def test_a_switch_right_after_new_keeps_the_pre_new_label(self):
         ts = {"handoff_from": "a", "handoff_after_new": True, "session_id": None}
-        self.tg._hand_off(ts, None)
+        self.tg._hand_off(ts, None, "x")
         self.assertTrue(ts["handoff_after_new"])
-        self.tg._hand_off(ts, "b")
+        self.tg._hand_off(ts, "b", "x")
         self.assertNotIn("handoff_after_new", ts)
 
 

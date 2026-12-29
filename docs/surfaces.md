@@ -150,7 +150,8 @@ card, narration messages and steering acknowledgement. The list is
 | `input.received` / `input.steered` | message ids, message_id, step / step, after |
 | `request` / `request.resolved` | message, kind, prompt, options / message, data, answer |
 | `notice` | kind (model, session, limit, account, provider, resume), text |
-| `turn.ended` | state, answer (message ids), segment, ms, usage, context {tokens, window}, model, silent (why an internal turn sent no reply; absent otherwise) |
+| `handoff` | reason, last {session, engine, model, turns, tokens, window, started, ended}, text: the turn runs in a new session, and this is why and what it was given |
+| `turn.ended` | renews (the next message starts a new session), state, answer (message ids), segment, ms, usage, context {tokens, window}, model, silent (why an internal turn sent no reply; absent otherwise) |
 | `files` | path, action (created, edited, sent), file_id |
 | `todos` | items [{text, state}] |
 

@@ -547,8 +547,14 @@ def orientation_for(ts: dict, fresh: bool) -> str | None:
             text = snapshot.orientation(con)
             if not ts.get("handoff_after_new"):  # /new started new work
                 handoff.absorb(ts, ts.get("handoff_from"))
-            text += handoff.brief(con, ts.get("handoff_from"), ts.get("last_ts", 0), ts.get("work"),
-                                  after_new=bool(ts.get("handoff_after_new")))
+            carried = handoff.brief(con, ts.get("handoff_from"), ts.get("last_ts", 0), ts.get("work"),
+                                    after_new=bool(ts.get("handoff_after_new")))
+            text += carried
+            if not ts.get("scratch"):
+                try:
+                    ts["handoff_shown"] = handoff.shown(con, ts, carried)
+                except Exception as exc:  # noqa: BLE001 -- display only; the session keeps its card
+                    print(f"handoff not shown ({type(exc).__name__}: {exc})")
     except Exception as exc:  # noqa: BLE001 -- never worth failing a turn
         print(f"orientation unavailable ({type(exc).__name__}: {exc})")
         return None
@@ -635,8 +641,10 @@ def _clear_context(ts: dict) -> None:
     ts.pop("context_window", None)
 
 
-def _hand_off(ts: dict, session_id: str | None) -> None:
-    """The next session continues this one's work."""
+def _hand_off(ts: dict, session_id: str | None, why: str) -> None:
+    """The next session continues this one's work. `why` is a sentence the
+    person reads where the new session starts."""
+    handoff.ended(ts, session_id, why)
     ts["handoff_from"] = session_id or ts.get("handoff_from")
     if session_id:  # a switch right after /new still hands on the pre-/new turns as such
         ts.pop("handoff_after_new", None)
@@ -650,7 +658,8 @@ def _move_to(ts: dict, engine: str, key: str, why: str) -> None:
     """Continue this topic on another provider, keeping its work."""
     with db.session() as con:
         routing.record(con, key, ts.get("engine"), engine, why)
-    _hand_off(ts, ts.get("session_id"))
+    _hand_off(ts, ts.get("session_id"),
+              f"{(ts.get('engine') or 'The engine').capitalize()} hit its usage limit, so this moved to {engine.capitalize()}.")
     ts.update(engine=engine, model=None, effort=None)
     ts.pop("effort_caps", None)
     _sync_topic_name(ts, key)
@@ -849,6 +858,7 @@ def handle(inbound: Inbound, state: dict) -> None:
         tgturns.cancel(key)
         keep = command_word(text) == "/new"
         ended, turns = ts.get("session_id"), ts.get("turns", 0)
+        handoff.ended(ts, ended, "You started a new session.")
         had = topicstatus.has_conversation(ts) or bool(ts.get("work"))
         ts["previous_session"] = ended or ts.get("previous_session")
         ts["session_id"] = None
@@ -915,7 +925,8 @@ def handle(inbound: Inbound, state: dict) -> None:
             # The other engine cannot read this one's transcript, so the
             # next message starts a new session. The handoff reads the old
             # transcript as text, so a summary of the work still crosses.
-            _hand_off(ts, ts.get("session_id"))
+            _hand_off(ts, ts.get("session_id"),
+                      f"You switched from {before.capitalize()} to {engine.capitalize()}.")
             ts["last_ts"] = time.time()
         _sync_topic_name(ts, key, address)
         send(address, topicstatus.switch_note(ts, before, had, dropped) if switched else
@@ -1004,7 +1015,7 @@ def handle(inbound: Inbound, state: dict) -> None:
     if pv is None and reason and ts.get("session_id"):
         if reason.endswith("(General)"):
             ts.pop("work", None)
-        _hand_off(ts, ts.get("session_id"))
+        _hand_off(ts, ts.get("session_id"), handoff.explain(reason))
     resume = None if reason else ts.get("session_id")
 
     sent_at = sent_at_line(inbound)
@@ -1157,6 +1168,9 @@ def handle(inbound: Inbound, state: dict) -> None:
         for warning in given.warnings:
             send(address, warning)
         prompt, system_card = session_input(lead + interactive + given.text, body, ts, fresh)
+        handed = ts.pop("handoff_shown", None)
+        if handed and pv is None:
+            working.emit("handoff", **handed)
         if pv is None:
             tgturns.supersede_paused(key)
             journal_root = tgturns.begin(inbound, key, dict(ts, engine=engine, model=model,
@@ -1251,6 +1265,7 @@ def handle(inbound: Inbound, state: dict) -> None:
                 and transcript_missing(result.error):
             print(f"[{key}] resume failed, retrying fresh")
             posted += working.message_ids
+            handoff.ended(ts, resume, "The last session's saved history could not be opened.")
             ts["handoff_from"] = resume
             ts.pop("handoff_after_new", None)
             with Working(address, surface=surface, private=pv is not None, turn=turn_id) as working:
@@ -1354,18 +1369,19 @@ def handle(inbound: Inbound, state: dict) -> None:
             # delivery retry carry the report forward without replaying tools.
             if (meta.get("reports") and resume and not result.ok and not result.cancelled
                     and not result.rate_limited and result.error == "Prompt is too long"):
-                _hand_off(ts, result.session_id or resume)
+                _hand_off(ts, result.session_id or resume, "The last session had no room left for this message.")
         if _live_turns.get(key) is working:
             _live_turns.pop(key, None)
         if sources and pv is None:
             topics.report(address, state, sources, result)
             meta["result_sent"] = True
         _turn_done(address, working.turn, result, working=working, answer=answer_ids,
-                   took=took, model=getattr(result, "model", None) or model, silent=silent if result.ok else None)
+                   took=took, model=getattr(result, "model", None) or model, silent=silent if result.ok else None,
+                   renews=pv is None and bool(ts.get("session_id") and _capacity_reason(ts)))
 
 
 def _turn_done(address: Address, turn: str, result, *, working=None, answer=None,
-               took: float | None = None, model: str | None = None, silent: str | None = None) -> None:
+               took: float | None = None, model: str | None = None, silent: str | None = None, renews: bool = False) -> None:
     """Tell the surface the turn has ended, so it can stop showing it as
     running and, when the answer already went out as narration (no separate
     reply was sent), still notify for the end of the turn."""
@@ -1379,6 +1395,7 @@ def _turn_done(address: Address, turn: str, result, *, working=None, answer=None
                      usage=_turn_usage(result, private=working.private or is_private(address.key)),
                      context={"tokens": tokens, "window": window},
                      context_tokens=tokens, context_window=window, **({"silent": silent} if silent else {}),
+                     **({"renews": True} if renews else {}),
                      **({"error": (result.error or "")[:300]} if not result.ok and not result.cancelled else {}))
     try:
         surface_of(address).turn_done(address, turn, "silent" if silent else state_name)

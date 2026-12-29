@@ -23,8 +23,47 @@ MAX_FILES = 30
 MAX_ACTIONS = 20
 
 
+def renewal_share() -> float:
+    return float(config.get("engines.renewal_context_share", 0.75))
+
+
 def at_capacity(used, window) -> bool:
-    return bool(window and used and used >= window * float(config.get("engines.renewal_context_share", 0.75)))
+    return bool(window and used and used >= window * renewal_share())
+
+
+def ended(ts: dict, session_id: str | None, why: str) -> None:
+    """Keep what the topic knows about the session it is leaving, and why, for
+    the next session to show. The topic's own numbers are cleared right after."""
+    if session_id:
+        ts["handoff_info"] = {"session": session_id, "why": why, "turns": ts.get("turns"),
+                              "tokens": ts.get("context_tokens"), "window": ts.get("context_window"),
+                              "started": ts.get("session_started"), "ended": ts.get("last_ts")}
+
+
+def explain(reason: str) -> str:
+    """Why a session was renewed, as a sentence for the person reading."""
+    if reason.startswith("context at"):
+        return f"The last session had used {reason.removeprefix('context at ')} of its context."
+    if reason.endswith(" turns"):
+        return f"The last session had reached {reason}."
+    if "since the last message" in reason:
+        return f"It had been {reason.removesuffix(' (General)')}."
+    return reason
+
+
+def shown(con, ts: dict, text: str) -> dict | None:
+    """The `handoff` event for the session starting now: why the last one ended,
+    what it was, and exactly what the new one was given about it."""
+    source = ts.get("handoff_from")
+    if not source:
+        return None
+    info = ts.get("handoff_info") or {}
+    info = info if info.get("session") == source else {}
+    row = con.execute("SELECT engine, model, turns FROM telegram_sessions WHERE session_id=?", (source,)).fetchone()
+    last = {"session": source, "engine": row["engine"] if row else None, "model": row["model"] if row else None,
+            "turns": info.get("turns") or (row["turns"] if row else None),
+            **{k: info.get(k) for k in ("tokens", "window", "started", "ended")}}
+    return {"reason": info.get("why") or "The last session ended.", "last": last, "text": text.strip()}
 
 
 def _clip(text: str, n: int) -> str:

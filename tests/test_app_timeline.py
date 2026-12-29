@@ -201,7 +201,7 @@ class Context(WithCore):
         self.assertEqual(status, 200, ctx)
         self.assertEqual((ctx["engine"], ctx["model"], ctx["effort"]), ("claude", "opus", "medium"))
         self.assertEqual(ctx["session"]["id"], "sess-1")
-        self.assertEqual(ctx["context"], {"tokens": 10, "window": 100})
+        self.assertEqual(ctx["context"], {"tokens": 10, "window": 100, "renew_at": 0.75})
         self.assertIsNone(ctx["running"])
         self.assertFalse(ctx["private"])
         self.assertEqual(ctx["outputs"], [{"path": "/w/a.md", "action": "created", "turn": turn, "at": 1.0}])
@@ -210,6 +210,37 @@ class Context(WithCore):
         self.assertEqual(ctx["queued"], [])
         for key in ("cwd", "machine", "branch", "requests", "account"):
             self.assertIn(key, ctx)
+
+    def test_a_new_session_shows_what_it_was_handed(self):
+        thread = self.topic()
+        key = self.address(thread).key
+        self.state["threads"][key] = {"session_id": "old", "turns": 9, "last_ts": time.time(), "model": None,
+                                      "context_tokens": 80, "context_window": 100}
+
+        def oriented(ts, fresh):
+            if fresh:
+                ts["handoff_shown"] = self.core.handoff.shown(self.con, ts, "What was said")
+            return "card"
+        with mock.patch.object(self.core, "orientation_for", oriented):
+            for text in ("one", "two"):
+                self.app("POST", "/v1/send", {"thread": thread, "text": text})
+                self.core.handle(self.inbound[-1], self.state)
+        events = self.app("GET", f"/v1/events?thread={thread}")[1]["events"]
+        shown = [e for e in events if e["event"] == "handoff"]
+        self.assertEqual(len(shown), 1, "only the first turn of the new session")
+        self.assertEqual(shown[0]["data"]["reason"], "The last session had used 80% of its context.")
+        self.assertEqual(shown[0]["data"]["last"]["turns"], 9)
+        self.assertEqual(shown[0]["data"]["text"], "What was said")
+        self.assertNotIn("handoff_shown", self.state["threads"][key])
+        self.assertFalse([e for e in events if e["data"].get("renews")])
+
+    def test_a_full_session_says_the_next_message_renews_it(self):
+        thread = self.topic()
+        with mock.patch.object(self.core.handoff, "at_capacity", return_value=True):
+            self.app("POST", "/v1/send", {"thread": thread, "text": "one"})
+            self.core.handle(self.inbound[-1], self.state)
+        ended = [e for e in self.app("GET", f"/v1/events?thread={thread}")[1]["events"] if e["event"] == "turn.ended"]
+        self.assertTrue(ended[-1]["data"]["renews"])
 
     def test_a_pending_approval_is_a_request_until_answered(self):
         from herald import notify

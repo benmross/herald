@@ -410,7 +410,11 @@ class Capabilities:
 #:   request.resolved  message (id), data, answer (the tapped label, when known)
 #:   wake              text, optional agent (report source), parent (worker resumed)
 #:   notice            kind (model|session|limit|account|provider|resume), text
-#:   turn.ended        state (ok|cancelled|failed), answer (message ids of the reply),
+#:   handoff           reason (a sentence), last {session, engine, model, turns, tokens, window, started,
+#:                     ended} (any may be None), text (what the new session was told of it, Markdown;
+#:                     may be empty): this turn runs in a new session
+#:   turn.ended        renews (true when the next message starts a new session; otherwise absent),
+#:                     state (ok|cancelled|failed), answer (message ids of the reply),
 #:                     segment (the answer's text segment, or None), ms, cost_usd, model,
 #:                     usage {cost_usd, input_tokens, output_tokens, cache_read, cache_write},
 #:                     context {tokens, window}, and context_tokens / context_window as before
@@ -426,7 +430,7 @@ class Capabilities:
 #: narration messages and a reply, as it always has.
 EVENTS = ("turn.started", "text", "tool.started", "tool.finished", "thinking", "agent.started",
           "agent.thinking", "agent.finished", "input.received", "input.steered", "request", "request.resolved",
-          "notice", "wake", "turn.ended", "files", "todos")
+          "notice", "wake", "handoff", "turn.ended", "files", "todos")
 
 
 @dataclass

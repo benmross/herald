@@ -125,7 +125,7 @@ def _select_model(ts: dict, engine: str, model: str, adjust=None) -> str:
         ts["effort"] = None
     ts.update(engine=engine, model=model, pinned=True)
     if switched:
-        c._hand_off(ts, ts.get("session_id"))
+        c._hand_off(ts, ts.get("session_id"), f"You switched from {before.capitalize()} to {engine.capitalize()}.")
         ts["last_ts"] = time.time()
     if adjust:
         adjust(ts)
@@ -166,6 +166,7 @@ def _move_to_app(state: dict, key: str, inbound: Inbound, ts: dict, pv, raw_name
     moved[session_id] = name
     ts["moved_to_app"] = dict(list(moved.items())[-20:])
     ts["previous_session"] = session_id
+    c.handoff.ended(ts, session_id, "The last session moved to the Claude app.")
     ts["session_id"] = None
     ts["turns"] = 0
     ts["last_ts"] = time.time()
