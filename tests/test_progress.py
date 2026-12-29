@@ -617,6 +617,15 @@ class Subagents(unittest.TestCase):
         self.assertIsNone(state.get("last_assistant_usage"))
         self.assertEqual(state.get("round_trips"), 1)
 
+    def test_the_context_size_is_reported_when_it_changes(self):
+        def call(n, **extra):
+            return dict(type="assistant", message={"usage": {"input_tokens": 5, "cache_read_input_tokens": n}, "content": []}, **extra)
+        seen, _ = self.feed(call(100), call(100), call(9000, parent_tool_use_id="toolu_A"), call(200),
+                            dict(type="assistant", message={"usage": {"input_tokens": 0}, "content": []}))
+        sizes = [json.loads(e.text) for e in seen if e.kind == "context"]
+        self.assertEqual(sizes, [{"tokens": 105, "window": None}, {"tokens": 205, "window": None}],
+                         "once per change, never a subagent's")
+
     def test_a_foreground_agent_finishes_with_its_tool_result(self):
         seen, _ = self.feed(self.LAUNCH, {"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": "toolu_A", "content": "Report."}]}})

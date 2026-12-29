@@ -159,6 +159,8 @@ class Working:
         self._reply_segs: dict[str, int] = {}  # interim replies' segments, by _key(text)
         self.answer_segment: int | None = None
         self.last_segment: int | None = None
+        self.context: dict | None = None      # {tokens, window} as of the last model call
+        self.window: int | None = None        # the model's context window, when the engine does not say mid-turn
         self.todos: list = []                 # the latest plan, for the context panel
         self._agent_steps: dict[str, int] = {}
         self._worker_said = ""                # a managed worker's latest text
@@ -295,6 +297,10 @@ class Working:
             return
         if kind == "thinking_tokens":
             return self._note_thinking(text)
+        if kind == "context":
+            size = json.loads(text)
+            self.context = {"tokens": size["tokens"], "window": size.get("window") or self.window}
+            return self.emit("context", **self.context)
         if kind == "plan":
             return self._plan(text)
         if kind.startswith("agent_"):

@@ -242,6 +242,22 @@ class Context(WithCore):
         ended = [e for e in self.app("GET", f"/v1/events?thread={thread}")[1]["events"] if e["event"] == "turn.ended"]
         self.assertTrue(ended[-1]["data"]["renews"])
 
+    def test_context_moves_while_a_turn_runs(self):
+        thread = self.topic()
+        address = self.address(thread)
+        live = self.core.Working(address, surface=self.surface, turn="t-live")
+        live.window = 1000
+        self.core._live_turns[address.key] = live
+        self.addCleanup(self.core._live_turns.pop, address.key, None)
+        seq = self.store.seq
+        live.on_progress(self.core.think.Progress("context", '{"tokens": 250, "window": null}'))
+        sent = [e for _, e in self.store.events_since(seq, 0) if e["type"] == "context"]
+        self.assertEqual(sent, [{"type": "context", "thread": thread, "tokens": 250, "window": 1000}])
+        self.assertEqual(live._steps, 0)
+        ctx = self.app("GET", f"/v1/context?thread={thread}")[1]["context"]
+        self.assertEqual((ctx["tokens"], ctx["window"]), (250, 1000))
+        self.assertEqual(self.app("GET", f"/v1/events?thread={thread}")[1]["events"], [], "not kept as history")
+
     def test_a_pending_approval_is_a_request_until_answered(self):
         from herald import notify
         thread = self.topic()

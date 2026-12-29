@@ -610,6 +610,10 @@ class AppSurface(Surface):
         private = event.private or bool(self.private(address.key))
         if private:
             self._sync_private(address)
+        if event.type == "context":
+            # A gauge reading: only the latest matters, and /v1/context has it.
+            self.store.event({"type": "context", "thread": self._thread(address), **event.data})
+            return
         self.store.turn_event(self._thread(address), {"type": event.type, "turn": event.turn,
                                                      "data": event.data, "at": event.at}, private=private)
 

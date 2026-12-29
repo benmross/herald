@@ -87,6 +87,10 @@ def session_info(address: Address) -> dict:
         with db.session() as con:
             tokens = limitchoice.last_context(con, ts)
     live = c._live_turns.get(key)
+    window = ts.get("context_window")
+    now = getattr(live, "context", None)
+    if now:
+        tokens, window = now["tokens"], now["window"] or window
     running = None
     if live is not None:
         running = {"turn": live.turn, "started": time.time() - live.elapsed, "step": live._steps}
@@ -94,7 +98,7 @@ def session_info(address: Address) -> dict:
             "effort_label": topicstatus.thinking(ts),
             "account": None if private else c._account_label(ts, engine),
             "session": _session(ts, private),
-            "context": {"tokens": tokens, "window": ts.get("context_window"),
+            "context": {"tokens": tokens, "window": window,
                         "renew_at": None if private else c.handoff.renewal_share()},
             "cwd": str(config.ROOT), "machine": socket.gethostname(), "branch": _git_branch(),
             "running": running, "private": bool(private),

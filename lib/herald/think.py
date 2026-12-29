@@ -871,7 +871,9 @@ class Progress:
     it (most carry none; one that does is usually something the model meant to
     say), "tool" for a call it made, and "thinking_tokens" for Claude's running
     estimate of how many tokens it has spent thinking in the current request
-    (the text is the number), which carries no words but proves it is working. "interim" is a whole reply the turn gave
+    (the text is the number), which carries no words but proves it is working.
+    "context" is the size of the main session after a model call: JSON {tokens,
+    window}, window None when the engine does not say. "interim" is a whole reply the turn gave
     before going back to wait on background work; a handler that delivers it
     returns True (see `_offer_interim`). Both of the first two come out of the stream-json output that
     is already flowing, so neither costs a token or a millisecond.
@@ -895,6 +897,18 @@ class Progress:
     # on the running event, the output on the finished one, redacted and
     # truncated with an explicit marker.
     tool: str | None = None
+
+
+def _note_context(state: dict, on_progress, tokens, window=None) -> None:
+    """Report how big the conversation is after a model call, when it changed."""
+    if on_progress and tokens and state.get("context_noted") != (tokens, window):
+        state["context_noted"] = (tokens, window)
+        on_progress(Progress("context", json.dumps({"tokens": tokens, "window": window})))
+
+
+def _prompt_tokens(usage: dict) -> int:
+    """The size of one Claude call's prompt, cached or not."""
+    return sum(usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
 
 
 def _text_summary(block: dict) -> str:
@@ -1376,6 +1390,7 @@ def _handle_stream_line(line: str, state: dict, on_progress,
         usage = message.get("usage") or {}
         if any(usage.get(k) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")):
             state["last_assistant_usage"] = usage
+            _note_context(state, on_progress, _prompt_tokens(usage))
         # The model just finished a round trip. Everything since the previous
         # boundary was it thinking and generating.
         if mark is not None:
@@ -1549,11 +1564,7 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
         last_assistant_usage = state.get("last_assistant_usage")
         context_tokens = None
         if last_assistant_usage:
-            context_tokens = (
-                (last_assistant_usage.get("input_tokens") or 0)
-                + (last_assistant_usage.get("cache_read_input_tokens") or 0)
-                + (last_assistant_usage.get("cache_creation_input_tokens") or 0)
-            )
+            context_tokens = _prompt_tokens(last_assistant_usage)
         return state["payload"], context_tokens
 
     try:
@@ -1766,6 +1777,8 @@ def _run_kiro(prompt, *, model, effort, cwd, timeout, idle_timeout, resume,
     def handle(line, state, progress, key):
         state["expected_model"], state["expected_effort"] = model, effort
         _handle_kiro_line(line, state, progress, key)
+        if window and state.get("context_percent") is not None:
+            _note_context(state, progress, int(window * state["context_percent"] / 100), window)
         observed.update(session_id=state.get("session_id"), credits=state.get("credits_used"),
                         turn_ids=list(state.get("credit_receipts", {})))
 
@@ -2196,6 +2209,7 @@ def _run_codex_app_server(prompt: str, *, audio_paths=(), model: str | None, eff
     thread_id, turn_id, completed = resume, None, False
     next_id, interrupted_at = 0, None
     usage, previous_usage, context_tokens, context_window = {}, None, None, None
+    noted: dict = {}
     debug_trace = getattr(_private, "debug_trace", None)
     code = 1
 
@@ -2382,6 +2396,7 @@ def _run_codex_app_server(prompt: str, *, audio_paths=(), model: str | None, eff
                 previous_usage = total
                 context_tokens = last.get("inputTokens")
                 context_window = tokens.get("modelContextWindow") or context_window
+                _note_context(noted, on_progress, context_tokens, context_window)
             elif method == "turn/plan/updated" and params.get("turnId") in (None, turn_id):
                 # The plan Codex keeps while it works: the turn's todo list.
                 steps = [{"text": str(p.get("step") or ""), "state": str(p.get("status") or "pending")}

@@ -616,6 +616,18 @@ def should_rotate(ts: dict, is_general: bool = False) -> str | None:
     return _capacity_reason(ts)
 
 
+def _known_window(engine: str, model: str | None) -> int | None:
+    """The context window this model last reported. Claude names it only when a
+    turn ends, which is too late for the first turn of a session."""
+    try:
+        with db.session() as con:
+            row = con.execute("SELECT context_window FROM runs WHERE engine=? AND model IS ? AND context_window>0 "
+                              "ORDER BY id DESC LIMIT 1", (engine, model)).fetchone()
+        return row[0] if row else None
+    except Exception:  # noqa: BLE001 -- a gauge never costs a turn
+        return None
+
+
 def _capacity_reason(ts: dict) -> str | None:
     if not ts.get("session_id"):
         return "no session yet"
@@ -1234,6 +1246,7 @@ def handle(inbound: Inbound, state: dict) -> None:
                      hold=bool(meta.get("agent_generation"))) as working:
             working.routes = sources
             _live_turns[key] = working
+            working.window = ts.get("context_window") or _known_window(engine, model)
             working.emit("turn.started", by=[] if meta.get("herald_input") else list(inbound.message_ids), engine=engine, model=model,
                          effort=effort if effort is not None else config.get(f'engines.{engine}.effort'),
                          account=None if pv is not None or not surface.capabilities.events
