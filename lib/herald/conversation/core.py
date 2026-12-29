@@ -101,7 +101,6 @@ _ingress_private: set[str] = set()  # includes /private not yet handled by a wor
 _journal_lock = threading.RLock()
 _running_turns: dict[str, str] = {}
 _recovered_ids: set[str] = set()
-_model_slots = threading.BoundedSemaphore(max(1, int(config.get('telegram.max_parallel_turns', 2))))
 _state_lock = threading.Lock()          # guards save_state() itself
 _topic_locks_guard = threading.Lock()   # guards creation of the locks below
 _topic_locks: dict[str, threading.Lock] = {}
@@ -1195,7 +1194,7 @@ def handle(inbound: Inbound, state: dict) -> None:
                 _running_turns[key] = journal_root
         parent = None if pv is not None else dict(topic=key, address=address.to_dict(),
             generation=ts["agent_generation"], root=journal_root, turn=working.turn)
-        with _model_slots, agents.scope(parent), agents.peers.online(parent, name=ts.get("topic_name")) as notes:
+        with agents.scope(parent), agents.peers.online(parent, name=ts.get("topic_name")) as notes:
             prompt += notes
             if journal_root and tgturns.get(journal_root)['status'] == 'done':
                 return think.Result(ok=False, engine=engine, cancelled=True, session_id=resume_id)

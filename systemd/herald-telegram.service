@@ -26,8 +26,10 @@ RestartSec=5
 
 # Models and their tools run in herald-work.slice, outside this budget.
 MemoryLow=128M
-MemoryHigh=512M
-MemoryMax=1G
+# No MemoryHigh: it counts file cache, so reading the app's database held the
+# bridge at the limit and swapped its live memory out (29 Dec 2026). The ceiling
+# is for a leak: it restarts this service before the host, and SSH, suffer.
+MemoryMax=3G
 ManagedOOMPreference=omit
 OOMScoreAdjust=100
 NoNewPrivileges=true

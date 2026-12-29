@@ -210,8 +210,11 @@ The systemd bridge has a five-minute main-loop watchdog, a five-second restart
 delay, a singleton lock, and a bounded control cgroup. Model/tool workers use
 separate transient scopes in `herald-work.slice`, with per-worker limits and
 an aggregate budget. Scopes stop with the bridge and are cleaned after each
-turn, including daemonized children. `telegram.max_parallel_turns` defaults
-to two. `engines.worker_memory_high` and `worker_memory_max` default to 2G and
+turn, including daemonized children. Any number of topics can have a turn
+running; what bounds them is the memory budget of `herald-work.slice`. The bridge
+itself has no soft limit, only a 3 GB ceiling: a leak there restarts the
+bridge instead of taking the machine, and remote access with it.
+`engines.worker_memory_high` and `worker_memory_max` default to 2G and
 3G. These scope changes require installed systemd units; macOS and containers
 retain their process launching and use the same recovery journal.
 

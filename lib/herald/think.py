@@ -1311,10 +1311,17 @@ def _handle_stream_line(line: str, state: dict, on_progress,
             said = content if isinstance(content, str) else "".join(
                 b.get("text") or "" for b in content or []
                 if isinstance(b, dict) and b.get("type") == "text")
-            for i, text in enumerate(state["unread_steers"]):
-                if said.strip() == text.strip():
-                    del state["unread_steers"][i]
-                    break
+            # Messages waiting together are read as one, so one replay can
+            # hold several of them (Claude Code 2.1.358). Matching only a
+            # replay equal to one message left two peer notes "unread" on
+            # 29 Dec 2026, and a finished turn stayed open for nine minutes.
+            left = []
+            for text in state["unread_steers"]:
+                if text.strip() in said:
+                    said = said.replace(text.strip(), "", 1)
+                else:
+                    left.append(text)
+            state["unread_steers"] = left
         # A tool result coming back. `--replay-user-messages` also echoes the
         # prompt itself as a `user` event, which carries no tool_result and so
         # closes nothing -- checked rather than assumed, because counting it
@@ -2698,11 +2705,18 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
                 # Saw a result. One more check, atomic with the flag flip
                 # below, for a steer that landed in this exact instant --
                 # see steer()'s docstring for why this can't be two steps.
+                # A turn held open for an unread steer still takes new ones.
+                # Each steer holds a turn once: the CLI reads everything that
+                # is waiting before it answers again, so if a further result
+                # arrives and none of them was recognised as read, the replay
+                # looked different from what was sent and nothing more comes.
+                unread = state.get("unread_steers") or []
+                unread = unread if unread != state.get("held_for") else []
                 if cancel_key:
                     with _active_lock:
                         entry = _active.get(cancel_key)
                         pending = not steer_queue.empty()
-                        if entry is not None and not pending:
+                        if entry is not None and not pending and not unread:
                             entry["accepting_steers"] = False
                 else:
                     pending = not steer_queue.empty()
@@ -2712,7 +2726,7 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
                     # iteration) has been absorbed.
                     state["payload"] = None
                     continue
-                if state.get("unread_steers"):
+                if unread:
                     # A steer was written but the model has not read it: it
                     # arrived while the final text was being generated, and
                     # the CLI takes it as the next turn, after this result.
@@ -2725,6 +2739,7 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
                     # answer that follows may refer to it (and a surface
                     # that streams narration would send it anyway). If the
                     # replay never comes, the deadline path delivers it.
+                    state["held_for"] = list(unread)
                     _offer_interim(state, on_progress)
                     state["held_payload"] = state["payload"]
                     state["payload"] = None

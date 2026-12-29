@@ -33,6 +33,83 @@ class ParentSteering(unittest.TestCase):
             self.assertEqual(run("Agent", run_in_background=True), "")
             self.assertEqual(run("Bash", command="true"), "")
 
+    def run_script(self, script, on_interim, key):
+        def progress(event):
+            if event.kind == "interim":
+                return on_interim(event.text)
+        with patch.object(think, "_spawn", side_effect=lambda engine, cmd, **kw: subprocess.Popen(cmd, **kw)):
+            return think._run_process(
+                "claude", [sys.executable, "-u", "-c", script], "start",
+                write=lambda p, t: print(t, file=p.stdin, flush=True), steerable=True,
+                handler=think._handle_stream_line, finish=lambda state: (state["payload"], None),
+                cwd=ROOT, timeout=8, idle_timeout=3, on_progress=progress, cancel_key=key)
+
+    # Two messages sent while a reply is being written, then what the CLI does
+    # with them. It stays up afterwards, as the real one does until stdin closes.
+    TWO_NOTES = r'''
+import json, sys
+def out(**event): print(json.dumps(event), flush=True)
+input()
+out(type="assistant", message=dict(content=[dict(type="text", text="working")]))
+one, two = input(), input()
+out(type="result", result="First answer")
+%s
+out(type="result", result="Second answer")
+sys.stdin.read()
+'''
+
+    def notes_during_a_reply(self, replay):
+        import threading
+        import time
+        def steer():
+            while not think.steer("notes", "note one"):
+                time.sleep(0.02)
+            think.steer("notes", "note two")
+        thread = threading.Thread(target=steer)
+        thread.start()
+        began = time.monotonic()
+        code, payload, *_ = self.run_script(self.TWO_NOTES % replay, lambda text: True, "notes")
+        thread.join()
+        self.assertEqual((code, payload["result"]), (0, "Second answer"))
+        self.assertLess(time.monotonic() - began, 2.5, "it waited for the idle deadline")
+
+    def test_messages_the_cli_reads_together_end_the_turn(self):
+        self.notes_during_a_reply('out(type="user", isReplay=True, message=dict(content=['
+            'dict(type="text", text=one + "\\n"), dict(type="text", text=two)]))')
+
+    def test_a_replay_that_cannot_be_recognised_does_not_hold_the_turn_open(self):
+        self.notes_during_a_reply('out(type="user", isReplay=True, message=dict(content="reworded"))')
+
+    def test_a_turn_held_for_an_unread_message_still_takes_another(self):
+        script = r'''
+import json, sys
+def out(**event): print(json.dumps(event), flush=True)
+input()
+out(type="assistant", message=dict(content=[dict(type="text", text="working")]))
+one = input()
+out(type="result", result="First answer")
+two = input()
+for text in (one, two):
+    out(type="user", isReplay=True, message=dict(content=text))
+out(type="result", result="Second answer")
+sys.stdin.read()
+'''
+        import threading
+        import time
+        def first():
+            while not think.steer("held", "note one"):
+                time.sleep(0.02)
+        thread = threading.Thread(target=first)
+        thread.start()
+        took = []
+        def on_interim(text):
+            threading.Timer(0.3, lambda: took.append(think.steer("held", "stuck?"))).start()
+            return True
+        code, payload, *_ = self.run_script(script, on_interim, "held")
+        thread.join()
+        self.assertEqual(took, [True])
+        self.assertEqual((code, payload["result"]), (0, "Second answer"))
+
     def test_parent_answers_during_background_task_and_collects_final_report(self):
         # Each pair of events arrives in one pipe write. The simulated child
         # cannot finish until the parent has delivered the follow-up answer.

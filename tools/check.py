@@ -282,6 +282,12 @@ def main() -> int:
 
     print("\n\033[1mcollectors\033[0m")
     known = set(capabilities.registry())
+    # An extension that is installed but off provides nothing, yet its files are
+    # checked here. Without its own names an update stopped half way, with the
+    # new code in place and the old service still running.
+    for ext in extensions.all_extensions():
+        for cap in ext.manifest.get("provides_capabilities") or []:
+            known.add(cap if isinstance(cap, str) else cap.get("key"))
     collector_files = sorted((ROOT / "collectors").glob("*.py"))
     for ext in sorted(config.EXTENSIONS.glob("*/collectors/*.py")) \
             if config.EXTENSIONS.is_dir() else []:

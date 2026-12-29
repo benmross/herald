@@ -23,6 +23,9 @@ RUN apt-get update \
 RUN (userdel -r ubuntu 2>/dev/null || true) \
  && useradd --create-home --uid 1000 --shell /bin/bash herald
 
+# Newer BuildKit gives a directory that COPY creates the file's own mode, and a
+# 0644 directory cannot be entered: the container restarted forever.
+RUN mkdir -p /opt/herald
 COPY --chmod=0644 install.sh /opt/herald/install.sh
 COPY --chmod=0755 docker/entrypoint.sh /opt/herald/entrypoint.sh
 

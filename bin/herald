@@ -927,7 +927,8 @@ def cmd_update(args) -> int:
         return 1
     if not result["checked"]:
         print(_c("\n  the invariant check does NOT pass after this update:", BAD))
-        print(textwrap.indent(result["check_output"][-800:], "    "))
+        failed = [line for line in result["check_output"].splitlines() if "FAIL" in line]
+        print(textwrap.indent("\n".join(failed) or result["check_output"][-800:], "    "))
         print(_c("  services were not restarted. `herald check` for the detail.",
                  WARN))
         return 1
