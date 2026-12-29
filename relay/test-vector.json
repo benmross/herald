@@ -1,0 +1,12 @@
+{
+  "_comment": "One fixed example of the sealed box, for checking another implementation. The key is not a secret; a real nonce is random. box = base64url(nonce || AES-256-GCM ciphertext || tag), no padding characters. The sealed bytes are a 4-byte big-endian length, the plaintext as UTF-8, then zeros up to `padded` bytes. collapse = first 32 hex characters of HMAC-SHA256(key, 'collapse|' + collapse_id).",
+  "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "handle": "00112233445566778899aabbccddeeff",
+  "aad": "herald-push-v1|00112233445566778899aabbccddeeff",
+  "nonce": "oKGio6Slpqeoqaqr",
+  "plaintext": "{\"chat_id\":0,\"thread_id\":4,\"message_id\":12,\"kind\":\"reply\",\"aps\":{\"alert\":{\"title\":\"Weekend plans\",\"body\":\"Café at 10 ☕️, then the train. Shall I book it?\"},\"thread-id\":\"4\",\"mutable-content\":1,\"content-available\":1,\"sound\":\"default\",\"badge\":2},\"read\":{\"4\":9},\"resolved\":[7]}",
+  "padded": 512,
+  "box": "oKGio6Slpqeoqaqr5hh9Oz7pYdcDEdi6Y1j67lyOLXjg0iMIw2dCpEWfWSO_EzSMzkU2Yjb4JvI4SK_bLHIoLEDqOAwkLmcnhlyn0cTPp1VLh4WMkZCLOrW17s6kf8fB5_u7LYsQVf_f_m3k4-VF2CGCrfnxv39yv6quSUKTyI6_QbsNH-88PCG6SsLpMcQXtiygY1883v9gK_i4pvn-A9-8lqy07d-awKwUQrInPcyaSDR-8G9KRkK70sNNBMm6LkTDS_bjFFU5r3w4WkIppxTzgdzffyOgJ1BX2ybEhZ5eCrTZj609x2f39kUbPkdP3U_jHaTZJD43ZzRdJ5-gXu01FaVRn9BGR0FN83Md8_zN-IDaX957pxVeH7xUZ280mYCYHaUaFtrisIQtm0hGoiACfc3lbU4s86-GXtgX3lULZsOjcqBtrZWNtQPV3hPQ_nU1F5PYawmXBNSne8OGEZZON_BYH5TKaDrETUETolDWMShY-sEDnHOjE87N7A5RhT0CwKQETRDd59PpKsuhOvVClgN4WKRoK62oyx_nHJjRO4V7Ku6myGxhciOHQUBITrfyiiN5I_7PX4hqDbvOgXe913DjR4W7_HIkpVSutuz82pXk3JbeTOkwAtvJ3-lDMxSAdyyd5CHHXbjxVviJVJsFEoCNPH9GuHJ5OwXctrhxmd0L4kcU4PjfEQynJ1TKfkBrX1e37vwCYOQO",
+  "collapse_id": "topic-4",
+  "collapse": "025a2d061f67c5dc27e940a451bbe85e"
+}

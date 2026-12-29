@@ -28,7 +28,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import pairing, viewed
+from . import pairing, relay, viewed
 from .store import MEMORY_UPLOAD, NotFound, api_chat
 
 MAX_DISK_UPLOAD = 1024 ** 3
@@ -369,7 +369,9 @@ class AppHandler(BaseHTTPRequestHandler):
                                     thread=int(thread) if thread is not None else None)
             return {"ok": True}
         if verb == "POST" and path == "/v1/push-token":
+            entry = relay.validate(body["relay"]) if body.get("relay") is not None else None
             s.save_push_token(device, str(body.get("token") or ""))
+            pairing.save_relay(sf.root, device, entry)
             return {"ok": True}
         raise NotFound(path)
 

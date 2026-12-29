@@ -26,6 +26,12 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
+# Git runs a hook in a linked worktree with GIT_DIR set, and it overrides cwd.
+# The pre-push check then read this repository's remote as the ledger's, so it
+# called the private ledger public and never looked at the ledger itself.
+for _name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"):
+    os.environ.pop(_name, None)
+
 from herald import (capabilities, config, constitution,  # noqa: E402
                     extensions, leaks, migrations, upstream)
 

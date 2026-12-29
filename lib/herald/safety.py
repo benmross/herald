@@ -1305,7 +1305,9 @@ def surface_secret_paths(root: str, home: str, cfg: dict | None = None) -> list[
     if not isinstance(app, dict):
         app = {}
     data = app.get("data_dir") or "~/.local/share/herald/apple-chat"
-    paths = [os.path.join(str(data), "chat.db"), "$HERALD_HOME/run/apple-chat"]
+    # The journal holds the pages being replaced, push relay secrets included.
+    paths = [os.path.join(str(data), "chat.db"), os.path.join(str(data), "chat.db-journal"),
+             "$HERALD_HOME/run/apple-chat"]
     paths += [str(app[k]) for k in ("tls_key", "tls_cert") if isinstance(app.get(k), str) and app.get(k)]
     return [_expand(x, root, home) for x in paths]
 

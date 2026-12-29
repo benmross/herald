@@ -21,6 +21,7 @@ this page is the server side, which every install has.
 | `server.py` | The App API: device authorization, endpoints, the event stream, file downloads |
 | `store.py` | `native.db`: threads, messages, files, the event sequence, turn events, notification rules |
 | `apns.py` | Phone alerts |
+| `relay.py` | Sealing alerts for the public app and handing them to a push relay |
 | `importer.py` | The one-time (and idempotent) import of Telegram history |
 | `pairing.py` | Device pins, one-time pairing codes and the device list (chat.db) |
 | `admin.py` | `herald app setup`, `pair`, `devices` and `forget` |
@@ -74,8 +75,10 @@ id) and `key` (the `.p8` contents). Store it without pasting it in a chat:
 herald secret request apple.apns --why 'phone alerts from the Herald app'
 ```
 
-It is read when an alert is sent and is never logged. Without it, the app
-still works; the phone just gets no alerts.
+It is read when an alert is sent and is never logged. Both settings are for an
+app you build and sign yourself. The public app needs neither: see Alerts for
+the public app. With neither the key nor a relay, the app still works; the
+phone just gets no alerts.
 
 ## TLS and the firewall
 
@@ -117,7 +120,7 @@ to pin one:
   token from it is refused from then on.
 
 `herald app devices` lists paired devices; `herald app forget <name>` removes
-one and its push token, so a reinstalled app can pair again.
+one with its push token and relay entry, so a reinstalled app can pair again.
 
 The phone registers for alerts with `POST /v1/push-token`; every registered
 device is alerted.
@@ -195,6 +198,42 @@ The phone removes delivered alerts through the last message read in each
 topic. A request stays until resolved. The server batches read receipts
 from computers and request resolutions into background pushes. iOS may
 delay or drop these, so the phone also checks read positions on reconnect.
+
+## Alerts for the public app
+
+Apple accepts an app's alerts only from whoever holds that app's signing key,
+which the public app's publisher cannot hand out. The public app therefore
+registers with a push relay that has the key, and your Herald sends its alerts
+there, sealed so the relay cannot read them. There is nothing to set up. The
+relay's code, what it can see and its limits are in
+[`relay/`](../relay/README.md).
+
+The app makes a random key, registers with the relay, and adds the result to
+`POST /v1/push-token`:
+
+```json
+{"token": "<push token>",
+ "relay": {"url": "https://relay.example.com", "handle": "...", "secret": "...", "key": "<base64url, 32 bytes>"}}
+```
+
+- The entry is kept in `chat.db` with the device pins, where sessions cannot
+  read it. A body without `relay` puts the device back to direct alerts, and
+  `herald app forget` removes the entry.
+- The sealed text is the payload a direct alert would carry, padded to 512,
+  1024 or 2048 bytes. A longer one has its text shortened. The relay sends "Herald:
+  New message" with the box attached, and the app's notification extension
+  replaces those words. If you see them on the phone, the app could not open
+  the box; opening the app registers it again.
+- The relay's address must be https on a public host name. Herald checks what
+  the name resolves to at every send, connects to that address, and does not
+  follow redirects.
+- An alert that fails is not retried; the message is already in the app. After
+  429 or 503 Herald sends that phone nothing until the time the relay gave.
+  After 410 the registration is dead, so Herald drops the entry and the push
+  token, and the phone gets no alerts until the app is opened again.
+
+Failures are in the surfaces daemon's log as `app: relayed notification
+unavailable` with the error's type, never with the entry or the text.
 
 ## Private conversations
 

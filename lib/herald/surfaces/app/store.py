@@ -1531,6 +1531,15 @@ class Store:
         with self.lock:
             return [r[0] for r in self.db.execute("SELECT token FROM push_tokens WHERE token IS NOT NULL ORDER BY device")]
 
+    def push_devices(self) -> list[tuple[str, str]]:
+        with self.lock:
+            return [(r[0], r[1]) for r in self.db.execute(
+                "SELECT device, token FROM push_tokens WHERE token IS NOT NULL ORDER BY device")]
+
+    def drop_push_token(self, device: str, token: str) -> None:
+        with self.lock:
+            self.db.execute("DELETE FROM push_tokens WHERE device=? AND token=?", (device, token))
+
     def push_token(self, device: str = "phone") -> str | None:
         with self.lock:
             row = self.db.execute("SELECT token FROM push_tokens WHERE device=?", (device,)).fetchone()
