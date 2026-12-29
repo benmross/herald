@@ -2,7 +2,7 @@
 
 What each release changed, from the commit messages. `herald update` shows the entry for whatever it is about to install.
 
-## Unreleased
+## v0.7.0: 29 December 2026
 
 ### Upgrading
 
@@ -14,20 +14,127 @@ What each release changed, from the commit messages. `herald update` shows the e
 
 ### Features
 
-- Talk to Herald through surfaces: Telegram and the Herald app share one conversation core, and an extension can add another
-- Serve the Herald app from the surfaces daemon over HTTPS on the tailnet, with history imported from Telegram
-- Give the turn event stream everything the timeline client renders from
+- Say what an upgrade to v0.7.0 changes, before it is cut
+- Merge branch 'app-relay'
+- Give a worker the main session's tools unless it is started read-only
+- Say how the public app is alerted, and what the relay sees
+- Let the public app get alerts through a relay that cannot read them
+- Say when each usage window began
+- Report a session's context size after every model call
+- Tell the app when a turn runs in a new session, and what it was handed
+- Let the app show the images a model looked at
+- Send long tool text only when a client opens the call
+- Leave running sessions alone for a restart, and put notes into the running turn
+- Wake whoever asked for a secret when it is stored or its link expires
+- Plan workers around usage limits, and let jobs rank and pick their machine
+- Link single sections, skip a session's own edits, and let workers push private branches
+- Let a worker push its one named branch when it is started with --push
+- Start every session and worker of a topic with its linked files
+- Show when a worker moves to a new session, and hand over its Git state
+- Include worker context windows in bridge upgrades
+- Hand off nearly full worker sessions before waits and follow-ups overflow
+- Run machine jobs side by side, and mark a wake only when a session slept
+- Hear attached audio, reach other topics, and mark what woke a conversation
+- Let workers use a different default engine from chats and give sessions model selection guidance
+- Show a worker's work as a conversation, and delegate only through workers
+- Let workers use available memory and keep their place across planned reloads
+- Link worker runs in the context panel so resumed sessions can share a single sidebar row
+- Link resumed workers to earlier runs in their saved session so the app can recover prior transcripts
+- Say in the architecture what the daemon watches, and test a move by its commits
+- Keep where a long run stands in a small record, and wake it when it stands idle
+- Let a turn that nobody asked for end without a message
+- Let a read-only Claude worker look at a machine, without giving it a shell
+- Let a worker's login be chosen for the length of its work, and leave a used one
+- Wake a conversation when something is over, instead of paying a model to look
+- Queue work that ends on a machine, so nobody has to hold it or wait for it
+- Let Claude keep shell commands running and reuse managed workers for follow-ups
+- Let private one-shot Codex prompts start on a read-only filesystem
+- Let Claude topics switch accounts when waiting would lose the cache
+- Serve original managed agent prompts for the requesting topic and turn
+- Make the app's inbox the whole Updates conversation, not just scheduled runs
+- Show Claude Opus 5.6 and Sonnet 5.6 in the setup tutorial
+- Alert when a stored Claude account's login dies, not only the default one
+- Tell app clients which conversations are running when they bootstrap
+- Continue on another Codex login when one hits its usage limit
+- Wake the app on every alert and list development builds for in-app install
+- Let app clients load a conversation's newest turns first and stop shipping screenshot-sized tool output
+- Return managed worker reports to the originating conversation across providers and restarts
+- Tell sessions how to write LaTeX when the conversation surface can render it
+- Revert "Give sessions another interface starts the context Herald's own turns carry"
+- Give sessions another interface starts the context Herald's own turns carry
+- Document switching to the app, keeping Telegram, and the API as built
+- Add a guided switch to the app that leaves Telegram running
 - Serve the timeline client's pairing, context, controls, inbox and queue
-- Add a guided switch to the app that leaves Telegram running (`herald app setup`, `herald surfaces`)
-- Split work between managed workers that run at the same time, follow them as conversations, and queue heavy jobs on your other machines (docs/delegation.md)
-- Wait for a job, a process or a log line without a model watching it (`herald wait`)
-- Send app alerts through a relay that cannot read them (relay/), for apps signed by someone else
-- Pair app devices with a one-time code (`herald app pair`), so no install needs an address list
+- Give the turn event stream everything the timeline client renders from
+- Specify pairing, session context, controls, inbox and queued sends for the timeline client, so the server and the app can be built against one contract
+- Test the Telegram lifeline: when it runs, the pointer, owners only, and switching back
+- Say who records and serves tool calls now that the app is a surface
+- Describe quizzes as delivered on any surface, since the app runs them too
+- Document the surface layer as built and point the docs at it
+- Run a core turn through the real app adapter in tests
+- Test the core end to end on a platformless surface and pin Telegram's calls
+- Route the remaining callers through surfaces and configure them
+- Emit the turn event stream from the core and the running turn
+- Document the app surface: setup, pairing, TLS, alerts, keys and cutover
+- Move the last bridge-loading tests onto the core and surfaces
+- Serve the Herald app as a surface instead of emulating Telegram for it
+- Test topics, private sessions, /app and extension commands on the core
+- Test split pastes, checkpoints and file steering on the surfaces
+- Run limit, account-choice and account-switch tests on the core
+- Move command, reply-resume and approval tests onto the core
+- Test reply durability against the surface outbox
+- Point progress, question, approval, file and quiz tests at the surfaces
+- Define the turn event stream a timeline surface renders
+- WIP: move the conversation core out of the Telegram bridge
+- Add the surface model, interface, registry and a surface-neutral outbox
+- Design a surface layer so Telegram becomes one adapter among several
+- Let a native app gateway stand in for Telegram's Bot API
+- Expose redacted tool inputs and results so the native client can show what actually ran
+- Use spare Codex subscriptions without replacing the active CLI login
+- Let Telegram users choose the Claude subscription for their conversation
+- Show each Telegram progress step as running, done or failed, in plain English
+- An install can add Google scopes in config (google.extra_scopes)
+- An approval outlives the process that asked for it: herald act resume <id>
+- Show each subagent as one card in Telegram, and wake the topic when an approval's waiter has died
+- Start Herald's browser with Chrome's Gemini panel disabled
+- Publish a GitHub Release with its changelog for every release cut
 
 ### Bug fixes
 
+- Check the ledger, not this repository, when a worktree pushes
+- End a turn whose late messages were read together, and stop rationing turns
+- Correct what the public docs say about sending, and show General without Telegram
+- Stop the guard blocking ordinary work, and have it protect whole projects
+- Hold the phone's app alerts while someone is using Herald on a Mac
+- Give the restart test's stand-in arguments the new patient flag
+- Keep wake commentary ahead of the tools and answer it introduces
+- Keep workers moving while a deferred restart waits for a safe boundary
+- Renew full conversations before reviewing worker reports
+- Keep worker instructions visible after the queue hands them off
+- Keep assignments together when workers resume and let active topics coordinate
+- Keep /proc shut for read-only workers, by any spelling
+- See a usage limit when it happens, not when the last background command ends
+- Keep Claude context visible and honor the reset shown on a hard quota failure
+- Keep prompt-only Claude calls from spending their deadline searching files
+- Stop reporting a usage check that lost a race as a failure
+- Read Claude's usage screen when a promotion is noted in its headings
+- Keep answered approvals out of the owner's messages and send each topic's usage account to the app
+- Keep one iPhone alert per conversation and clear read updates across devices
+- Preserve every app attachment when multiple uploads share a filename
+- Keep chat parents available during delegation and drain buffered replies before a child exits
+- Keep the app's inbox for scheduled runs' output only
+- Serialize every query on the app store's shared sqlite connection
 - Keep a v0.6.0 Telegram install working through the update, with no action
-- Keep the app's device pins and TLS key secret when an install replaces the shipped secret paths
+- Fix the arrival event, which refused every message on the app
+- Run the crash-recovery tests through the conversation core
+- Keep tests away from the live phone with a surface test harness
+- Restore Codex command previews because generic labels hid useful arguments
+- Keep Codex updates out of Telegram answers and describe each command as it runs
+- Keep Claude quota collection working when reset lines include elapsed progress
+- Keep approval decisions alive and teach sessions command lifecycles
+- Ignore public constant fields of Google service-account keys in the leak check
+- Normalize a deadline's stored end time before sending it to Google
+- List features before bug fixes in each release's changelog
 
 ## v0.6.0: 8 December 2026
 
