@@ -45,7 +45,7 @@ from ... import config, tgtext
 from ..base import Surface
 from ..model import (Address, AgentProgress, Attachment, Callback, Capabilities, Inbound, Location,
                      MessageRef, Outbound, Progress, ReplyTo, SurfaceError, TurnEvent)
-from . import apns, pairing, server
+from . import apns, pairing, server, viewed
 from .attention import Attention
 from .store import GENERAL, NotFound, Store, html_to_plain
 
@@ -1002,6 +1002,14 @@ class AppSurface(Surface):
                 print("app: housekeeping failed", type(exc).__name__, file=sys.stderr, flush=True)
             self._stop.wait(1)
 
+    def _image_index(self):
+        """Keep the index of viewed images near current, so opening one is a
+        lookup. A step opened before its turn comes is indexed on the spot."""
+        while not self._stop.wait(60):
+            viewed.refresh(self.root)
+            if self._stop.wait(900):
+                return
+
     def _import(self):
         try:
             from . import importer
@@ -1024,7 +1032,7 @@ class AppSurface(Surface):
         store.end_all_private()
         store.announce_pending()
         store.inbox_backfill()
-        for target in (self._alert_worker, self._housekeeping):
+        for target in (self._alert_worker, self._housekeeping, self._image_index):
             threading.Thread(target=target, name=f"app-{target.__name__}", daemon=True).start()
         sock = self.root / SOCKET
         try:

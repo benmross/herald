@@ -1089,6 +1089,8 @@ def _codex_detail(item: dict) -> tuple[str, str]:
         return item.get("arguments") or {}, result or ""
     if kind == "web_search":
         return str(item.get("query") or ""), ""
+    if kind in ("imageView", "image_view"):
+        return {"file_path": str(item.get("path") or "").removeprefix("file://")}, ""
     return "", ""
 
 
@@ -1855,6 +1857,8 @@ def _codex_item_summary(item: dict) -> tuple[str, str]:
         val = json.dumps(item.get("arguments") or {}) if item.get("arguments") else ""
     elif kind == "web_search":
         name, val = "WebSearch", str(item.get("query") or "")
+    elif kind in ("imageView", "image_view"):
+        name, val = "imageView", str(item.get("path") or "").rpartition("/")[2]
     else:
         name, val = kind, ""
     if len(val) > 60:

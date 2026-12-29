@@ -8,6 +8,7 @@ can reach the network or the live install.
 """
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import pathlib
@@ -26,7 +27,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from herald import tgapi  # noqa: E402
 from herald.surfaces import Address, Button, MessageRef, Outbound, Progress, TurnEvent  # noqa: E402
 from herald.surfaces import app as appmod  # noqa: E402
-from herald.surfaces.app import apns, importer, store as storemod  # noqa: E402
+from herald.surfaces.app import apns, importer, viewed, store as storemod  # noqa: E402
 from herald.surfaces.app.store import Store, should_notify  # noqa: E402
 
 CHAT, USER, UPDATES = -1001234567890, 4242, 5
@@ -501,6 +502,96 @@ class Privacy(Harness):
         self.assertEqual(again.events_since(again.seq, 0), [])
         again.end_all_private()
         self.assertFalse(again.topic(thread)["private"])
+
+
+class ViewedImages(Harness):
+    PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (40).to_bytes(4, "big") + (30).to_bytes(4, "big")
+
+    def setUp(self):
+        super().setUp()
+        self.logs = self.dir / "logs" / "sessions"
+        self.logs.mkdir(parents=True)
+        for name, value in (("roots", lambda: [str(self.dir / "logs" / "**" / "*.jsonl")]),
+                            ("refresh", lambda root, wait=None: viewed.scan(root))):
+            p = mock.patch.object(viewed, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def step(self, thread, tool, name, path, private=False):
+        self.store.turn_event(thread, {"type": "tool.started", "turn": "t1", "data": {
+            "id": tool, "name": name, "input": json.dumps({"file_path": path}) if path else ""}}, private=private)
+
+    def write(self, name, *lines, end="\n"):
+        with open(self.logs / name, "a") as f:
+            f.write("\n".join(json.dumps(x) for x in lines) + end)
+
+    def claude(self, tool, data):
+        return {"message": {"content": [{"type": "tool_result", "tool_use_id": tool, "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(data).decode()}}]}]}}
+
+    def view(self, tool, path):
+        return {"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "ImageView", "id": tool, "path": "file://" + path}}}
+
+    def output(self, *images):
+        return {"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": [
+            {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(i).decode()} for i in images]}}
+
+    def viewed(self, thread, tool):
+        return self.app("GET", f"/v1/viewed?thread={thread}&turn=t1&tool={tool}")[1]["files"]
+
+    def body(self, file):
+        return self.app("GET", "/v1/file/" + file["file_id"])[1]
+
+    def test_claude_image_is_read_from_the_transcript(self):
+        thread, other = self.topic(), self.topic()
+        self.step(thread, "toolu_a", "Read", "/tmp/shot.png")
+        self.step(thread, "toolu_s", "Read", "/home/x/.ssh/key.png")
+        self.step(thread, "toolu_t", "Read", "/tmp/notes.txt")
+        self.write("../a.jsonl", {"x": 1}, self.claude("toolu_a", self.PNG + b"a"), self.claude("toolu_s", self.PNG + b"s"),
+                   self.claude("toolu_t", self.PNG + b"t"), self.claude("toolu_unknown", self.PNG + b"u"))
+        files = self.viewed(thread, "toolu_a")
+        self.assertEqual([(f["name"], f["width"], f["height"]) for f in files], [("shot.png", 40, 30)])
+        self.assertEqual(self.body(files[0]), self.PNG + b"a")
+        self.assertEqual(self.viewed(other, "toolu_a"), [])
+        for tool in ("toolu_s", "toolu_t", "toolu_unknown"):
+            self.assertEqual(self.viewed(thread, tool), [])
+            self.assertEqual(self.app("GET", f"/v1/file/view.0.{tool}")[0], 404)
+
+    def test_a_line_still_being_written_is_read_later(self):
+        thread = self.topic()
+        self.step(thread, "toolu_b", "Read", "/tmp/b.png")
+        line = json.dumps(self.claude("toolu_b", self.PNG + b"b"))
+        (self.logs.parent / "b.jsonl").write_text(line[:60])
+        self.assertEqual(self.viewed(thread, "toolu_b"), [])
+        (self.logs.parent / "b.jsonl").write_text(line + "\n")
+        self.assertEqual(self.body(self.viewed(thread, "toolu_b")[0]), self.PNG + b"b")
+
+    def test_codex_images_are_matched_or_shown_together(self):
+        thread = self.topic()
+        real = self.dir / "one.png"
+        real.write_bytes(self.PNG + b"1")
+        for tool in ("exec-1", "exec-2", "exec-3", "exec-4", "exec-5", "exec-6"):
+            self.step(thread, tool, "imageView", "")
+        script = {"type": "response_item", "payload": {"type": "custom_tool_call", "input": "view('/t/first.png'); view('/t/second.png')"}}
+        self.write("c.jsonl", script, self.view("exec-2", "/t/second.png"), self.view("exec-1", "/t/first.png"), self.output(self.PNG + b"F", self.PNG + b"S"))
+        self.assertEqual(self.body(self.viewed(thread, "exec-1")[0]), self.PNG + b"F")
+        self.assertEqual(self.viewed(thread, "exec-2")[0]["name"], "second.png")
+        # Told apart by the file itself; a step can span two scans.
+        self.write("c.jsonl", dict(script, payload={"type": "custom_tool_call", "input": "loop()"}), self.view("exec-3", "/gone.png"), self.view("exec-4", str(real)))
+        self.assertEqual(self.viewed(thread, "exec-4"), [])
+        self.write("c.jsonl", self.output(self.PNG + b"1", self.PNG + b"2"))
+        self.assertEqual(self.body(self.viewed(thread, "exec-4")[0]), self.PNG + b"1")
+        self.assertEqual(self.body(self.viewed(thread, "exec-3")[0]), self.PNG + b"2")
+        self.write("c.jsonl", self.view("exec-5", "/gone5.png"), self.view("exec-6", "/gone6.png"), self.output(self.PNG + b"5", self.PNG + b"6"))
+        self.assertEqual(len(self.viewed(thread, "exec-5")), 2)
+
+    def test_private_images_are_never_indexed(self):
+        thread = self.topic()
+        self.store.set_private(thread, True)
+        self.step(thread, "toolu_p", "Read", "/tmp/p.png", private=True)
+        self.write("p.jsonl", self.claude("toolu_p", self.PNG))
+        self.assertEqual(self.viewed(thread, "toolu_p"), [])
+        self.assertNotIn(b"toolu_p", (self.dir / "viewed.db").read_bytes())
 
 
 class BriefEvents(Harness):

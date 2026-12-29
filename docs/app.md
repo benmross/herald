@@ -573,6 +573,17 @@ call's `input` and `output` to 1,500 characters and adds `more: true` to an even
 that lost some. `GET /v1/tool?thread=&turn=&tool=` answers that call's whole
 `{input, output}`, for when it is opened. Without the parameter nothing changes.
 
+### Images a model viewed
+
+`GET /v1/viewed?thread=&turn=&tool=` answers `{files: [...]}`, the images that
+step looked at, each a file whose `file_id` works with `GET /v1/file/<id>`. They
+are read from the engine's own transcript, as scaled for the model; nothing is
+copied. `viewed.py` keeps an index (`viewed.db`, about 0.4 KB a step) and
+updates it every 15 minutes and when a newer step is opened. Claude's Read and
+Codex's image view are covered. A Codex script that views several files may
+return the whole set for each when they cannot be told apart. Private
+conversations and credential paths return nothing.
+
 ### Changes while building the server
 
 - `POST /v1/pair`: 400 for a malformed token or name and 429 {retry_after}

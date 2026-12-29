@@ -28,7 +28,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import pairing
+from . import pairing, viewed
 from .store import MEMORY_UPLOAD, NotFound, api_chat
 
 MAX_DISK_UPLOAD = 1024 ** 3
@@ -348,6 +348,8 @@ class AppHandler(BaseHTTPRequestHandler):
         if verb == "GET" and path == "/v1/events":
             events = s.turn_events(int(q("thread", "0") or 0), q("turn") or None, since=int(q("since", "0") or 0))
             return {"events": [brief(e) for e in events] if q("brief") == "1" else events}
+        if verb == "GET" and path == "/v1/viewed":
+            return {"files": viewed.files(sf.root, int(q("thread", "0") or 0), q("turn", "") or "", q("tool", "") or "")}
         if verb == "GET" and path == "/v1/tool":
             return s.tool_detail(int(q("thread", "0") or 0), q("turn", "") or "", q("tool", "") or "")
         if verb == "GET" and path == "/v1/builds":
@@ -402,6 +404,11 @@ class AppHandler(BaseHTTPRequestHandler):
                          "size": meta["size"], "mime": meta["mime"]})
 
     def file(self, file_id):
+        if file_id.startswith(viewed.PREFIX):
+            got = viewed.open_file(self.surface.root, urllib.parse.unquote(file_id))
+            if not got:
+                raise NotFound(file_id)
+            return stream_file(self, got[0], got[1], None)
         meta, data, path = self.surface.store.open_file(urllib.parse.unquote(file_id))
         if not meta or (data is None and not path):
             raise NotFound(file_id)
