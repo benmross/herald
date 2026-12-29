@@ -478,7 +478,7 @@ def api_bootstrap(surface, device: str) -> dict:
     s = surface.store
     with s.lock:
         out = {"chat_id": api_chat(s.chat_id), "me": {"id": s.user_id or 0, "device": device},
-               "bot": surface.bot_user(), "updates_thread": s.updates_thread or 0, "seq": s.seq,
+               "bot": surface.bot_user(), "updates_thread": s.updates_thread or None, "seq": s.seq,
                "topics": s.topics(), "commands": s.commands(), "settings": s.settings()}
     surface.add_runtimes(out["topics"])
     return out

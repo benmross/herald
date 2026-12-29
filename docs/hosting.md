@@ -16,7 +16,7 @@ costs you in ways other than money.
 | **Disk** | A few hundred MB to start. Mail metadata and message history grow slowly; the ledger here is ~80 MB after a fortnight of heavy use. |
 | **Architecture** | x64 or ARM64. Both model CLIs provide native installers; check the chosen CLI's supported platform. |
 | **OS** | Ubuntu 20.04+, Debian 10+, Alpine 3.19+, or macOS 13+. Windows through WSL2, or through Docker ([`docker.md`](docker.md)). |
-| **Network** | Outbound HTTPS. **No inbound ports**, ever: Telegram is long-polled, and the setup wizard binds to localhost. |
+| **Network** | Outbound HTTPS. **No inbound ports** from the internet: Telegram is long-polled, and the setup wizard binds to localhost. The optional Herald app connects over Tailscale ([`app.md`](app.md)). |
 | **Uptime** | Scheduled jobs run only while the machine is awake and your chosen CLI is signed in. |
 
 ### Provider logins after downtime

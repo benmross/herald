@@ -29,7 +29,7 @@ If it is genuinely general, it belongs in the program.
 `tools/check.py` enforces these; if one fails, the fix is the code:
 
 1. **Only `lib/herald/think.py` launches an engine**, and it launches the
-   `claude` or `codex` CLI. Never a model HTTP API, never an SDK, never `--bare`, never an
+   `claude`, `codex` or `kiro-cli` CLI. Never a model HTTP API, never an SDK, never `--bare`, never an
    API key. This is a terms-of-service line, not a preference.
 2. **Only `lib/herald/gwrite.py` writes to Google**, so every outward write is
    logged and the digest can report it.
@@ -59,8 +59,9 @@ would otherwise be silent: parsing, diffing, gating, schema.
 
 ## What is unlikely to be merged
 
-- A second model provider. There is one engine on purpose; see
-  "One engine, no fallback" in [`docs/architecture.md`](docs/architecture.md).
+- An engine that is not a vendor's own CLI on the user's own subscription, or
+  one that takes over when another fails. See "No engine fallback" in
+  [`docs/architecture.md`](docs/architecture.md).
 - A dependency that a small standard-library amount of code would cover.
 - Anything that makes the agent act outward more easily without also making it
   more visible — the amber tier's whole value is that it is never silent.

@@ -1,0 +1,9 @@
+name: An idea
+description: Something Herald could do
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What would you like it to do, and when would you use it?
+      description: A source or service only some people use usually fits best as an extension (docs/extensions.md).
+    validations: {required: true}

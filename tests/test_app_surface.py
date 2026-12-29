@@ -256,6 +256,13 @@ class Api(Harness):
         with self.assertRaises(Exception):
             self.app("GET", "/v1/bootstrap")
 
+    def test_an_install_without_an_updates_topic_does_not_name_general_as_one(self):
+        # 0 is General. The app lists the Updates thread as its inbox and leaves
+        # it out of the conversations, so 0 hid General on an app-only install.
+        self.store.updates_thread = None
+        self.app("GET", "/v1/settings")
+        self.assertIsNone(self.app("GET", "/v1/bootstrap")[1]["updates_thread"])
+
     def test_send_becomes_inbound(self):
         thread = self.topic()
         status, sent = self.app("POST", "/v1/send", {"thread": thread, "text": "hello there"})

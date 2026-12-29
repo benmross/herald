@@ -1,0 +1,24 @@
+name: Something is broken
+description: Herald did the wrong thing, or nothing
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: {required: true}
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can it be reproduced?
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `herald doctor`
+      description: Read it first and remove anything personal. Never paste tokens, mail or ledger contents.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version, operating system and engine
+      placeholder: v0.7.0, Ubuntu 24.04, Claude
+    validations: {required: true}

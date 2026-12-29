@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  A personal agent that runs on your own machine, on the Claude or ChatGPT subscription you already pay for.
+  A personal agent that runs on your own machine, on the Claude, ChatGPT or Kiro subscription you already pay for.
 </p>
 
 <p align="center">
@@ -24,11 +24,12 @@ or your computer, and that is where it tells you things.
 - Drafts replies, manages your calendar, browses, fills in forms, and writes its own extensions.
 - Sends a digest at 6:30 AM, and a message the hour it finds something closing tomorrow.
 - Asks before anything another person sees, anything that costs money, or anything permanent.
-- Runs the official `claude` or `codex` CLI, so there is no API key and no per-token bill.
+- Splits big jobs between workers that run at the same time, and queues heavy ones on your other machines.
+- Runs the official `claude`, `codex` or `kiro-cli` CLI, so there is no API key and no per-token bill.
 
 ## Quick start
 
-You need a Claude or ChatGPT subscription, a Google account, and a Mac or
+You need a Claude, ChatGPT or Kiro subscription, a Google account, and a Mac or
 Linux machine with 4 GB of RAM. Windows works through WSL2 or Docker.
 
 ```bash
@@ -69,7 +70,7 @@ conversation.
 | `/stop` | cancel the running turn |
 | `/private` | read-only and unrecorded until `/private off` |
 | `/models`, `/effort` | pick a model and thinking level; the conversation continues on the same provider |
-| `/claude`, `/codex` | switch provider; a new conversation starts with a summary of the topic's work |
+| `/claude`, `/codex`, `/kiro` | switch provider; a new conversation starts with a summary of the topic's work |
 | `/context` | what this topic is using and how full its memory is (`/debug` for the technical report) |
 | `/update` | update Herald and its extensions |
 | `/obligations` | what you owe people |
