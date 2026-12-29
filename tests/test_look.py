@@ -221,9 +221,9 @@ class TheWorker(Fixture):
 
     def test_it_has_no_shell_and_no_editor(self):
         cmd = self.flags(True)
-        self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Glob,Grep")
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Glob,Grep,WebSearch,WebFetch")
         self.assertIn("--strict-mcp-config", cmd)
-        self.assertEqual(cmd[cmd.index("--allowedTools") + 1], "mcp__herald__" + look.TOOL)
+        self.assertEqual(cmd[cmd.index("--allowedTools") + 1], "WebSearch,WebFetch,mcp__herald__" + look.TOOL)
         self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "plan")
         self.assertEqual(policy.classify_mcp("mcp__herald__" + look.TOOL), policy.GREEN)
         self.assertNotIn("--mcp-config", self.flags(False))

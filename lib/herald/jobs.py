@@ -343,9 +343,10 @@ def listing(machine: str | None = None, *, ended: int = 0) -> list[dict]:
 
 
 def worker_owner(con, worker, machine):
-    owner = con.execute("""SELECT topic,task_id,job_machines FROM agent_jobs
-        WHERE id=? AND writable=1 AND state='running' AND suppressed=0""", (worker,)).fetchone()
-    if not owner or (owner["job_machines"] is not None and machine not in json.loads(owner["job_machines"])):
+    from . import agents
+    owner = con.execute("""SELECT topic,task_id,job_machines,writable,policy FROM agent_jobs
+        WHERE id=? AND state='running' AND suppressed=0""", (worker,)).fetchone()
+    if not owner or not agents.unrestricted(owner) or (owner["job_machines"] is not None and machine not in json.loads(owner["job_machines"])):
         raise ValueError("This worker cannot manage queued jobs on that machine")
     return owner
 

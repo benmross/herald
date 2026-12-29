@@ -145,12 +145,12 @@ def checkpoint_workers(seen=None):
     Use an ordinary process wait so a bridge predating this option can drain too.
     A queued message cannot grant authority. The writer chooses its safe point.
     """
-    from . import db, think
+    from . import agents, db, think
     live = {t["key"]: t["pid"] for t in active() if t["service"] == "telegram"}
     asked = 0
     with db.session() as con:
         con.execute("BEGIN IMMEDIATE")
-        for row in con.execute("""SELECT id,writable,attempt FROM agent_jobs WHERE state='running'
+        for row in con.execute("""SELECT id,writable,policy,attempt FROM agent_jobs WHERE state='running'
                 AND suppressed=0 AND session IS NOT NULL AND engine IN ('claude','codex')""").fetchall():
             pid = live.get("agent-" + row["id"])
             attempt = (row["id"], row["attempt"])
@@ -163,7 +163,7 @@ def checkpoint_workers(seen=None):
                     "save a short checkpoint and run " + command +
                     " --then 'Bridge reloaded. Check partial changes and existing jobs before continuing the assignment.' "
                     "Then end your turn if the wait was saved. Do not stop machine jobs. No new permissions.")
-            if not row["writable"]:
+            if not agents.unrestricted(row):
                 if seen is None:  # an older bridge cannot park readers
                     continue
                 command = PAUSED

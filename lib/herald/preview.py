@@ -84,7 +84,9 @@ def _free_local() -> int:
 
 
 def _free_https() -> int:
-    taken = set(served()) | {r["https_port"] for r in _load()}
+    # The app's API listens on the tailnet address itself, so `tailscale serve`
+    # does not list it. A preview took its port for two minutes on 29 Dec 2026.
+    taken = set(served()) | {r["https_port"] for r in _load()} | {int(config.get("surfaces.app.port") or 8471)}
     for port in HTTPS_PORTS:
         if port not in taken:
             return port

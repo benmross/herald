@@ -196,7 +196,7 @@ class Admission(test_worker_logins.Fixture):
             self.assertIsNone(self.rows()[0]["steering"])
 
     def test_reader_can_pause_without_a_wait(self):
-        self.start_one("read", write=False)
+        self.start_one("read", write=False, read_only=True)
         with mock.patch.object(activity, "pending_restart", return_value={"units": ["test"]}), \
                 mock.patch.object(think, "think", return_value=think.Result(
                     ok=True, session_id="reader", text=activity.PAUSED)):

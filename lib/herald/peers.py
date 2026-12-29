@@ -105,9 +105,10 @@ def command(ctx, args):
             return [dict(r) for r in con.execute("""SELECT id,sender,recipient,body,created,offered,expires
                 FROM agent_messages WHERE sender=? OR recipient=? ORDER BY id DESC LIMIT 20""",
                 (me["id"], me["id"]))]
-        if ctx.get("readonly") or (me["worker"] and not con.execute(
-                "SELECT 1 FROM agent_jobs WHERE id=? AND state='running' AND writable=1 AND suppressed=0",
-                (me["worker"],)).fetchone()):
+        from . import agents
+        job = con.execute("SELECT writable,policy FROM agent_jobs WHERE id=? AND state='running' AND suppressed=0",
+                          (me["worker"],)).fetchone() if me["worker"] else None
+        if ctx.get("readonly") or (me["worker"] and not (job and agents.unrestricted(job))):
             raise ValueError("Read-only workers receive notes and report through their parent")
         body = args.message.strip()
         if not 0 < len(body) <= 1200:

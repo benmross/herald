@@ -50,6 +50,42 @@ class Managed(Fixture):
         self.assertIn("check the rollback", self.thinks[0]["prompt"])
         self.assertEqual(self.rows()[0]["session"], "full")
 
+    def test_a_worker_has_the_main_sessions_tools_unless_it_is_read_only(self):
+        full = self.launch("full")
+        limited = self.launch("limited", read_only=True)
+        writer = self.launch("writer", write=True)
+        self.assertEqual([agents.unrestricted(r) for r in (full, limited, writer)], [True, False, True])
+        self.assertFalse(agents.unrestricted(dict(writable=0, policy=None)), "a row from before this keeps its access")
+        seen = {}
+        def run(prompt, **kw):
+            scope = think.agent_scope.get()
+            seen[scope["worker"]] = (kw["permission_mode"], scope["readonly"])
+            return think.Result(ok=True, text="done", session_id=scope["worker"])
+        with mock.patch.object(think, "think", side_effect=run):
+            for _ in range(3):
+                workers.run(workers.claim(self.con, 3))
+        self.assertEqual(seen, {full["id"]: (None, False), limited["id"]: ("plan", True), writer["id"]: (None, False)})
+
+    def test_a_worker_reads_a_siblings_report_and_starts_nothing(self):
+        import io, os
+        first, second = self.launch("first"), self.launch("second")
+        elsewhere = self.launch("elsewhere", ctx=dict(self.ctx, topic="another", generation="h"))
+        self.con.execute("UPDATE agent_jobs SET report='what it found'")
+        self.con.commit()
+        def said(**asked):
+            out = io.StringIO()
+            def write(*a, **k):  # the fixture silences print
+                out.write(" ".join(map(str, a)) + "\n")
+            with mock.patch.dict(os.environ, HERALD_AGENT_SCOPE=json.dumps(dict(worker=second["id"], readonly=False))), \
+                    mock.patch("builtins.print", write):
+                code = agents.command(Args(**asked))
+            return code, out.getvalue()
+        code, text = said(operation="result", id=first["id"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("what it found", text)
+        self.assertEqual(said(operation="result", id=elsewhere["id"])[0], 2)
+        self.assertIn("Nested delegation", said(operation="start")[1])
+
     def test_a_worker_pushes_only_its_named_branch(self):
         import pathlib, shutil, subprocess, tempfile
         tmp = pathlib.Path(tempfile.mkdtemp())
@@ -221,7 +257,7 @@ class Managed(Fixture):
                         calls.append(kw["engine"])
                         if ctx.get("worker"):
                             self.assertEqual((kw["model"], kw["effort"]), ("exact", "high"))
-                            self.assertEqual(kw["permission_mode"], "plan")
+                            self.assertIsNone(kw["permission_mode"])
                             kw["on_progress"](think.Progress("session", "child"))
                             return think.Result(ok=True, text="worker evidence", session_id="child")
                         if "Internal worker reports" in prompt:

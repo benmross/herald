@@ -15,7 +15,8 @@ stopped at a limit names its next step: `herald agent move ID` goes on in a new
 session on another login of the same provider.
 
 Give each worker a unique name, scope, evidence to return and stopping point.
-Use a stable --key across recovery. Prefer read-only. Give writers separate
+Use a stable --key across recovery. A worker has your tools unless you
+pass --read-only; use that when it needs no shell. Give writers separate
 working directories and respect device claims. Do not duplicate assignments
 with native tools. Keep approval, integration, verification and delivery with
 the parent.

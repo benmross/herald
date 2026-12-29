@@ -92,9 +92,18 @@ Terminal sessions and private conversations do not participate.
 
 ## Ownership and intervention
 
+A worker has the main session's tools by default: the shell, web search, web
+pages, the browser and `herald` commands. It gets no directory to edit, is told
+to keep scratch files under `/tmp`, and leaves memory to the parent. That is an
+instruction, not a sandbox; the guard and the approval taps apply to it as they do
+to the main session. `--write --cwd DIR` gives it a directory. `--read-only` is
+for work that should not have a shell at all, such as reading material nobody
+has vetted. With `allow_writes` false every worker is read-only. Workers can
+read the reports of others in their conversation (`herald agent result ID`).
+
 Read-only workers use Claude's restricted tool list, Kiro's read-only
 profile or the Codex read-only sandbox. A read-only Claude worker has Read,
-Glob, Grep and one command tool, `view`, on this machine or over SSH on one from
+Glob, Grep, WebSearch, WebFetch and one command tool, `view`, on this machine or over SSH on one from
 `devices.machines`. It has no shell. The tool runs only listed programs with arguments that read (`cat`, `tail`,
 `grep`, `find`, `ps`, `git log`, `systemctl status`, `journalctl`, `nvidia-smi` and
 others), allows `|` and nothing else a shell offers, and passes the line through
