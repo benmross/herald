@@ -45,7 +45,7 @@ from ... import config, tgtext
 from ..base import Surface
 from ..model import (Address, AgentProgress, Attachment, Callback, Capabilities, Inbound, Location,
                      MessageRef, Outbound, Progress, ReplyTo, SurfaceError, TurnEvent)
-from . import apns, pairing, server, viewed
+from . import apns, pairing, relay, server, viewed
 from .attention import Attention
 from .store import GENERAL, NotFound, Store, html_to_plain
 
@@ -988,8 +988,20 @@ class AppSurface(Surface):
 
     def _push(self, alert: dict) -> None:
         self.pushes.append({"thread": alert.get("thread"), "message_id": (alert.get("info") or {}).get("message_id")})
-        for token in self.store.push_tokens() or [None]:
-            apns.deliver(token, alert)
+        for device, token in self.store.push_devices() or [(None, None)]:
+            entry = pairing.relay(self.root, device) if device else None
+            if not entry:
+                apns.deliver(token, alert)
+                continue
+            try:
+                apns.deliver(token, alert, relay=entry)
+            except relay.Gone:
+                # The phone's token is dead too, so it stops counting as a
+                # device that gets alerts until the app registers again.
+                if pairing.drop_relay(self.root, device, entry["handle"]):
+                    self.store.drop_push_token(device, token)
+                print("app: the push relay no longer knows a device; its entry was removed",
+                      file=sys.stderr, flush=True)
 
     def _housekeeping(self):
         swept = 0.0

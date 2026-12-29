@@ -1,0 +1,21 @@
+{
+  "name": "herald-relay",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test test/relay.test.js",
+    "deploy": "cf deploy",
+    "deploy:dry-run": "cf deploy --dry-run"
+  },
+  "devDependencies": {
+    "cf": "1.4.0",
+    "wrangler": "4.177.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261217.1": true
+  }
+}

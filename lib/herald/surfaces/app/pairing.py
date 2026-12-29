@@ -14,12 +14,17 @@ Two ways in, both ending with a device token's SHA-256 pinned in chat.db
 Codes are stored hashed; a code shown in a terminal never sits in a file. The
 device tokens themselves are never stored, only their digests. chat.db is a
 secret path (docs/app.md), so a session can neither read nor forge a pin.
+
+That is also why a device's push relay entry (relay.py) is kept here and not
+beside its push token in native.db: whoever reads it can send the phone an
+alert that looks like Herald's.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import ipaddress
+import os
 import re
 import secrets
 import sqlite3
@@ -61,6 +66,8 @@ def connect(root: Path) -> sqlite3.Connection:
     c.execute("CREATE TABLE IF NOT EXISTS pair_codes(digest TEXT PRIMARY KEY, name TEXT, created REAL, "
               "expires REAL, used REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS pair_failures(at REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS push_relays(device TEXT PRIMARY KEY, url TEXT, handle TEXT, "
+              "secret TEXT, key TEXT, saved REAL)")
     c.commit()
     return c
 
@@ -211,13 +218,14 @@ def devices(root: Path, configured: dict | None = None) -> list[dict]:
 
 
 def forget(root: Path, name: str) -> bool:
-    """Remove a device's pin and its push token. A listed address can then
+    """Remove a device's pin, push token and relay entry. A listed address can then
     pin a new token (a reinstalled app); a code-paired device must pair again."""
     with _lock:
         c = connect(root)
         try:
             with c:
                 gone = c.execute("DELETE FROM devices WHERE name=?", (name,)).rowcount
+                c.execute("DELETE FROM push_relays WHERE device=?", (name,))
         finally:
             c.close()
     native = Path(root) / "native.db"
@@ -232,6 +240,46 @@ def forget(root: Path, name: str) -> bool:
         except sqlite3.Error:
             pass
     return bool(gone)
+
+
+def save_relay(root: Path, device: str, entry: dict | None) -> None:
+    """Keep the relay a device is alerted through, or with None go back to
+    alerting it directly."""
+    with _lock:
+        c = connect(root)
+        try:
+            # Digests were safe to leave to the directory's mode; this is not.
+            os.chmod(Path(root) / "chat.db", 0o600)
+            with c:
+                if entry is None:
+                    c.execute("DELETE FROM push_relays WHERE device=?", (device,))
+                else:
+                    c.execute("INSERT OR REPLACE INTO push_relays VALUES (?,?,?,?,?,?)",
+                              (device, entry["url"], entry["handle"], entry["secret"], entry["key"], time.time()))
+        finally:
+            c.close()
+
+
+def relay(root: Path, device: str) -> dict | None:
+    c = connect(root)
+    try:
+        row = c.execute("SELECT url, handle, secret, key FROM push_relays WHERE device=?", (device,)).fetchone()
+    finally:
+        c.close()
+    return dict(zip(("url", "handle", "secret", "key"), row)) if row else None
+
+
+def drop_relay(root: Path, device: str, handle: str) -> bool:
+    """Forget an entry the relay no longer knows, unless the device has
+    registered again since."""
+    with _lock:
+        c = connect(root)
+        try:
+            with c:
+                return bool(c.execute("DELETE FROM push_relays WHERE device=? AND handle=?",
+                                      (device, handle)).rowcount)
+        finally:
+            c.close()
 
 
 def pending_codes(root: Path) -> int:

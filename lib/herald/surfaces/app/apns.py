@@ -5,6 +5,9 @@ PEM}); it is read at send time through config.secret and never logged. The
 team id, app bundle id and APNs host are settings (`surfaces.app.apns`), so
 nothing about one person's developer account is in the program.
 
+A device running the public app has no key here to be alerted with: it comes
+with a relay entry, and the same payload goes sealed through relay.py instead.
+
 `deliver` is the only thing the surface calls, and tests replace it. A
 failure is reported by type only and never retried: an alert is a courtesy,
 the message itself is already in the app.
@@ -17,6 +20,7 @@ import threading
 import time
 
 from ... import config
+from . import relay as relays
 
 SANDBOX = "https://api.sandbox.push.apple.com"
 PRODUCTION = "https://api.push.apple.com"
@@ -73,15 +77,30 @@ def post(device_token: str, payload: dict, collapse: str | None = None) -> bool:
         return False
 
 
-def deliver(token: str | None, alert: dict) -> bool:
+def _relayed(entry: dict, payload: dict, collapse: str | None) -> bool:
+    try:
+        return relays.send(entry, payload, collapse)
+    except relays.Gone:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- an alert is a courtesy
+        print("app: relayed notification unavailable", type(exc).__name__, file=sys.stderr, flush=True)
+        return False
+
+
+def deliver(token: str | None, alert: dict, relay: dict | None = None) -> bool:
     """One message alert: the conversation as title, the text as body, grouped
-    by conversation, with the ids the app needs to open it."""
+    by conversation, with the ids the app needs to open it.
+
+    With `relay` (the device's entry) it goes sealed through that relay, and
+    relay.Gone means the caller should forget the entry."""
     if not token:
         return False
+
+    def out(payload, collapse):
+        return _relayed(relay, payload, collapse) if relay else post(token, payload, collapse=collapse)
     thread = alert.get("thread", 0)
     if "clear" in alert:
-        return post(token, {"aps": {"content-available": 1}, "clear": alert["clear"]},
-                    collapse=f"read-{thread}")
+        return out({"aps": {"content-available": 1}, "clear": alert["clear"]}, f"read-{thread}")
     aps = {"alert": {"title": (alert.get("title") or "Herald")[:120], "body": (alert.get("body") or "")[:180]},
            "thread-id": str(thread), "mutable-content": 1,
            # Wakes the app to sync the conversation in the background, so it is
@@ -100,4 +119,4 @@ def deliver(token: str | None, alert: dict) -> bool:
     for field in ("read", "resolved"):
         if alert.get(field):
             body[field] = alert[field]
-    return post(token, body, collapse=collapse)
+    return out(body, collapse)
