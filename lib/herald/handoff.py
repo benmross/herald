@@ -23,12 +23,8 @@ MAX_FILES = 30
 MAX_ACTIONS = 20
 
 
-def renewal_share() -> float:
-    return float(config.get("engines.renewal_context_share", 0.75))
-
-
 def at_capacity(used, window) -> bool:
-    return bool(window and used and used >= window * renewal_share())
+    return bool(window and used and used >= window * float(config.get("engines.renewal_context_share", 0.75)))
 
 
 def ended(ts: dict, session_id: str | None, why: str) -> None:

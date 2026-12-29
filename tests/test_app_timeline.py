@@ -17,6 +17,7 @@ import sys
 import time
 import types
 import unittest
+from datetime import datetime
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -201,7 +202,7 @@ class Context(WithCore):
         self.assertEqual(status, 200, ctx)
         self.assertEqual((ctx["engine"], ctx["model"], ctx["effort"]), ("claude", "opus", "medium"))
         self.assertEqual(ctx["session"]["id"], "sess-1")
-        self.assertEqual(ctx["context"], {"tokens": 10, "window": 100, "renew_at": 0.75})
+        self.assertEqual(ctx["context"], {"tokens": 10, "window": 100})
         self.assertIsNone(ctx["running"])
         self.assertFalse(ctx["private"])
         self.assertEqual(ctx["outputs"], [{"path": "/w/a.md", "action": "created", "turn": turn, "at": 1.0}])
@@ -351,7 +352,10 @@ class Usage(WithCore):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["engines"][0]["engine"], "claude")
         self.assertEqual(body["engines"][0]["windows"],
-                         [{"name": "Current session", "used_pct": 12.0, "resets_at": future}])
+                         [{"name": "Current session", "used_pct": 12.0, "resets_at": future, "starts_at": future - 300 * 60}])
+        months = [usage.window_start(datetime(2027, m, d, tzinfo=usage.config.tz()).timestamp()) for m, d in ((1, 1), (3, 31))]
+        self.assertEqual(months, [datetime(y, m, d, tzinfo=usage.config.tz()).timestamp() for y, m, d in ((2026, 12, 1), (2027, 2, 28))],
+                         "a monthly allowance starts a month before its reset")
         self.assertFalse(body["engines"][0]["stale"])
 
 

@@ -98,8 +98,7 @@ def session_info(address: Address) -> dict:
             "effort_label": topicstatus.thinking(ts),
             "account": None if private else c._account_label(ts, engine),
             "session": _session(ts, private),
-            "context": {"tokens": tokens, "window": window,
-                        "renew_at": None if private else c.handoff.renewal_share()},
+            "context": {"tokens": tokens, "window": window},
             "cwd": str(config.ROOT), "machine": socket.gethostname(), "branch": _git_branch(),
             "running": running, "private": bool(private),
             "todos": list(getattr(live, "todos", None) or []) if live is not None else None}
@@ -308,7 +307,9 @@ def usage(*, cached: bool = False) -> dict:
                                 "sampled_at": (time.time() - row["usageAgeSeconds"]
                                                if known and row.get("usageAgeSeconds") is not None else None),
                                 "windows": [{"name": {"fiveHour": "5-hour", "sevenDay": "Weekly"}.get(n, n),
-                                             "used_pct": float(w["pct"]), "resets_at": _iso(w.get("resetsAt"))}
+                                             "used_pct": float(w["pct"]), "resets_at": _iso(w.get("resetsAt")),
+                                             "starts_at": usage_mod.window_start(
+                                                 _iso(w.get("resetsAt")), 300 if n == "fiveHour" else 10080)}
                                             for n, w in claude_accounts.windows(row)] if known else [],
                                 **({} if known else {"error": "usage unavailable or stale"})})
             except (claude_accounts.AccountError, OSError, ValueError, KeyError) as exc:
@@ -320,8 +321,10 @@ def usage(*, cached: bool = False) -> dict:
                     known = codex_accounts.pressure(row) is not None
                     out.append({"engine": engine, "account": row.get("name"), "current": None,
                                 "sampled_at": row.get("sampled_at"),
-                                "windows": [{"name": w["label"], "used_pct": float(w["used_percent"]),
-                                             "resets_at": w["resets_at"]} for w in row.get("windows") or []]
+                                "windows": [{"name": {"codex 5h": "5-hour", "codex 168h": "Weekly"}.get(w["label"], w["label"]),
+                                             "used_pct": float(w["used_percent"]), "resets_at": w["resets_at"],
+                                             "starts_at": usage_mod.window_start(w["resets_at"], w["window_minutes"])
+                                             if w.get("window_minutes") else None} for w in row.get("windows") or []]
                                 if known else [],
                                 **({} if known else {"error": row.get("error") or "usage unavailable or stale"})})
             except (codex_accounts.AccountError, OSError, ValueError, KeyError) as exc:

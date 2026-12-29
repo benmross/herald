@@ -426,6 +426,17 @@ def _claude_account_logins(con) -> list[str]:
     return missing
 
 
+def window_start(resets_at, minutes=None) -> float | None:
+    """When a window began. Without a length it is a calendar month (Kiro)."""
+    if not resets_at:
+        return None
+    if minutes:
+        return resets_at - minutes * 60
+    ends = dt.datetime.fromtimestamp(resets_at, config.tz())
+    last_month = ends.replace(day=1) - dt.timedelta(days=1)
+    return last_month.replace(day=min(ends.day, last_month.day)).timestamp()
+
+
 def reading(engine: str, *, cached_only: bool = False) -> dict:
     """One engine's subscription windows as data, from the reading `report`
     prints: refreshed through the CLI when stale (unless `cached_only`).
@@ -454,6 +465,9 @@ def reading(engine: str, *, cached_only: bool = False) -> dict:
                     or any(w["resets_at"] is not None and w["resets_at"] <= now for w in snapshot["windows"]))
     for window in snapshot["windows"]:
         item = {"name": window["label"], "used_pct": window["used_percent"], "resets_at": window["resets_at"]}
+        minutes = window.get("window_minutes")
+        if minutes or window.get("key") == "monthly":
+            item["starts_at"] = window_start(window["resets_at"], minutes)
         if "credits_total" in window:
             item.update(credits_used=window["credits_used"], credits_total=window["credits_total"])
         out["windows"].append(item)
