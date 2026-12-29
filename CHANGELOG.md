@@ -7,7 +7,10 @@ What each release changed, from the commit messages. `herald update` shows the e
 ### Upgrading
 
 - A Telegram-only install needs no action. Telegram stays the enabled and primary surface, topics keep their keys and sessions, and replies v0.6.0 had queued are moved to the new outbox and delivered (migration 0015; the surfaces daemon also applies it on start). `lib/herald/tgoutbox.py` remains as a shim for code that imported it.
-- To try the Herald app beside Telegram: `herald app setup`, restart, pair. See "Switching to the app" in docs/app.md. The iPhone and Mac app is obtained separately.
+- To try the Herald app beside Telegram: `herald app setup`, restart, pair. See "Switching to the app" in docs/app.md. The iPhone and Mac app is not in this repository and has no public download yet.
+- Any number of topics can run at once. `telegram.max_parallel_turns` is no longer read.
+- A worker started without flags now has the main session's tools, shell and web included, and no directory to edit. `--read-only` restricts one. Set `engines.delegation.allow_writes` to false to keep every worker read-only.
+- The systemd unit changed its memory limits: run `herald services install` once if `herald check` says the installed copy differs.
 
 ### Features
 
@@ -16,6 +19,9 @@ What each release changed, from the commit messages. `herald update` shows the e
 - Give the turn event stream everything the timeline client renders from
 - Serve the timeline client's pairing, context, controls, inbox and queue
 - Add a guided switch to the app that leaves Telegram running (`herald app setup`, `herald surfaces`)
+- Split work between managed workers that run at the same time, follow them as conversations, and queue heavy jobs on your other machines (docs/delegation.md)
+- Wait for a job, a process or a log line without a model watching it (`herald wait`)
+- Send app alerts through a relay that cannot read them (relay/), for apps signed by someone else
 - Pair app devices with a one-time code (`herald app pair`), so no install needs an address list
 
 ### Bug fixes
