@@ -30,11 +30,19 @@ using a denylist derived from *your* config and secrets rather than a fixed list
 - **Telegram**, if you set it up: your digests and your conversation.
 - **Apple**, if you set up phone alerts for the Herald app: the title and opening
   text of each alert, through Apple's push service.
+- **A push relay**, if you use the public iPhone app with alerts. Your Herald
+  encrypts each alert with a key only it and your phone have, so neither the
+  relay nor Apple can read it. The relay does see the phone's push token, your
+  server's network address, when each alert is sent, whether it makes a sound,
+  which alert replaces which, and whether it is one of three sizes. It keeps the
+  token, a daily count and the time of the last alert, not the addresses. See
+  [`relay/README.md`](relay/README.md).
 - **OpenStreetMap**, only if you enable something that geocodes, and only the
   address or coordinate being resolved.
 - **Public feeds** you configured, fetched as a normal HTTP client.
 
-Nothing goes to the author of Herald. There is no telemetry, no analytics and no
+The public app's relay is run by Herald's author. Nothing else goes to them, and
+nothing at all if you do not use that app. There is no telemetry, no analytics and no
 "phone home" — grep for `urlopen` and `requests` if you would rather check than
 take that on faith.
 
