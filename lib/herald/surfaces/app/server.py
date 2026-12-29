@@ -122,6 +122,34 @@ def stream_file(handler, meta, data, path, *, disposition=True):
             left -= len(chunk)
 
 
+BRIEF = 1500
+
+
+def brief(event: dict) -> dict:
+    """A turn event with long tool text cut short and marked `more`, for a
+    client that fetches the rest when a call is opened (GET /v1/tool). Tool
+    text is most of what a conversation sends and little of it is ever read."""
+    if event.get("event") not in ("tool.started", "tool.finished"):
+        return event
+    data, cut = dict(event.get("data") or {}), False
+
+    def short(value):
+        nonlocal cut
+        if isinstance(value, str) and len(value) > BRIEF:
+            cut = True
+            return value[:BRIEF]
+        if isinstance(value, dict):
+            return {k: short(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [short(v) for v in value]
+        return value
+
+    for key in ("input", "output"):
+        if key in data:
+            data[key] = short(data[key])
+    return dict(event, data=dict(data, more=True)) if cut else event
+
+
 class Refused(Exception):
     """The core could not accept the message; the app should try again."""
 
@@ -208,7 +236,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 drained = True
                 return self.upload()
             if verb == "GET" and path == "/v1/stream":
-                return self.stream(int((query.get("since") or ["0"])[-1] or 0))
+                return self.stream(int((query.get("since") or ["0"])[-1] or 0), short=query.get("brief") == ["1"])
             if verb == "GET" and path.startswith("/v1/file/"):
                 return self.file(path[len("/v1/file/"):])
             body = self.body() if verb in ("POST", "PATCH", "DELETE") else {}
@@ -314,11 +342,14 @@ class AppHandler(BaseHTTPRequestHandler):
             return {"tools": sf.tools(int(q("thread", "0") or 0), q("turn", "") or "")}
         if verb == "GET" and path == "/v1/events" and (q("page") or q("before")):
             before = q("before")
-            return s.turn_events_page(int(q("thread", "0") or 0), int(before) if before else None,
+            page = s.turn_events_page(int(q("thread", "0") or 0), int(before) if before else None,
                                       turns=int(q("turns", "8") or 8))
+            return dict(page, events=[brief(e) for e in page["events"]]) if q("brief") == "1" else page
         if verb == "GET" and path == "/v1/events":
-            return {"events": s.turn_events(int(q("thread", "0") or 0), q("turn") or None,
-                                            since=int(q("since", "0") or 0))}
+            events = s.turn_events(int(q("thread", "0") or 0), q("turn") or None, since=int(q("since", "0") or 0))
+            return {"events": [brief(e) for e in events] if q("brief") == "1" else events}
+        if verb == "GET" and path == "/v1/tool":
+            return s.tool_detail(int(q("thread", "0") or 0), q("turn", "") or "", q("tool", "") or "")
         if verb == "GET" and path == "/v1/builds":
             return {"builds": dev_builds()}
         if verb == "GET" and path == "/v1/search":
@@ -376,7 +407,7 @@ class AppHandler(BaseHTTPRequestHandler):
             raise NotFound(file_id)
         stream_file(self, meta, data, path)
 
-    def stream(self, since: int):
+    def stream(self, since: int, short: bool = False):
         s = self.surface.store
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -396,6 +427,8 @@ class AppHandler(BaseHTTPRequestHandler):
             elif not items:
                 out = ": keepalive\n\n"
             else:
+                if short:
+                    items = [(seq, brief(e)) for seq, e in items]
                 out = "".join(f"id: {seq}\ndata: {json.dumps(e, ensure_ascii=False, separators=(',', ':'))}\n\n"
                               for seq, e in items)
                 since = items[-1][0]

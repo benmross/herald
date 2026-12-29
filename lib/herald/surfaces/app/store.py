@@ -1189,6 +1189,21 @@ class Store:
                 "SELECT 1 FROM turn_events WHERE thread=? AND seq<? LIMIT 1", (thread, floor)).fetchone() is not None
             return {"events": sorted(out, key=lambda e: e["seq"]), "older": older}
 
+    def tool_detail(self, thread: int, turn: str, tool: str) -> dict:
+        """One call's whole input and output, for a client that asked for brief events."""
+        out = {}
+        with self.lock:
+            rows = [self._turn_event_json(r) for r in self.db.execute(
+                "SELECT * FROM turn_events WHERE thread=? AND turn=? AND type IN ('tool.started','tool.finished') "
+                "ORDER BY seq", (thread, turn))]
+            rows += [e for e in self.mem_turn_events if e["thread"] == thread and e["turn"] == turn]
+        for e in rows:
+            if e["event"] in ("tool.started", "tool.finished") and e["data"].get("id") == tool:
+                out.update({k: e["data"][k] for k in ("input", "output") if e["data"].get(k) is not None})
+        if not out:
+            raise NotFound(tool)
+        return out
+
     @staticmethod
     def _turn_event_json(r) -> dict:
         return {"seq": r["seq"], "thread": r["thread"], "turn": r["turn"], "event": r["type"],

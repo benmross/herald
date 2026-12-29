@@ -566,6 +566,13 @@ The data of each event is listed in `lib/herald/surfaces/model.py`
   input_tokens, output_tokens, cache_read, cache_write, credits?}, context:
   {tokens, window}, model, cost_usd, context_tokens, context_window, error?}.
 
+### Brief events
+
+`brief=1` on `GET /v1/events` and `/v1/stream` cuts every string in a tool
+call's `input` and `output` to 1,500 characters and adds `more: true` to an event
+that lost some. `GET /v1/tool?thread=&turn=&tool=` answers that call's whole
+`{input, output}`, for when it is opened. Without the parameter nothing changes.
+
 ### Changes while building the server
 
 - `POST /v1/pair`: 400 for a malformed token or name and 429 {retry_after}

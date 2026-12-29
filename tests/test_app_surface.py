@@ -503,6 +503,24 @@ class Privacy(Harness):
         self.assertFalse(again.topic(thread)["private"])
 
 
+class BriefEvents(Harness):
+    def test_long_tool_text_is_fetched_on_demand(self):
+        thread = self.topic()
+        long, code = "x" * 9000, "y" * 4000
+        self.store.turn_event(thread, {"type": "tool.started", "turn": "t1", "data": {"id": "a", "name": "Write", "input": {"file_path": "/f", "content": code}}}, private=False)
+        self.store.turn_event(thread, {"type": "tool.finished", "turn": "t1", "data": {"id": "a", "state": "ok", "output": long}}, private=False)
+        self.store.turn_event(thread, {"type": "tool.finished", "turn": "t1", "data": {"id": "b", "state": "ok", "output": "short"}}, private=False)
+        whole = self.app("GET", f"/v1/events?thread={thread}")[1]["events"]
+        self.assertEqual(whole[1]["data"]["output"], long)
+        cut = self.app("GET", f"/v1/events?thread={thread}&brief=1")[1]["events"]
+        self.assertEqual(len(cut[0]["data"]["input"]["content"]), 1500)
+        self.assertEqual(cut[0]["data"]["input"]["file_path"], "/f")
+        self.assertEqual((len(cut[1]["data"]["output"]), cut[1]["data"]["more"]), (1500, True))
+        self.assertNotIn("more", cut[2]["data"])
+        self.assertEqual(self.app("GET", f"/v1/tool?thread={thread}&turn=t1&tool=a")[1], {"input": {"file_path": "/f", "content": code}, "output": long})
+        self.assertEqual(self.app("GET", f"/v1/tool?thread={thread}&turn=t1&tool=zz")[0], 404)
+
+
 class WhileAtTheMac(Harness):
     def setUp(self):
         super().setUp()
