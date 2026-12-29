@@ -46,6 +46,7 @@ from ..base import Surface
 from ..model import (Address, AgentProgress, Attachment, Callback, Capabilities, Inbound, Location,
                      MessageRef, Outbound, Progress, ReplyTo, SurfaceError, TurnEvent)
 from . import apns, pairing, server
+from .attention import Attention
 from .store import GENERAL, NotFound, Store, html_to_plain
 
 NAME = "app"
@@ -148,6 +149,7 @@ class AppSurface(Surface):
         self.private = lambda key: False
         self.alerts: queue.Queue = queue.Queue()
         self.pushes: list = []           # alerts sent, for diagnostics (bodies are not logged)
+        self.attention = Attention()     # who is at a computer, and the alerts held for them
         self._stop = threading.Event()
         self._http = None
         self._control = None
@@ -959,13 +961,31 @@ class AppSurface(Surface):
             try:
                 alert = self.alerts.get(timeout=1)
             except queue.Empty:
-                continue
+                alert = None
             try:
-                self.pushes.append({"thread": alert.get("thread"), "message_id": (alert.get("info") or {}).get("message_id")})
-                for token in self.store.push_tokens() or [None]:
-                    apns.deliver(token, alert)
+                for late in self.attention.release():
+                    if self.store.awaiting(late):
+                        self._alert(late)
+                if alert is None:
+                    continue
+                if "clear" in alert:
+                    if self.attention.clearing(alert["clear"]):
+                        self._push(alert)
+                elif not self.attention.hold(alert):
+                    self._alert(alert)
             except Exception as exc:  # noqa: BLE001
                 print("app: push failed", type(exc).__name__, file=sys.stderr, flush=True)
+
+    def _alert(self, alert: dict) -> None:
+        self.attention.sent(alert.get("thread", 0))
+        # What has been read, so the phone can take older alerts down with
+        # this one even when iOS never woke it for the silent clear.
+        self._push(dict(alert, read=self.store.read_marks(), resolved=list(self.attention.resolved)))
+
+    def _push(self, alert: dict) -> None:
+        self.pushes.append({"thread": alert.get("thread"), "message_id": (alert.get("info") or {}).get("message_id")})
+        for token in self.store.push_tokens() or [None]:
+            apns.deliver(token, alert)
 
     def _housekeeping(self):
         swept = 0.0

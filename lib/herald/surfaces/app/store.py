@@ -1485,6 +1485,26 @@ class Store:
         return {"kind": m["kind"], "quiet": quiet, "title": title, "body": body, "thread": m["thread"], "badge": badge,
                 "info": {"chat_id": api_chat(self.chat_id), "thread_id": m["thread"], "message_id": m["id"]}}
 
+    def awaiting(self, alert: dict) -> bool:
+        """Whether an alert held back is still about something unread."""
+        info = alert.get("info") or {}
+        with self.lock:
+            m = self._row(int(info.get("message_id") or 0))
+            topic = self.topic(alert.get("thread", 0))
+            if not m or m["deleted"] or not topic or (topic["read"] or 0) >= m["id"]:
+                return False
+            if alert.get("kind") == "request" and not m["buttons"] and m["edit_date"]:
+                return False        # answered: its buttons are gone
+            item = self._inbox_by_message(m["id"])
+            return not item or item["state"] == "new"
+
+    def read_marks(self, limit: int = 20) -> dict:
+        """How far the conversations used last have been read."""
+        with self.lock:
+            return {str(r[0]): r[1] for r in self.db.execute(
+                "SELECT thread, read_id FROM topics WHERE read_id>0 AND private=0 "
+                "ORDER BY last_date DESC LIMIT ?", (limit,))}
+
     # ------------------------------------------------------------- push tokens
     def save_push_token(self, device: str, token: str):
         if not re.fullmatch("[0-9a-f]{32,512}", token or ""):

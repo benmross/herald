@@ -328,6 +328,13 @@ class AppHandler(BaseHTTPRequestHandler):
                 return s.settings()
             if verb == "PATCH":
                 return s.patch_settings(body)
+        if verb == "POST" and path == "/v1/active":
+            thread = body.get("thread")
+            # A device that gets pushes is the one being spared, never the reason.
+            if not s.push_token(device):
+                sf.attention.report(device, front=body.get("front") is True,
+                                    thread=int(thread) if thread is not None else None)
+            return {"ok": True}
         if verb == "POST" and path == "/v1/push-token":
             s.save_push_token(device, str(body.get("token") or ""))
             return {"ok": True}

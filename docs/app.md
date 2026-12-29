@@ -122,6 +122,20 @@ one and its push token, so a reinstalled app can pair again.
 The phone registers for alerts with `POST /v1/push-token`; every registered
 device is alerted.
 
+While someone uses Herald on a Mac, the phone's alerts wait (`attention.py`).
+The Mac app sends `POST /v1/active` `{front, thread}` every 25 seconds and on a
+change: `front` (Herald is the app in use) holds every alert, and `thread` (the
+conversation on screen, or null) holds that one even with another app in front.
+A held alert is dropped when its message is read, and sent about a minute after
+the Mac is left if it is still unread. The app stops reporting after three
+minutes without input, when the screen locks or sleeps, or with the setting off.
+
+Reading on one device clears the other. The phone gets a silent push, which iOS
+delivers only a few times an hour and not at all to an app that was swiped away,
+so every alert also carries `read` (thread to last read message) and `resolved`
+(answered requests), and the app's notification extension removes what they
+cover.
+
 ## The API
 
 Exactly the API the Native gateway served (the app repository's

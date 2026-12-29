@@ -503,6 +503,71 @@ class Privacy(Harness):
         self.assertFalse(again.topic(thread)["private"])
 
 
+class WhileAtTheMac(Harness):
+    def setUp(self):
+        super().setUp()
+        self.now = 1000.0
+        self.surface.attention._clock = lambda: self.now
+        self.store.save_push_token("phone", "a" * 64)
+
+    def say(self, thread, kind="reply", turn="t"):
+        self.surface.send(self.address(thread), Outbound(markdown=kind, kind=kind, turn=turn))
+
+    def settle(self):
+        time.sleep(1.3)     # the worker looks at held alerts every second
+
+    def test_front_holds_everything_and_leaving_sends_what_is_unread(self):
+        seen, missed = self.topic(), self.topic()
+        self.surface.attention.report("mac", front=True, thread=seen)
+        self.say(seen)
+        self.say(missed)
+        self.settle()
+        self.assertEqual(self.alerts, [])
+        self.store.mark_read(seen, self.store.topic(seen)["last"]["message_id"], device="mac")
+        self.surface.attention.report("mac", front=False, thread=None)
+        self.now += 30
+        self.settle()
+        self.assertFalse([a for a in self.alerts if "clear" not in a])
+        self.now += 31
+        self.settle()
+        sent = [a for a in self.alerts if "clear" not in a]
+        self.assertEqual([a["thread"] for a in sent], [missed])
+        self.assertIn(str(seen), sent[0]["read"])
+
+    def test_a_visible_conversation_holds_only_itself(self):
+        shown, other = self.topic(), self.topic()
+        self.surface.attention.report("mac", front=False, thread=shown)
+        self.say(shown)
+        self.say(other)
+        self.wait_alerts(1)
+        self.settle()
+        self.assertEqual([a["thread"] for a in self.alerts], [other])
+
+    def test_a_closed_lid_stops_holding(self):
+        thread = self.topic()
+        self.surface.attention.report("mac", front=True, thread=thread)
+        self.say(thread)
+        self.now += 76
+        self.wait_alerts(1)
+        self.assertEqual(self.alerts[0]["thread"], thread)
+
+    def test_nothing_to_clear_costs_no_push(self):
+        a = self.surface.attention
+        clear = {"thread": 4, "through": 9, "resolved": []}
+        self.assertTrue(a.clearing(clear))      # after a restart: unknown, so ask
+        self.assertFalse(a.clearing(clear))
+        a.sent(4)
+        self.assertTrue(a.clearing(clear))
+
+    def test_the_phone_cannot_hold_its_own_alerts(self):
+        self.assertEqual(self.app("POST", "/v1/active", {"front": True, "thread": 0})[0], 200)
+        self.assertFalse(self.surface.attention._leases)
+        with self.store.lock:
+            self.store.db.execute("DELETE FROM push_tokens")
+        self.app("POST", "/v1/active", {"front": True, "thread": None})
+        self.assertEqual(len(self.surface.attention._leases), 1)
+
+
 class PushPayloads(unittest.TestCase):
     def test_replacement_and_sound(self):
         def push(kind, mid, quiet=False, thread=4):

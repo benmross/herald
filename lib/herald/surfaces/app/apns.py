@@ -96,4 +96,8 @@ def deliver(token: str | None, alert: dict) -> bool:
     info = alert.get("info") or {}
     kind = alert.get("kind")
     collapse = f"topic-{thread}" if kind in ("interim", "progress", "reply") else f"m{info['message_id']}"
-    return post(token, dict(info, kind=kind, aps=aps), collapse=collapse)
+    body = dict(info, kind=kind, aps=aps)
+    for field in ("read", "resolved"):
+        if alert.get(field):
+            body[field] = alert[field]
+    return post(token, body, collapse=collapse)
