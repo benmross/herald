@@ -348,7 +348,9 @@ login. Adding the command does not publish anything by itself.
 
 ## Five-hour window scheduling
 
-`lib/herald/anchors.py` is on by default on every install. It reads `runs` for
+`lib/herald/anchors.py` is off on a new install. Turn it on with
+`herald config set usage.anchors.enabled true`. Installs from before v0.7.1 had it on
+and keep it. It reads `runs` for
 when you usually start, plans when each provider's five-hour window should open,
 and sends one word to a cheap model when a window is idle and one is due. The
 result is that the windows covering your usual start are nearly empty, and two
@@ -358,8 +360,8 @@ places where history shows nothing runs. Anything that runs in the gap opens a
 window off schedule; the schedule recovers the next day.
 
 It waits for seven days of history and replans weekly. It stops after seven days
-without use and at 90% of a weekly quota. `herald usage` prints the plan. Turn
-it off with `herald config set usage.anchors.enabled false`. It costs about four
+without use and at 90% of a weekly quota. `herald usage` prints the plan. Set the
+same key to false to turn it off. It costs about four
 calls a day per provider, recorded in `runs` as `usage:anchor`: about 2,100 tokens
 on Claude and 14,000 mostly cached on Codex, measured 30 October 2026.
 

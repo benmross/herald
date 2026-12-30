@@ -176,5 +176,36 @@ class AccountWindows(Windows):
             self.assertTrue(invocation.kwargs["lean"])
 
 
+class Consent(unittest.TestCase):
+    """Off for a new install; an install that had it by default keeps it."""
+
+    def migrate(self, saved):
+        import importlib.util
+        import json
+        import pathlib
+        import tempfile
+        root = pathlib.Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("m0022", root / "migrations/0022_keep_usage_anchors.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "config.json"
+            path.write_text(json.dumps(saved))
+            with mock.patch.object(module.config, "CONFIG_PATH", path), mock.patch.object(module.config, "reload"):
+                module.apply(None)
+                module.apply(None)
+            return json.loads(path.read_text())
+
+    def test_a_new_install_is_not_asked_to_spend_anything(self):
+        import json
+        import pathlib
+        shipped = json.loads((pathlib.Path(__file__).resolve().parents[1] / "config/defaults.json").read_text())
+        self.assertIs(shipped["usage"]["anchors"]["enabled"], False)
+
+    def test_an_older_install_keeps_what_it_had(self):
+        self.assertIs(self.migrate({"usage": {"anchors": {"min_days": 3}}})["usage"]["anchors"]["enabled"], True)
+        self.assertIs(self.migrate({"usage": {"anchors": {"enabled": False}}})["usage"]["anchors"]["enabled"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

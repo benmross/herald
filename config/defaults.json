@@ -96,8 +96,8 @@
     "work_lead_hours": 2,
     "max_age_minutes": 45,
     "anchors": {
-      "_comment": "On by default for every install. Sends one word to a cheap model when a five-hour window is idle and the plan says it should open, so resets land where they help: see lib/herald/anchors.py. Uses about four calls a day per provider, only after min_days of history, never past weekly_limit_percent of a weekly quota, and stops after idle_days without use. A model the plan lacks falls back to the engine's configured one.",
-      "enabled": true,
+      "_comment": "Off for new installs since v0.7.1; an install from before that keeps it on (migration 0022). Sends one word to a cheap model when a five-hour window is idle and the plan says it should open, so resets land where they help: see lib/herald/anchors.py. Uses about four calls a day per provider, only after min_days of history, never past weekly_limit_percent of a weekly quota, and stops after idle_days without use. A model the plan lacks falls back to the engine's configured one.",
+      "enabled": false,
       "_claude_accounts_comment": "Optional map of exact cswap email to provider schedule, for example account@example.com: codex. When nonempty, replaces default-login Claude anchoring with just these accounts. Requires engines.claude.accounts.enabled. Each account has separate fresh quota checks and deduplication; no global login changes. Empty preserves existing behavior.",
       "claude_accounts": {},
       "models": {"claude": "haiku", "codex": "gpt-6-luna"},

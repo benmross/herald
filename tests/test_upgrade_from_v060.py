@@ -123,7 +123,7 @@ class Upgrade(unittest.TestCase):
 
     def test_migrations_move_queued_replies_and_label_the_log(self):
         notes = self.migrate()
-        self.assertEqual(sorted(n[:4] for n in notes), ["0014", "0015", "0016", "0017", "0018", "0019", "0020", "0021"])
+        self.assertEqual(sorted(n[:4] for n in notes), ["0014", "0015", "0016", "0017", "0018", "0019", "0020", "0021", "0022"])
         self.assertIn("0020_run_context_window", notes)
         self.assertIn("2 queued Telegram replies moved", notes["0015_surface_outbox_and_log"])
         with db.session() as con:
@@ -143,8 +143,8 @@ class Upgrade(unittest.TestCase):
         from herald.conversation import daemon
         done = daemon.adopt_migrations()
         self.assertEqual([d.split(":")[0] for d in done], ["0015_surface_outbox_and_log", "0016_agent_jobs", "0017_agent_peers", "0018_worker_admission", "0019_agent_instructions", "0020_run_context_window", "0021_priority"])
-        self.assertEqual([n for n, _ in migrations.pending()], ["0014_durable_approval_answers"],
-                         "only the migration it needs; herald update runs the rest")
+        self.assertEqual([n for n, _ in migrations.pending()], ["0014_durable_approval_answers", "0022_keep_usage_anchors"],
+                         "only the migrations it needs; herald update runs the rest")
 
     def test_their_own_secret_paths_still_protect_the_app_surface(self):
         settings = safety.load(str(config.ROOT), str(self.home))

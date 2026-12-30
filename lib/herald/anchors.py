@@ -15,7 +15,8 @@ clean. The plan is arithmetic over `runs`. Calls are spent only when a window
 is idle and one is due, never without enough history, and never for someone who
 has stopped using Herald.
 
-`usage.anchors.enabled: false` turns it off.
+Off unless `usage.anchors.enabled` is true: spending somebody's plan on requests
+they did not ask for is theirs to choose.
 """
 from __future__ import annotations
 
@@ -45,7 +46,7 @@ USED_COST = 5
 
 
 def enabled() -> bool:
-    return bool(config.get("usage.anchors.enabled", True))
+    return bool(config.get("usage.anchors.enabled", False))
 
 
 def history(con, now: dt.datetime) -> list[dict]:
