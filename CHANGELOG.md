@@ -2,11 +2,19 @@
 
 What each release changed, from the commit messages. `herald update` shows the entry for whatever it is about to install.
 
-## Unreleased
+## v0.7.1: 29 December 2026
 
 ### Upgrading
 
 - Herald can send a few one-word requests a day so that five-hour usage windows reset at useful times. New installs now have this off. Yours stays as it was; `herald config set usage.anchors.enabled false` turns it off.
+
+### Features
+
+- Leave usage-window requests off until somebody turns them on
+
+### Bug fixes
+
+- Fix app setup for people who are not this install
 
 ## v0.7.0: 29 December 2026
 
