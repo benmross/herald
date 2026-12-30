@@ -31,6 +31,12 @@ SHAPES = [
 ]
 
 
+#: Herald's own website. Its domain is the maintainer's, so on that install the
+#: name is also in secrets.json. Only this exact host in an https link is the
+#: project's; the bare domain, another subdomain or an address at it is a leak.
+WEBSITE = re.compile(r"https://herald\.benmross\.com(?![\w.-])")
+
+
 def account_pattern(login: str) -> re.Pattern:
     """Where a login name is evidence of a leak rather than an ordinary word.
 
@@ -146,7 +152,7 @@ def scan(root: pathlib.Path, files: list[str], *, urls: set[str] | None = None,
                 text = path.read_text()
             except (UnicodeDecodeError, OSError):
                 continue
-        lowered = text.lower()
+        lowered = WEBSITE.sub("<this project's site>", text.lower())
         for url in urls:
             if url:
                 lowered = lowered.replace(url, "<this project's repo>")

@@ -1993,7 +1993,7 @@ def cmd_app(args) -> int:
     if "telegram" in surfaces.enabled():
         print(_c("  Telegram keeps working beside the app and stays where digests go until you run "
                  "`herald surfaces primary app`.", DIM))
-    print(_c("  The iPhone and Mac app is obtained separately; see docs/app.md.", DIM))
+    print(_c("  The Mac app: https://herald.benmross.com/#apps", DIM))
     # The restart comes before the code: until then nothing answers the app.
     print(f"  {marks['todo']} {manage.NEXT}")
     if paired:

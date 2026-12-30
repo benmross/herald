@@ -9,9 +9,10 @@ the same one Telegram uses (see `surfaces.md`), so every command, picker,
 approval, question, quiz, private session, limit choice and recovery works
 the same way in the app.
 
-The iPhone and Mac app itself is not part of this repository and is obtained
-separately; how it is distributed has not been decided yet. Everything on
-this page is the server side, which every install has.
+The Mac app is at https://herald.benmross.com/#apps and its source, with the
+iPhone app's, at https://github.com/benmross/herald-app. The iPhone app has no
+public download yet. Everything on this page is the server side, which every
+install has.
 
 ## Layout
 
@@ -312,7 +313,7 @@ anything sent there with where Herald is, and `/telegram` switches back.
 For an install that uses Telegram today. Telegram keeps working throughout;
 nothing changes for it until the last, optional step.
 
-1. Get the iPhone or Mac app (obtained separately; see the top of this page).
+1. Get the iPhone or Mac app (see the top of this page).
 2. `herald app setup`. It finds this machine's Tailscale address and name,
    fetches the certificate with `tailscale cert`, writes `surfaces.app`,
    enables the app beside Telegram, explains the firewall step, and prints a

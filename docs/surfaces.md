@@ -226,8 +226,8 @@ herald-telegram.service`).
 address and certificate, `surfaces.app`, the app enabled with Telegram still
 primary, the firewall step explained, and a pairing code. After a restart
 and pairing, `herald surfaces primary app` moves digests, alerts, questions
-and approvals there, and `herald surfaces disable telegram` is optional. The
-app itself is obtained separately. Step by step: `app.md`, "Switching to the
+and approvals there, and `herald surfaces disable telegram` is optional. Step
+by step: `app.md`, "Switching to the
 app".
 
 ## Keeping Telegram

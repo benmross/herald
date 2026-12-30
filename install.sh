@@ -8,8 +8,8 @@
 #   ./install.sh
 #
 # It installs what is missing (git, Python, your chosen model CLI), creates the
-# virtualenv, and hands over to the setup wizard. It asks before it uses sudo,
-# and it says what each command is for, because "curl into bash" deserves at
+# virtualenv, and hands over to the setup wizard. It prints each sudo command
+# and says what each command is for, because "curl into bash" deserves at
 # least that much.
 #
 # Everything it does is idempotent: running it twice is not a problem, and

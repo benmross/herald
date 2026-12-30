@@ -96,9 +96,9 @@ and the mechanisms exist for the cases where a rule is not enough.
 
 ## Reporting something
 
-Open an issue for anything that is not itself sensitive. For a vulnerability
-that would be harmful to publish, describe the class of problem in an issue
-without the working details and ask for a private channel.
+Open an issue for anything that is not itself sensitive. Report a vulnerability
+privately, with **Report a vulnerability** on the repository's
+[Security tab](https://github.com/benmross/herald/security/advisories/new).
 
 This is one person's project shared with friends, not a funded security
 programme. Expect an honest answer and no SLA.

@@ -7,6 +7,7 @@
 </p>
 
 <p align="center">
+  <a href="https://herald.benmross.com">Website</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/install.md">Install guide</a> ·
   <a href="#extensions">Extensions</a> ·
@@ -16,8 +17,10 @@
 ---
 
 Herald reads your accounts, writes what it learns into a ledger on your disk,
-and works for you around the clock. You talk to it on Telegram, from your phone
-or your computer, and that is where it tells you things.
+and works for you around the clock. You talk to it on Telegram or in its own
+[Mac app](#the-app), and that is where it tells you things.
+
+![The Herald Mac app: a conversation about a photo backup, the steps Herald took, and a panel with the model and usage limits](docs/brand/app-mac.webp)
 
 - Reads Gmail, Calendar, Tasks, Contacts, GitHub, any `.ics` feed, job postings, and iMessage on a Mac.
 - Remembers every conclusion in plain files you own, so a quiet morning costs almost nothing.
@@ -86,6 +89,22 @@ The terminal is for setup and repairs:
 | `herald update` | update Herald and its extensions |
 | `herald setup` | re-run any setup step |
 | `herald attach` | a conversation in the terminal, if Telegram is down |
+
+## The app
+
+[Download Herald for Mac](https://herald.benmross.com/#apps) (macOS 15, Apple
+silicon). It shows each step a session takes, its workers and its approvals, and
+connects to your own server over [Tailscale](https://tailscale.com). "Try the demo"
+on its first screen needs no server.
+
+```bash
+herald app setup    # once, on the machine that runs Herald
+herald app pair     # a link and code for the app's first screen
+```
+
+Telegram keeps working beside it. The app's source is
+[herald-app](https://github.com/benmross/herald-app), and [`docs/app.md`](docs/app.md)
+covers the server side. An iPhone app is on its way.
 
 ## What it does on its own
 
