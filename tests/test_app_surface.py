@@ -13,6 +13,7 @@ import http.client
 import json
 import pathlib
 import queue
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -1011,6 +1012,17 @@ class Import(unittest.TestCase):
                               parse=lambda p: [], safe=lambda s: s)
         self.assertEqual(counts["telegram_skipped_course"], 2)
         self.assertIsNone(self.store.db.execute("SELECT 1 FROM messages WHERE id=102").fetchone())
+
+    def test_a_pairing_database_does_not_undo_the_import(self):
+        # `herald app setup` creates chat.db with the device tables only.
+        from herald.surfaces.app import pairing
+        root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        pairing.new_code(root)
+        counts = importer.run(self.store, chat_db=root / "chat.db", sources=self.sources(),
+                              course=lambda p: False, parse=lambda p: [], safe=lambda s: s)
+        self.assertGreater(counts["telegram_messages"], 0)
+        self.assertGreater(self.store.db.execute("SELECT count(*) FROM messages").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

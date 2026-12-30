@@ -180,9 +180,15 @@ def setup(*, port: int | None = None, device: str | None = None) -> list[tuple[s
         changes["surfaces.app.port"] = int(port)
     config.reload()
     on = enabled()
+    if on == ["telegram"] and not config.secret("telegram.bot_token"):
+        # Telegram is only the default and was never set up. As the primary it
+        # would swallow every digest and alert.
+        on = []
     if NAME not in on:
         changes["surfaces.enabled"] = [*on, NAME]
-    if not config.get("surfaces.primary"):
+    if not on:
+        changes["surfaces.primary"] = NAME
+    elif not config.get("surfaces.primary"):
         # Unset means "the first enabled one": pin it, so adding the app
         # changes nothing about where digests and alerts go.
         changes["surfaces.primary"] = primary()

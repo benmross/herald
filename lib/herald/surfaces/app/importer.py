@@ -309,6 +309,10 @@ def _import_app(store, path: Path, counts: dict, touched: set, topic):
     c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     c.row_factory = sqlite3.Row
     try:
+        if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='topics'").fetchone():
+            # Only device pins: `herald app setup` made this file and the old
+            # app never ran here. Raising would undo the Telegram import too.
+            return
         topics = c.execute("SELECT * FROM topics WHERE title NOT LIKE 'Telegram · %' ORDER BY updated").fetchall()
         files = {r["id"]: dict(r) for r in c.execute("SELECT id, name, path FROM files")}
         for t in topics:

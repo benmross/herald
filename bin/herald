@@ -1936,6 +1936,8 @@ def cmd_surfaces(args) -> int:
 def cmd_app(args) -> int:
     """The Herald app surface: pairing, devices and the guided setup. See
     docs/app.md and lib/herald/surfaces/app/admin.py."""
+    from herald import surfaces  # noqa: PLC0415
+    from herald.surfaces import manage  # noqa: PLC0415
     from herald.surfaces.app import admin  # noqa: PLC0415
 
     def show_pair(paired: dict) -> None:
@@ -1946,8 +1948,8 @@ def cmd_app(args) -> int:
                 print(paired["qr"])
         else:
             print(_c("  no link yet: set surfaces.app.host (`herald app setup`)", WARN))
-        print(_c("  In the Herald app, choose Pair and scan the code or enter it with this "
-                 "machine's address.", DIM))
+        print(_c("  On the first screen of the Herald app, scan the image, paste the link, or type "
+                 "the address and the code.", DIM))
 
     if args.op == "pair":
         try:
@@ -1982,16 +1984,21 @@ def cmd_app(args) -> int:
         print(_c(f"  {exc}", BAD), file=sys.stderr)
         return 1
     marks = {"ok": _c("ok  ", OK), "warn": _c("warn", WARN), "todo": _c("todo", WARN), "info": "    "}
+    paired = None
     for status, line in steps:
         if status == "pair":
-            show_pair(json.loads(line))
+            paired = json.loads(line)
             continue
         print(f"  {marks.get(status, '    ')} {line}")
-    print(_c("  Telegram keeps working beside the app and stays where digests go until you run "
-             "`herald surfaces primary app`.", DIM))
+    if "telegram" in surfaces.enabled():
+        print(_c("  Telegram keeps working beside the app and stays where digests go until you run "
+                 "`herald surfaces primary app`.", DIM))
     print(_c("  The iPhone and Mac app is obtained separately; see docs/app.md.", DIM))
-    from herald.surfaces import manage  # noqa: PLC0415
-    print(_c("  " + manage.NEXT, DIM))
+    # The restart comes before the code: until then nothing answers the app.
+    print(f"  {marks['todo']} {manage.NEXT}")
+    if paired:
+        print("  Then pair a device (`herald app pair` prints a new code):")
+        show_pair(paired)
     return 0
 
 

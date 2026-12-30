@@ -112,6 +112,10 @@ class Setup(_Home):
 
     def test_setup_writes_settings_enables_the_app_beside_telegram_and_pairs(self):
         calls = self.fake_tailscale()
+        real = config.secret
+        token = mock.patch.object(config, "secret", lambda key, *a: "1:x" if key == "telegram.bot_token" else real(key, *a))
+        token.start()
+        self.addCleanup(token.stop)
         steps = admin.setup(device="phone")
         app = self.user()["surfaces"]["app"]
         self.assertEqual((app["host"], app["cert_name"]), (ADDRESS, NAME))
@@ -128,6 +132,19 @@ class Setup(_Home):
         from herald.surfaces.app import AppSurface
         self.assertIsNone(AppSurface().ready(), "the app surface can start now")
         self.assertTrue(manage.status()["surfaces"][0]["enabled"])
+
+    def test_setup_without_telegram_sends_everything_to_the_app(self):
+        self.fake_tailscale()
+        with mock.patch.object(config, "secret", lambda key, *a: None):
+            admin.setup()
+        self.assertEqual(self.user()["surfaces"]["enabled"], ["app"])
+        self.assertEqual(surfaces.primary(), "app")
+
+    def test_a_name_given_to_the_code_wins_over_the_apps(self):
+        code = pairing.new_code(self.data, "kitchen")
+        self.assertEqual(pairing.redeem(self.data, code, "a" * 64, "phone"), "kitchen")
+        code = pairing.new_code(self.data)
+        self.assertEqual(pairing.redeem(self.data, code, "b" * 64, "phone"), "phone")
 
     def test_a_refused_certificate_says_how_to_fix_it(self):
         self.fake_tailscale(cert_rc=1, cert_err="Access denied: cert access denied\n")

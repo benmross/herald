@@ -136,7 +136,8 @@ def _unique(c, name: str) -> str:
 
 
 def redeem(root: Path, code: str, token: str, name: str | None = None) -> str:
-    """Pin `token` under a new device name if `code` is valid. Returns the name."""
+    """Pin `token` under a new device name if `code` is valid. Returns the name:
+    the one given to `herald app pair --name`, else the one the app sends."""
     wait = locked(root)
     if wait:
         raise PairError("pairing is locked after too many wrong codes", 429, wait)
@@ -164,7 +165,7 @@ def redeem(root: Path, code: str, token: str, name: str | None = None) -> str:
                         c.execute("UPDATE devices SET via='code' WHERE name=?", (existing[0],))
                         device = existing[0]
                     else:
-                        device = _unique(c, str(name or row[1] or "device").strip())
+                        device = _unique(c, str(row[1] or name or "device").strip())
                         c.execute("INSERT INTO devices(name, digest, via, paired) VALUES (?,?,?,?)",
                                   (device, digest, "code", now))
         finally:
