@@ -591,6 +591,11 @@ The data of each event is listed in `lib/herald/surfaces/model.py`
   and the call ID as `tool`. Only a live Claude Bash call can accept this
   request. A true `backgrounded` means Claude confirmed the switch. If the
   reply is false or times out, check the timeline before retrying.
+  A message sent during a Claude turn does this by itself for a command that
+  has run five seconds, or reaches five while the message is unread. Calls of
+  the same step queued behind it are not run: they finish with `state` `held`,
+  and the model makes them again when the command is done, if they are still
+  wanted. Show `held` as waiting, not as failed.
 - `agent.thinking` {id, seconds?, text?}: a managed worker's thinking. `id` is
   the worker. A worker's `text`, `tool.started` and `tool.finished` events carry
   the same data as the conversation's own, with outputs cut at 16,000 characters.

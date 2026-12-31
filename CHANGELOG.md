@@ -2,6 +2,12 @@
 
 What each release changed, from the commit messages. `herald update` shows the entry for whatever it is about to install.
 
+## Unreleased
+
+### Features
+
+- Read a message sent during a turn within seconds: a Claude command that has run for five moves to the background, and what was queued behind it waits for its result
+
 ## v0.7.1: 29 December 2026
 
 ### Upgrading

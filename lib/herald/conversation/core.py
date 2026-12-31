@@ -1874,6 +1874,8 @@ def _try_steer(inbound: Inbound, key: str, state: dict | None = None) -> bool:
                 if meta.get("routed"):
                     tgturns.acknowledge(inbound)
             return False
+        if key not in _private:
+            think.yield_to(key, message)
         if meta.get("routed"):
             _live_turns[key].routes.append(Address.from_dict(meta["routed"]))
 

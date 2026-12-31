@@ -128,6 +128,9 @@ def _spawn(engine: str, cmd: list[str], **kwargs) -> subprocess.Popen:
     if agent_scope.get():
         env["HERALD_AGENT_SCOPE"] = json.dumps(agent_scope.get())
     env['HERALD_RETRIEVAL_TURN'] = uuid.uuid4().hex
+    env.pop('HERALD_HOLD_FILE', None)
+    if engine == "claude" and getattr(_private, "hold_file", None):
+        env['HERALD_HOLD_FILE'] = str(_private.hold_file)
     # Which conversation this run answers, so `herald notify --file` and
     # `herald quiz` can land in it exactly instead of guessing from whichever
     # turn happens to be live. Only a conversation turn passes a
@@ -599,8 +602,17 @@ _active: dict[str, dict] = {}
 class _ClaudeCommands:
     """One CLI process. Only its stream loop writes stdin and handles replies."""
 
-    def __init__(self):
+    def __init__(self, hold: Path | None = None):
         self.foreground = {}
+        #: Every main-session call without a result: id -> its message's id, in order.
+        self.open: dict[str, str] = {}
+        #: When a message's next call could start: it was written, or the one before ended.
+        self.since: dict[str, float] = {}
+        #: Read by tools/hold_queued.py. Calls queued behind a command that was
+        #: moved to the background, and the message they belong to.
+        self.hold = hold
+        self.held: list[str] = []
+        self.held_message: str | None = None
         self.requests = queue.SimpleQueue()
         self.pending = {}
 
@@ -625,6 +637,8 @@ class _ClaudeCommands:
             for block in (event.get("message") or {}).get("content") or []:
                 if not isinstance(block, dict):
                     continue
+                if not event.get("parent_tool_use_id"):
+                    self._track(kind, event, block)
                 if (kind == "assistant" and block.get("type") == "tool_use"
                         and block.get("name") == "Bash" and block.get("id")
                         and isinstance(block.get("input") or {}, dict)
@@ -636,6 +650,64 @@ class _ClaudeCommands:
                         ready = self.foreground.pop(block.get("tool_use_id"), None)
                         if ready:
                             ready.set()
+
+    def _track(self, kind, event, block):
+        with _active_lock:
+            if kind == "assistant" and block.get("type") == "tool_use" and block.get("id"):
+                message = (event.get("message") or {}).get("id") or ""
+                self.open[block["id"]] = message
+                self.since.setdefault(message, time.monotonic())
+                if message and message == self.held_message:
+                    # Still being written when the command before it was moved.
+                    self._hold([*self.held, block["id"]])
+            elif kind == "user" and block.get("type") == "tool_result":
+                message = self.open.pop(block.get("tool_use_id"), None)
+                if message in self.open.values():
+                    self.since[message] = time.monotonic()
+                else:
+                    self.since.pop(message, None)
+
+    def _hold(self, tools):
+        """Under _active_lock. The whole list at once, so the hook never reads half."""
+        self.held = tools
+        if self.hold is None:
+            return
+        try:
+            self.hold.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.hold.with_suffix(".tmp")
+            tmp.write_text(json.dumps(tools))
+            os.replace(tmp, self.hold)
+        except OSError as exc:
+            print(f"herald: queued calls not held ({type(exc).__name__})", file=sys.stderr, flush=True)
+
+    def hold_after(self, tool):
+        """Hold what is queued behind `tool`. A call that already runs beside it
+        is on the list too, harmlessly: its hook has been and gone."""
+        message = self.open.get(tool)
+        if message:
+            self.held_message = message
+            self._hold([t for t, m in self.open.items() if m == message and t != tool])
+
+    def was_held(self, block):
+        # The list also names calls that had already run; only the hook says this.
+        return bool(block.get("is_error")) and block.get("tool_use_id") in self.held \
+            and "Held, not run and not failed" in _result_text(block)
+
+    def let_go(self):
+        self.held_message = None
+        self._hold([])
+
+    def overdue(self, after):
+        """The command that has run for `after` seconds, or how long until one has."""
+        now = time.monotonic()
+        waits = [0.25]
+        for tool, ready in self.foreground.items():
+            left = after - (now - self.since.get(self.open.get(tool), now))
+            # `ready` is Claude saying the command runs; one still queued is not.
+            if ready.is_set() and left <= 0:
+                return tool, 0
+            waits.append(left if left > 0 else 0.25)
+        return None, max(0.05, min(waits))
 
     def flush(self, proc):
         while not self.requests.empty():
@@ -662,6 +734,8 @@ class _ClaudeCommands:
             answer.put(False)
         while not self.requests.empty():
             self.requests.get_nowait()[2].put(False)
+        if self.hold is not None:
+            self.hold.unlink(missing_ok=True)
 
 
 def can_background(key, tool):
@@ -671,7 +745,9 @@ def can_background(key, tool):
 
 
 def background_command(key: str, tool: str, timeout=8) -> bool:
-    """Ask Claude to release just this Bash call. Never stop or rerun it."""
+    """Ask Claude to release just this Bash call. Never stop or rerun it.
+
+    What was queued behind it is held rather than run without its result."""
     answer = queue.SimpleQueue()
     with _active_lock:
         entry = _active.get(key, {})
@@ -686,11 +762,47 @@ def background_command(key: str, tool: str, timeout=8) -> bool:
         if (_active.get(key) is not entry or not entry.get("accepting_steers")
                 or commands.foreground.get(tool) is not ready):
             return False
+        commands.hold_after(tool)
         commands.requests.put((tool, deadline, answer))
     try:
-        return answer.get(timeout=max(0, deadline - time.monotonic()))
+        moved = answer.get(timeout=max(0, deadline - time.monotonic()))
     except queue.Empty:
-        return False
+        moved = False
+    if not moved:
+        with _active_lock:
+            commands.let_go()  # It ended by itself, so what follows has its result.
+    return moved
+
+
+#: A message sent during a turn waits this long at most for a running command.
+YIELD_AFTER = 5.0
+
+
+def yield_to(key: str, text: str, after: float = YIELD_AFTER) -> None:
+    """Let the model read `text`, a message of the user's just given to `steer`,
+    without waiting for a long command: one that has run for `after` seconds, now
+    or while the message is still unread, moves to the background.
+
+    Claude reads a message between calls, so until December 2026 one sent
+    during a ten-minute build was read when the build ended. Only Claude can
+    move a running command; for another engine this returns at once."""
+    with _active_lock:
+        entry = _active.get(key) or {}
+        commands, unread = entry.get("commands"), entry.get("unread")
+    if not commands or unread is None:
+        return
+
+    def wait():
+        while True:
+            with _active_lock:
+                if _active.get(key) is not entry or not entry.get("accepting_steers") or not unread(text):
+                    return
+                tool, pause = commands.overdue(after)
+            if tool:
+                background_command(key, tool)
+                pause = 0.25
+            time.sleep(pause)
+    threading.Thread(target=wait, daemon=True, name="yield-to-user").start()
 
 
 def cancel(key: str) -> bool:
@@ -1354,12 +1466,15 @@ def _handle_stream_line(line: str, state: dict, on_progress,
                     state.setdefault("monitor_tasks", set()).add(m.group(1))
             if pend:
                 _mark(state, "tool", pend[0], pend[1], pend[2])
+                # Held is the hook's refusal, not a failure of the call. An app
+                # that does not know the word shows it as done, never as failed.
+                held = state.get("commands") is not None and state["commands"].was_held(block)
+                done = "held" if held else "error" if block.get("is_error") else "ok"
                 if on_progress:
-                    on_progress(Progress("tool_done",
-                                         "error" if block.get("is_error") else "ok",
+                    on_progress(Progress("tool_done", "ok" if held else done,
                                          tool=block.get("tool_use_id")))
                 _emit_tool_detail(on_progress, block.get("tool_use_id"), pend[0],
-                                  state="error" if block.get("is_error") else "ok",
+                                  state=done,
                                   output=_result_text(block),
                                   ms=round((time.monotonic() - pend[1]) * 1000),
                                   sensitive=state.get("detail_sensitive", {}).pop(
@@ -1544,6 +1659,11 @@ def _run_claude(prompt: str, *, model: str | None, effort: str | None, cwd: Path
             allowed_tools.append("mcp__herald__" + TOOL)
     else:
         cmd += profile_args or []
+        if not profile_args and cancel_key and _private_scratch() is None:
+            # A worker's command can be moved to the background too.
+            path = Path(config.HOME) / "run" / "claude-hold-settings.json"
+            _write_settings(path, {"hooks": {"PreToolUse": [_hold_hook()]}})
+            cmd += ["--settings", str(path)]
         if not native_agents():
             cmd += ["--disallowedTools", ",".join(_AGENT_TOOLS + ("Workflow",))]
     if model:
@@ -2561,16 +2681,22 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
         if submitted is not None:
             submitted.append(text)
 
+    # A private session runs no such control, and could not read the file.
+    hold = (Path(config.HOME) / "run" / "holds" / uuid.uuid4().hex
+            if engine == "claude" and steerable and cancel_key and _private_scratch() is None else None)
+    _private.hold_file = hold
     try:
         proc = _spawn(engine, cmd, cwd=str(cwd), stdin=subprocess.PIPE,
                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                       text=True, bufsize=1)
         if cancel_key:
             if engine == "claude" and steerable:
-                state["commands"] = _ClaudeCommands()
+                state["commands"] = _ClaudeCommands(hold)
             with _active_lock:
                 _active[cancel_key] = {"proc": proc, "cancelled": cancelled,
                                         "commands": state.get("commands"),
+                                        "unread": lambda text: text in state.get("unread_steers", ())
+                                            or text in list(steer_queue.queue),
                                         "steer_queue": steer_queue,
                                         "accepting_steers": steerable, "progress": "",
                                         "process_group": _private_scratch() is not None or engine == "kiro",
@@ -2647,12 +2773,13 @@ def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: 
             # into the Claude Code TUI mid-response. (Only ever non-empty for
             # a steerable engine; steer() refuses the others up front.)
             while not steer_queue.empty():
-                text = steer_queue.get_nowait()
-                _write_user_message(text)
                 if engine == "claude":
                     # Claude replays each message on stdout when the model
                     # reads it (--replay-user-messages), which clears it here.
-                    state.setdefault("unread_steers", []).append(text)
+                    # On this list before it leaves the queue: `yield_to` takes
+                    # a message on neither for one that was read.
+                    state.setdefault("unread_steers", []).append(steer_queue.queue[0])
+                _write_user_message(steer_queue.get_nowait())
 
             # Poll in short slices rather than blocking for the full timeout,
             # so a steer queued between reads doesn't sit until the next
@@ -3038,6 +3165,23 @@ PROFILE_WHERE = {
 }
 
 
+def _hold_hook() -> dict:
+    """tools/hold_queued.py before every call; the shell answers alone unless
+    something is held."""
+    script = shlex.quote(str(Path(config.ROOT) / "tools" / "hold_queued.py"))
+    return {"matcher": "*", "hooks": [{"type": "command", "timeout": 5, "command":
+            '[ ! -s "${HERALD_HOLD_FILE:-}" ] || exec python3 ' + script}]}
+
+
+def _write_settings(path: Path, settings: dict) -> None:
+    text = json.dumps(settings, indent=2) + "\n"
+    if not path.exists() or path.read_text() != text:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(text)
+        os.replace(tmp, path)
+
+
 def herald_profile_args(where: str = "background") -> list[str]:
     """Claude Code flags for a session in Herald's own profile, or [] for stock.
 
@@ -3074,12 +3218,9 @@ def herald_profile_args(where: str = "background") -> list[str]:
         path = run_dir / "claude-chat-profile.json"
         command = shlex.join(["python3", str(Path(config.ROOT) / "tools" / "background_agent.py")])
         settings["hooks"] = {"PreToolUse": [{"matcher": "^(Agent|Task)$", "hooks": [
-            {"type": "command", "command": command, "timeout": 5}]}]}
-    text = json.dumps(settings, indent=2) + "\n"
-    if not path.exists() or path.read_text() != text:
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(text)
-        os.replace(tmp, path)
+            {"type": "command", "command": command, "timeout": 5}]},
+            _hold_hook()]}
+    _write_settings(path, settings)
     prompt = (Path(config.ROOT) / "config" / "claude-session-prompt.md").read_text()
     prompt = (prompt.replace("{host}", socket.gethostname())
               .replace("{where}", PROFILE_WHERE.get(where, PROFILE_WHERE["background"])).strip())
